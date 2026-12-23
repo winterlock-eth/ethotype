@@ -13,7 +13,9 @@ include = ["src/**/*.rs", "lean/**", "catalogs/*.toml", "LICENSE", "README.md"]
 flate2 = { version = "1", default-features = false, features = ["zlib"] }  # zlib itself. The CID of a rule with its own model depends on the exact bytes.
 libc = "0.2"
 ring = "0.17"
+ruzstd = { version = "0.8", default-features = false, features = ["std"] }  # Unpacks Lean. No C code, and the checksum is verified before.
 serde_json = "1"
+tar = { version = "0.4", default-features = false }
 toml = "1"
 ureq = { version = "3", default-features = false, features = ["rustls"] }
 
