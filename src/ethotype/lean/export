@@ -74,7 +74,7 @@ def export(source, output, predicate=None, runtime=None, names=(), components=()
             count = 2 * len(paths) + len(scalars)
             target = work / "Target.lean"
             target.write_text(
-                'import Predicate\nimport ExitModel\n' + (f'import {name}\n' if model else '') + 'namespace Target\n'
+                f'import Predicate\nimport Bytecode\nimport {name or "ExitModel"}\nnamespace Target\n'
                 'def runtime : Demo.Code := runtimeCode%\n'
                 + declarations + 'def property : Demo.Code → ' + 'Nat → ' * count + f'Prop := predicate% {name}\nend Target\n')
             sources.append(target)
@@ -98,10 +98,8 @@ def export(source, output, predicate=None, runtime=None, names=(), components=()
         if source is None:
             listed = subprocess.run([*lean, "--run", ROOT / "Prove.lean", *producer], cwd=work, env=env,
                                     stdout=subprocess.PIPE, check=True).stdout.decode()
-            if not listed.strip():
-                raise ValueError(f"{model[0].name} defines nothing")
             with output.open("xb") as dest:
-                subprocess.run(["leanexport", name, "--", *listed.split()], cwd=work, env=env, stdout=dest, check=True)
+                subprocess.run(["leanexport", name, "Bytecode", "--", *listed.split()], cwd=work, env=env, stdout=dest, check=True)
             return
         result = "evidence.pcc" if components else "result.pcc"
         definitions = ["--model", model[1]] if model else []

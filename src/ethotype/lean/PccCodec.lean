@@ -16,6 +16,11 @@ def small (s : String) : Option Nat := do
   guard (n ≤ 8)
   return n
 
+/-- The declaration that this term refers to by itself, not counting its parts. -/
+def reference? : Expr → Option Name
+  | .const n _ | .proj n _ _ => some n
+  | _ => none
+
 -- Rules stay readable. Proofs can be longer, see composition.MAX_PROOF.
 def proofBytes := 1048576
 def proofRows := 65536
