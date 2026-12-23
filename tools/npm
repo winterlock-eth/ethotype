@@ -5,7 +5,11 @@
   tools/npm build linux-x64  selected platforms
   tools/npm trial            install them into an empty home on this machine and check a contract
   tools/npm serve PORT       offer dist/npm as a registry on this machine
-  tools/npm publish          upload dist/npm after npm login, if GitHub's tests passed. Safe to repeat
+  tools/npm tested           print the GitHub run that tested this commit on every platform
+  tools/npm publish          upload dist/npm, if GitHub's tests passed. Safe to repeat
+
+A release starts with a tag such as v0.1.1. GitHub then publishes the packages that passed the tests,
+see .github/workflows/release.yml. From another machine, publish needs npm login.
 
 One package carries the launcher and the Python sources. One package per platform carries a
 Python runtime. They share the name ethotype and differ in version, for example
@@ -253,14 +257,20 @@ def tested():
     """A published version can never be replaced, so ask GitHub whether this commit passed everywhere."""
     commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
     runs = COMMON["homepage"].partition("#")[0].replace("github.com/", "api.github.com/repos/") + "/actions/workflows/npm.yml/runs"
+    token = os.environ.get("GITHUB_TOKEN")
+    request = urllib.request.Request(f"{runs}?head_sha={commit}",
+                                     headers={"Authorization": f"Bearer {token}"} if token else {})
     try:
-        with urllib.request.urlopen(f"{runs}?head_sha={commit}", timeout=30) as response:
-            results = [run["conclusion"] or run["status"] for run in json.load(response)["workflow_runs"]]
+        with urllib.request.urlopen(request, timeout=30) as response:
+            results = {run["id"]: run["conclusion"] or run["status"] for run in json.load(response)["workflow_runs"]
+                       if run["event"] != "pull_request"}
     except OSError as err:
         sys.exit(f"Not published. GitHub did not say whether the tests passed: {err}. Try again later.")
-    if "success" not in results:
+    passed = [run for run, result in results.items() if result == "success"]
+    if not passed:
         sys.exit(f"Not published. The tests on Linux and macOS must pass for commit {commit[:7]} first. "
-                 f"Result so far: {', '.join(results) or 'not started, push the commit'}.")
+                 f"Result so far: {', '.join(results.values()) or 'not started, push the commit'}.")
+    return passed[0]
 
 
 def current(file):
@@ -274,23 +284,39 @@ def current(file):
     return packed == {name: f.read_bytes() for name, f in source.items()}
 
 
+def visible(spec):
+    return bool(subprocess.run(["npm", "view", spec, "version", "--prefer-online"],
+                               capture_output=True, text=True).stdout.strip())
+
+
 def publish():
     release = version()
+    pushed = os.environ.get("GITHUB_REF_NAME")
+    if pushed and pushed != f"v{release}":
+        sys.exit(f"Not published. The tag is {pushed}, but this commit is version {release}.")
     if subprocess.check_output(["git", "status", "--porcelain"], cwd=ROOT):
         sys.exit("Not published. There are uncommitted changes. Commit them, push, and build again.")
     tested()
     built = {file.name for file in OUT.glob("*.tgz")}
-    # The command comes last, so nobody can install it before its runtimes exist.
     for suffix, tag in [*((f"-{target}", target) for target in TARGETS), ("", "latest")]:
         file = f"ethotype-{release}{suffix}.tgz"
         if file not in built:
             sys.exit(f"{file} is missing. Run tools/npm build first.")
     if not current(OUT / f"ethotype-{release}.tgz"):
         sys.exit("Not published. The packages are older than the source. Run tools/npm build first.")
-    subprocess.run(["npm", "whoami"], check=True)
+    if not pushed:
+        subprocess.run(["npm", "whoami"], check=True)  # GitHub proves who it is with each upload instead.
     for suffix, tag in [*((f"-{target}", target) for target in TARGETS), ("", "latest")]:
         spec = f"ethotype@{release}{suffix}"
-        if subprocess.run(["npm", "view", spec, "version"], capture_output=True, text=True).stdout.strip():
+        if not suffix:
+            # npm shows an upload minutes later and in any order. Nobody may get the command without its runtime.
+            deadline = time.monotonic() + 1800
+            while missing := [t for t in TARGETS if not visible(f"{spec}-{t}")]:
+                if time.monotonic() > deadline:
+                    sys.exit(f"npm does not show {', '.join(missing)} yet. Run this again later to publish {spec}.")
+                print(f"Waiting for npm to show {', '.join(missing)}", flush=True)
+                time.sleep(20)
+        if visible(spec):
             print(f"{spec} is already published", flush=True)
             continue
         subprocess.run(["npm", "publish", OUT / f"ethotype-{release}{suffix}.tgz", "--access", "public", "--tag", tag],
@@ -303,6 +329,8 @@ if __name__ == "__main__":
             build(targets or TARGETS)
         case ["trial"]:
             trial()
+        case ["tested"]:
+            print(tested())
         case ["publish"]:
             publish()
         case ["serve", port] if port.isdecimal():
