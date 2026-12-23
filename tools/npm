@@ -253,8 +253,11 @@ def tested():
     """A published version can never be replaced, so ask GitHub whether this commit passed everywhere."""
     commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
     runs = COMMON["homepage"].partition("#")[0].replace("github.com/", "api.github.com/repos/") + "/actions/workflows/npm.yml/runs"
-    with urllib.request.urlopen(f"{runs}?head_sha={commit}", timeout=30) as response:
-        results = [run["conclusion"] or run["status"] for run in json.load(response)["workflow_runs"]]
+    try:
+        with urllib.request.urlopen(f"{runs}?head_sha={commit}", timeout=30) as response:
+            results = [run["conclusion"] or run["status"] for run in json.load(response)["workflow_runs"]]
+    except OSError as err:
+        sys.exit(f"Not published. GitHub did not say whether the tests passed: {err}. Try again later.")
     if "success" not in results:
         sys.exit(f"Not published. The tests on Linux and macOS must pass for commit {commit[:7]} first. "
                  f"Result so far: {', '.join(results) or 'not started, push the commit'}.")
