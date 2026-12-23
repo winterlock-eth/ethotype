@@ -32,6 +32,11 @@ pub const PINNED: [(&str, &[u8], &str); 3] = [
     ),
 ];
 
+/// Undocumented commands that other programs of ours start. None for every ordinary command line.
+pub fn tool(args: &[String]) -> Option<i32> {
+    None // The Lean part replaces this.
+}
+
 /// The rule as Lean prints it, or the definition of a name in its model.
 pub fn inspect(rule: &Rule, name: Option<&str>) -> Result<String> {
     todo!()
