@@ -20,7 +20,7 @@ STANDIN = {
     "elan": '#!/bin/sh\nset -eu\n[ "$1 $2 $4 $5" = "run --install lean --version" ]\n'
             'bin="$ELAN_HOME/toolchains/$(echo "$3" | sed "s|/|--|;s|:|---|")/bin"\n'
             'mkdir -p "$bin"\ncp "$ELAN_HOME/bin/lean" "$bin/lean"\n',
-    "lean": '#!/bin/sh\n[ "$1" = --version ] && exit\nwhile [ "$1" != -o ]; do shift; done\necho compiled > "$2"\n',
+    "lean": '#!/bin/sh\n[ "$1" = --version ] && exit\nwhile [ $# -gt 0 ] && [ "$1" != -o ]; do shift; done\n[ $# -gt 1 ] || exit 1\necho compiled > "$2"\n',
 }
 # The real command, with other archives than the official ones. No test downloads 600 MB.
 PATCHED = """
@@ -214,6 +214,17 @@ sys.exit(cli.run())
                                 cwd=self.home, capture_output=True, text=True)
         self.assertEqual(result.returncode, 2, result.stderr)
         self.assertTrue(result.stdout.startswith("UNKNOWN"), result.stdout)
+
+    @unittest.skipUnless(Path("/dev/full").exists(), "/dev/full unavailable")
+    def test_lost_output_is_never_a_refutation(self):
+        Path(self.home / "x.hex").write_text("0x00")
+        for args in (["check", "x/y", "x.hex"], ["list"], ["chek"], ["check", "size-limit", "absent"]):
+            for lost in ("{} >/dev/full 2>&1", "{} >&- 2>&-", "{} >/dev/full 2>&-"):
+                command = " ".join(["exec", lost.format(" ".join([f"'{sys.executable}' '{CLI}'", *args]))])
+                for buffered in ("", "1"):
+                    result = subprocess.run(["sh", "-c", command], cwd=self.home, timeout=60,
+                                            env=self.env | {"PYTHONUNBUFFERED": buffered})
+                    self.assertIn(result.returncode, (2, 64), (command, buffered))
 
     @unittest.skipUnless(shutil.which("man"), "man unavailable")
     def test_manual_is_readable(self):

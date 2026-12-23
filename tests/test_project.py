@@ -20,16 +20,18 @@ class Project(unittest.TestCase):
         self.addCleanup(folder.cleanup)
         self.addCleanup(os.chdir, old)
         os.chdir(folder.name)
+        self.enterContext(patch.dict(os.environ, XDG_CACHE_HOME=str(Path(folder.name) / "cache"), ETHOTYPE_NO_CACHE="0"))
+        self.enterContext(patch.object(project, "_built", set()))
         with redirect_stdout(StringIO()):
             project.init()
 
-    def fixture(self):
+    def fixture(self, build=None):
         # The integration flow compiles real Lean projects. Mock only compilation here.
         def compile_term(args, **kw):
             Path(args[-1]).write_bytes(TERM)
             return cli.subprocess.CompletedProcess(args, 0)
         with patch.object(cli.subprocess, "run", side_effect=compile_term), redirect_stderr(StringIO()):
-            return project.build()
+            return (build or project.build)()
 
     def test_scaffold_and_source_boundaries(self):
         path = Path("SizeLimit.lean")
@@ -47,6 +49,24 @@ class Project(unittest.TestCase):
         catalog.FILE.write_text('[properties]\nx = "Link.lean"\n')
         with self.assertRaises(ValueError):
             project.inputs()
+
+    def test_only_own_builds_count(self):
+        # A project from somewhere else can bring a build file with other rules than its sources.
+        self.fixture()
+        project._built.clear()
+        self.assertEqual(project.read(), {"size-limit": TERM})
+        with patch.dict(os.environ, ETHOTYPE_NO_CACHE="1"), self.assertRaisesRegex(project.Outdated, "somewhere else"):
+            project.read()
+        data = json.loads(project.BUILD.read_bytes())
+        data["terms"]["size-limit"] = TERM.decode().replace("True", "False")
+        data["catalog"] = project.snapshot({"size-limit": data["terms"]["size-limit"].encode()})
+        project.BUILD.write_bytes(catalog.canonical(data))
+        with self.assertRaisesRegex(project.Outdated, "somewhere else"):
+            project.read()
+        real = project.build
+        with patch.object(project, "build", side_effect=lambda **_: self.fixture(real)) as build:
+            self.assertEqual(project.current(lambda: None), {"size-limit": TERM})
+            build.assert_called_once_with(quiet=True)
 
     def test_stale_and_modified_artifacts(self):
         key = self.fixture()
@@ -165,6 +185,7 @@ class Project(unittest.TestCase):
         obj["terms"]["owner"] = changed["owner"].decode()
         obj["catalog"] = project.snapshot(changed)
         project.BUILD.write_text(json.dumps(obj))
+        project._remember(project.BUILD.read_bytes())
         with self.assertRaisesRegex(ValueError, "Inconsistent predicate inputs"):
             project.read()
 

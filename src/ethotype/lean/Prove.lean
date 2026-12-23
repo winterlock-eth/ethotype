@@ -43,15 +43,32 @@ private def write (base env : Environment) (header : String) (term : Expr) (path
   IO.FS.writeFile path (String.intercalate "\n" (header :: t.rows.toList) ++ "\n")
   return t
 
--- Everything that a model file defines, apart from its theorems. An export adds what these need.
+-- What rules need apart from their model: the contract, logic, numbers and lists.
+private def basics : List Name := [
+  `Demo.Code.read, `Demo.Code.boundary, `And, `Or, `Not, `Iff, `Exists, `Eq, `Ne, `ite, `dite, `Bool.and, `Bool.or,
+  `Bool.not, `Option, `Option.isSome, `Prod, `LT.lt, `LE.le, `GT.gt, `GE.ge, `OfNat.ofNat, `HAdd.hAdd, `HSub.hSub,
+  `HMul.hMul, `HDiv.hDiv, `HMod.hMod, `HPow.hPow, `HAnd.hAnd, `HShiftLeft.hShiftLeft, `HShiftRight.hShiftRight,
+  `BEq.beq, `Decidable.decide, `Membership.mem, `GetElem.getElem, `List.length, `List.map, `List.filter, `List.all,
+  `List.any, `List.contains, `List.range, `instLTNat, `instLENat, `instOfNatNat, `instHAdd, `instAddNat, `instHSub,
+  `instSubNat, `instHMul, `instMulNat, `instHDiv, `Nat.instDiv, `instHMod, `Nat.instMod, `instHPow, `instPowNat,
+  `instNatPowNat, `instHAndOfAndOp, `Nat.instAndOp, `instHShiftLeftOfShiftLeft, `Nat.instShiftLeft,
+  `instHShiftRightOfShiftRight, `Nat.instShiftRight, `instBEqOfDecidableEq, `Nat.decLt, `Nat.decLe,
+  `instDecidableEqNat, `instDecidableEqBool, `instDecidableAnd, `instDecidableOr, `instDecidableNot,
+  `List.instMembership, `List.instGetElemNatLtLength]
+
+-- Everything that a model file defines, apart from its theorems, and the basics. An export adds what
+-- these need. A rule may use nothing else, see PCC.Model.covers.
 private def definitions (model : Name) : IO Unit := do
-  let env ← importModules #[{module := model}] {}
+  let env ← importModules #[{module := model}, {module := `Bytecode}] {}
   let some i := env.getModuleIdx? model | throw <| IO.userError "missing model"
-  for info in env.header.moduleData[i]!.constants do
+  let own := env.header.moduleData[i]!.constants.toList.filter fun info =>
     -- Notation and tactics of the author have no place in the meaning of a rule.
     let syntactic := info.type.getUsedConstants.any (`Lean).isPrefixOf
-    if (info matches .defnInfo _ | .inductInfo _) && !info.isUnsafe && !info.isPartial && !syntactic then
-      IO.println (info.name.toString false)
+    (info matches .defnInfo _ | .inductInfo _) && !info.isUnsafe && !info.isPartial && !syntactic
+  if own.isEmpty then throw <| IO.userError s!"{model}.lean defines nothing"
+  for name in own.map (·.name) ++ basics do
+    unless env.contains name do throw <| IO.userError s!"missing {name}"
+    IO.println (name.toString false)
 
 -- The environment that checks this rule or proof. The packer spells out everything else.
 -- `definitions` is the export of the author's own model.
@@ -60,7 +77,7 @@ private def installed (definitions : Option String) (producer : Environment) : I
   try discard <| PCC.Model.load producer.toKernelEnv path
   catch e => throw <| IO.userError s!"The Lean source of the model differs from the definitions that the rule pins. {e}"
   let base ← importModules #[{module := `Bytecode}] {}
-  return Environment.ofKernelEnv (← PCC.Model.load base.toKernelEnv path)
+  return Environment.ofKernelEnv (← PCC.Model.load base.toKernelEnv path).1
 
 private def produce (own : Option String) (args : List String) : IO Unit := do
   if let ["definitions", model] := args then return ← definitions model.toName
@@ -77,11 +94,11 @@ private def produce (own : Option String) (args : List String) : IO Unit := do
     if own.isSome then
       -- A rule that needs nothing from the author's model keeps the CID it would have without one.
       let without ← installed none env
-      if table.ids.any fun e _ => match e with
-          | .const n _ | .proj n _ _ => base.contains n && !without.contains n
-          | _ => false then
-        IO.println "MODEL"
-      else discard <| write without env header rule path
+      let mut needed := false
+      for (e, _) in table.ids do
+        if let some n := PCC.reference? e then
+          if base.contains n && origin without n != origin env n then needed := true
+      if needed then IO.println "MODEL" else discard <| write without env header rule path
     return
   let (runtime, digest, refs, path) ← match args with
     | ["certificate", runtime, digest, path] => pure (runtime, digest, [], path)

@@ -52,7 +52,7 @@ ethotype show size-limit
 ethotype id size-limit
 ```
 
-The build prints the catalog CID on stdout and the rules and sizes on stderr. It inlines local helpers, exports the predicate as a compact Lean expression, and checks its type and dependencies with the installed kernel. It rejects unfinished terms and unauthorized axioms. Review what the predicate actually says. Lean can also type-check a rule that always returns true.
+The build prints the catalog CID on stdout and the rules and sizes on stderr. It inlines local helpers, exports the predicate as a compact Lean expression, and checks its type and dependencies with the installed kernel. It rejects unfinished terms and unauthorized axioms. Review what the predicate actually says. Lean can also type-check a rule that always returns true. Notation can hide something too, for example an unusual meaning of `<`. `show` then prints the rule a second time with everything spelled out.
 
 Keep one file per property in the project directory. Put any helper definitions in that file. Import [Bytecode](../src/ethotype/lean/Bytecode.lean) for byte-level rules or [ExitModel](../src/ethotype/lean/ExitModel.lean) for the exit interpreter. A proof must work with the same definitions as its rule. The portable format supports closed predicates and a bounded subset of Lean expressions.
 
@@ -64,7 +64,7 @@ Some rules need more than byte access or the exit interpreter, for example a lis
 model = "Opcodes.lean"
 ```
 
-Rules and proofs can then `import Opcodes`. The file itself can import `Bytecode` or `ExitModel`. New inductive types, structures and recursive functions are fine. Axioms, `sorry` and unsafe code are not. `build` exports what the file defines, and `publish` uploads the export with the rules that use it. Theorems, notation and tactics stay with you.
+Rules and proofs can then `import Opcodes`. The file itself can import `Bytecode` or `ExitModel`. New inductive types, structures and recursive functions are fine. Axioms, `sorry` and unsafe code are not. `build` exports what the file defines, and `publish` uploads the export with the rules that use it. Theorems, notation and tactics stay with you. The export also contains the usual logic, numbers and lists. If a rule uses something else from the Lean library, `build` asks you to use it in the file too. So the CID fixes the meaning of everything in the rule.
 
 Wallets need no update. They fetch the definitions with the rule and check them with Lean's kernel. The CID of the rule covers them, so any change to a definition gives the rule a new CID. Rules that use none of your definitions keep the CID that they have without the file.
 
@@ -83,7 +83,7 @@ ethotype list "$catalog"
 
 Replace the example domain with yours or omit `--domain`. The CLI prints the DNSLink or ENS record for the owner to set. It pins the catalog, roots, predicate tables and each required model once. It checks every predicate before pinning. Changing the source files requires another build. `--expect` refuses publication if the catalog CID differs from the one you reviewed.
 
-Commit the Lean sources and `ethotype.toml`. The local `.ethotype-build.json` is disposable. Source files, filenames and the build cache stay local. The published expressions reveal the logic of the rules.
+Commit the Lean sources and `ethotype.toml`. The local `.ethotype-build.json` is disposable. Ethotype only uses one that you built yourself on this machine, because a copied one could contain other rules than the sources. Source files, filenames and the build cache stay local. The published expressions reveal the logic of the rules.
 
 ## Prove and verify
 
