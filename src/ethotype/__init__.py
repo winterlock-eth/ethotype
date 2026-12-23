@@ -1,7 +1,7 @@
 """Check what a smart contract can do, from its bytecode, with a proof anyone can verify."""
 import os
 
-__version__ = "0.1.0"
+__version__ = "0.1.1"
 
 # Ignoring a setting from the PCC preview could send a private lookup to public gateways.
 for _name in ("GATEWAYS", "INDEXES", "PUBLISH_INDEX", "DNS_SERVER", "NO_CACHE"):
