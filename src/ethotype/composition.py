@@ -6,7 +6,7 @@ from . import content, inputs, models
 
 MAX_NODES = 32
 MAX_PREMISES = 8
-MAX_PROOF = 262144  # Same limit as the Lean verifier.
+MAX_PROOF = 1 << 20  # Same limit as the Lean verifier.
 
 
 def unpack(data):

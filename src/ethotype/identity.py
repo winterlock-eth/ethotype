@@ -31,12 +31,13 @@ def model_cid(model):
     return cid(index(model), DAG)
 
 
-def prefix(model):
-    return b"\xa2\x65model" + link(model_cid(model)) + b"\x69predicate"
+def root(model, expression):
+    """The block behind a property CID links exactly two things."""
+    return b"\xa2\x65model" + link(model) + b"\x69predicate" + link(expression)
 
 
 def predicate(data: bytes) -> bytes:
-    return prefix(models.select(data)) + link(cid(data))
+    return root(model_cid(models.select(data)), cid(data))
 
 
 def property_id(data: bytes) -> str:

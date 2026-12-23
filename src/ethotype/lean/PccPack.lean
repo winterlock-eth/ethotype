@@ -38,7 +38,12 @@ partial def pack (base producer : Environment) (runtime : Option Nat) (e : Expr)
           throw <| IO.userError s!"unsafe, partial or axiomatic declaration {n}"
         let some body := info.value? (allowOpaque := true) | throw <| IO.userError s!"missing body {n}"
         if body.hasSorry then throw <| IO.userError s!"unfinished proof in {n}: sorry is forbidden"
-        let i ← sub (body.instantiateLevelParams info.levelParams us)
+        let body := body.instantiateLevelParams info.levelParams us
+        -- Keep the statement of a lemma in a proof. Without it the kernel has to infer it again,
+        -- which can take longer than its limit.
+        let body := if runtime.isSome && info matches .thmInfo .. then
+          mkApp2 (mkConst ``id [.zero]) (info.type.instantiateLevelParams info.levelParams us) body else body
+        let i ← sub body
         modify fun t => {t with ids := t.ids.insert e i}
         return i
       let mut row := s!"c {n.toString false}"

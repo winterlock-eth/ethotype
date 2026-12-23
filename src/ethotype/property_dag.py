@@ -1,10 +1,27 @@
 """Transfer a property and its model as bounded, explicit IPFS links."""
 from base64 import b32encode
-import zlib
 
 from . import ipfs, models
-from .identity import ROOT, check_installation, index, link, model_cid, predicate, prefix
+from .identity import ROOT, check_installation, index, model_cid, predicate, root
 from .models import MAX_EXPR
+
+
+def _cid(raw):
+    return "b" + b32encode(raw).decode().lower().rstrip("=")
+
+
+def _blocks(key):
+    """Fetch the blocks of a model that is not installed. Accept only the canonical list of links."""
+    raw = ipfs.get(key, 256)
+    for names in models.NAMES:
+        parts, pos = [], 1
+        for name in reversed(names):
+            pos += 1 + len(name) + 5
+            parts.insert(0, (name, _cid(raw[pos:pos + 36]), 0))
+            pos += 36
+        if all(ipfs.valid(part) for _, part, _ in parts) and index(models.Model("", "", tuple(parts))) == raw:
+            return tuple(ipfs.get(part) for _, part, _ in parts)
+    raise ValueError("Unknown kind of Lean definitions")
 
 
 def fetch(key: str) -> bytes:
@@ -12,11 +29,12 @@ def fetch(key: str) -> bytes:
         raise ValueError("Expected a DAG-CBOR property CID")
     raw = ipfs.get(key, 128)
     check_installation()
-    expression = "b" + b32encode(raw[-36:]).decode().lower().rstrip("=")
-    if not ipfs.valid(expression) or not any(
-            raw == prefix(model) + link(expression) for model in models.INSTALLED):
-        raise ValueError("Invalid predicate link or unsupported model")
+    model, expression = _cid(raw[12:48]), _cid(raw[-36:])
+    if not ipfs.valid(expression) or not ipfs.valid(model, ipfs.DAG) or raw != root(model, expression):
+        raise ValueError("Invalid property. Expected links to a predicate and its model")
     data = ipfs.get(expression, MAX_EXPR)
+    if model not in map(model_cid, models.INSTALLED):
+        data = models.pin(data, _blocks(model))
     if predicate(data) != raw:
         raise ValueError("Mismatched predicate or model")
     return data
@@ -24,14 +42,15 @@ def fetch(key: str) -> bytes:
 
 def definitions(key):
     model = models.select(fetch(key))
+    if model.blocks:
+        return b"".join(map(models.unpack, model.blocks))
     manifest = index(model)
     if ipfs.get(model_cid(model), len(manifest)) != manifest:
         raise ValueError("Incorrect definitions manifest")
     export = bytearray()
     for _, part, size in model.parts:
-        stream = zlib.decompressobj()
-        data = stream.decompress(ipfs.get(part), size + 1)
-        if not stream.eof or stream.unused_data or len(data) != size:
+        data = models.unpack(ipfs.get(part), size)
+        if len(data) != size:
             raise ValueError("Invalid Lean export chunk")
         export.extend(data)
     return bytes(export)
@@ -41,6 +60,9 @@ def publish_definitions(required):
     check_installation()
     chunks = {}
     for model in required:
+        if model.blocks:
+            chunks.update(zip((key for _, key, _ in model.parts), model.blocks, strict=True))
+            continue
         for name, key, _ in model.parts:
             if key in chunks:
                 continue

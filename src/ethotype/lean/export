@@ -31,7 +31,8 @@ def stage_premises(work, rule, components):
     return refs, "".join(declarations)
 
 
-def export(source, output, predicate=None, runtime=None, names=(), components=()):
+def export(source, output, predicate=None, runtime=None, names=(), components=(), model=None):
+    """model is a trusted source file and, unless its definitions are being exported, their export."""
     if output.exists() or output.is_symlink():
         raise FileExistsError(f"Refusing to overwrite {output}")
     pin = (ROOT / "lean-toolchain").read_text().strip()
@@ -41,11 +42,18 @@ def export(source, output, predicate=None, runtime=None, names=(), components=()
         work = Path(temp).resolve()
         elan = Path(os.environ.get("ELAN_HOME") or Path.home() / ".elan")
         data = Path(os.environ.get("XDG_DATA_HOME", ""))
-        own = (data if data.is_absolute() else Path.home() / ".local/share") / "ethotype" / f"lean-{pin.rpartition(':v')[2]}/bin"
+        installed = (data if data.is_absolute() else Path.home() / ".local/share") / "ethotype" / f"lean-{pin.rpartition(':v')[2]}/bin"
         env = dict(os.environ, ELAN_TOOLCHAIN=pin, LEAN_PATH=str(work), MIMALLOC_ALLOW_THP="0",
-                   PATH=f"{elan / 'toolchains' / pin.replace('/', '--').replace(':', '---') / 'bin'}:{own}:{os.environ['PATH']}:{elan / 'bin'}")
-        sources = []
-        if predicate is None:
+                   PATH=f"{elan / 'toolchains' / pin.replace('/', '--').replace(':', '---') / 'bin'}:{installed}:{os.environ['PATH']}:{elan / 'bin'}")
+        sources, name = [], ""
+        if model:
+            name = model[0].stem
+            sources.append(work / model[0].name)
+            sources[0].write_bytes(model[0].read_bytes())
+        if source is None:
+            module = None
+            producer = ["definitions", name]
+        elif predicate is None:
             if source.suffix != ".lean" or not source.stem.isidentifier():
                 raise ValueError("Expected Name.lean defining Name")
             module = work / "Question.lean"
@@ -66,9 +74,9 @@ def export(source, output, predicate=None, runtime=None, names=(), components=()
             count = 2 * len(paths) + len(scalars)
             target = work / "Target.lean"
             target.write_text(
-                'import Predicate\nimport ExitModel\nnamespace Target\n'
+                'import Predicate\nimport ExitModel\n' + (f'import {name}\n' if model else '') + 'namespace Target\n'
                 'def runtime : Demo.Code := runtimeCode%\n'
-                + declarations + 'def property : Demo.Code → ' + 'Nat → ' * count + 'Prop := predicate%\nend Target\n')
+                + declarations + 'def property : Demo.Code → ' + 'Nat → ' * count + f'Prop := predicate% {name}\nend Target\n')
             sources.append(target)
             module = work / "Proof.lean"
             if components:
@@ -80,21 +88,33 @@ def export(source, output, predicate=None, runtime=None, names=(), components=()
                 checker = ["validate", "predicate.expr", "runtime.hex"]
                 allowed = (0, 1)
         stage(work, env)
-        print(f"Compiling {source.name}…", file=sys.stderr, flush=True)
-        module.write_bytes(source.read_bytes())
+        if source is not None:
+            print(f"Compiling {source.name}…", file=sys.stderr, flush=True)
+            module.write_bytes(source.read_bytes())
         lean = ["lean", "-j1", "-s", "65536"]
-        for src in [ROOT / "PccPack.lean", *sources, module]:
+        for src in filter(None, [ROOT / "PccPack.lean", *sources, module]):
             subprocess.run([*lean, "-o", work / (src.stem + ".olean"), src],
                            cwd=src.parent, env=env, stdout=sys.stderr, check=True)
+        if source is None:
+            listed = subprocess.run([*lean, "--run", ROOT / "Prove.lean", *producer], cwd=work, env=env,
+                                    stdout=subprocess.PIPE, check=True).stdout.decode()
+            if not listed.strip():
+                raise ValueError(f"{model[0].name} defines nothing")
+            with output.open("xb") as dest:
+                subprocess.run(["leanexport", name, "--", *listed.split()], cwd=work, env=env, stdout=dest, check=True)
+            return
         result = "evidence.pcc" if components else "result.pcc"
         print("Exporting the Lean term…", file=sys.stderr, flush=True)
-        subprocess.run([*lean, "--run", ROOT / "Prove.lean", *producer, result],
-                       cwd=work, env=env, stdout=sys.stderr, check=True)
+        definitions = ["--model", model[1]] if model else []
+        done = subprocess.run([*lean, "--run", ROOT / "Prove.lean", *definitions, *producer, result],
+                              cwd=work, env=env, stdout=subprocess.PIPE, check=True)
+        if predicate is None and done.stdout != b"MODEL\n":
+            definitions = []  # This rule does not use the author's model.
         # Recheck with the unmodified wallet, without the producer module path.
         if not components:
             checker.append(result)
         print("Rechecking the export with the verifier…", file=sys.stderr, flush=True)
-        check = subprocess.run([ROOT / "check", *checker],
+        check = subprocess.run([ROOT / "check", *definitions, *checker],
                                cwd=work, stdout=subprocess.PIPE)
         if check.returncode not in allowed:
             raise ValueError("Wallet rejected the exported table")
@@ -106,18 +126,26 @@ def export(source, output, predicate=None, runtime=None, names=(), components=()
             raise ValueError("Wallet rejected the exported table")
         with output.open("xb") as dest:
             dest.write((work / result).read_bytes())
+        if predicate is None and definitions:
+            Path(f"{output}.model").touch(exist_ok=False)  # Tells project.build().
         sys.stdout.buffer.write(check.stdout)
 
 
 if __name__ == "__main__":
     try:
-        if len(sys.argv) >= 4 and sys.argv[1] == "--author":
-            export(Path(sys.argv[2]), Path(sys.argv[3]), names=sys.argv[4:])
+        own = None
+        if len(sys.argv) >= 4 and sys.argv[1] == "--model":
+            own = tuple(map(Path, sys.argv[2:4]))
+            del sys.argv[1:4]
+        if len(sys.argv) == 4 and sys.argv[1] == "--define":
+            export(None, Path(sys.argv[3]), model=(Path(sys.argv[2]),))
+        elif len(sys.argv) >= 4 and sys.argv[1] == "--author":
+            export(Path(sys.argv[2]), Path(sys.argv[3]), names=sys.argv[4:], model=own)
         elif len(sys.argv) >= 8 and len(sys.argv) % 2 == 0 and sys.argv[1] == "--link":
             export(Path(sys.argv[4]), Path(sys.argv[5]), Path(sys.argv[2]), Path(sys.argv[3]),
                    components=[(int(idx), Path(file)) for idx, file in zip(sys.argv[6::2], sys.argv[7::2])])
         elif len(sys.argv) == 5:
-            export(Path(sys.argv[3]), Path(sys.argv[4]), Path(sys.argv[1]), Path(sys.argv[2]))
+            export(Path(sys.argv[3]), Path(sys.argv[4]), Path(sys.argv[1]), Path(sys.argv[2]), model=own)
         else:
             raise ValueError("Usage: lean/export predicate.expr runtime.hex Proof.lean output.pcc")
     except subprocess.CalledProcessError:

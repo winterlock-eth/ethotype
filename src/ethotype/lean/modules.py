@@ -10,7 +10,7 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parent
 SOURCES = (ROOT / "Bytecode.lean", ROOT / "ExitModel.lean", ROOT / "PccCodec.lean",
-           ROOT / "Predicate.lean", ROOT / "Verify.lean")
+           ROOT / "Predicate.lean", ROOT / "PccModel.lean", ROOT / "Verify.lean")
 FILES = tuple(src.stem + ".olean" for src in SOURCES)
 
 

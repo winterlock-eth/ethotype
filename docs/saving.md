@@ -41,11 +41,12 @@ Use the short name here. The full name `winterlock.app/right-to-exit` asks the d
 | --- | --- |
 | `ethotype.toml` | Identifies this as a saved copy and records one local name and a fixed property CID. |
 | `statement.txt` | Readable rendering saved at download time. Use `ethotype show` to regenerate the expression from the checked data. |
-| `property.cbor` | The exact property block linking the predicate to the reviewed model. |
+| `property.cbor` | The exact property block linking the predicate to its model. |
 | `predicate.expr` | The portable Lean expression table, including input declarations. |
 | `definitions.ndjson` | The model's exported declarations in decompressed form. |
+| `model.zlib` | The same declarations as published, if the model isn't part of the installation. |
 
-Ethotype checks that the expression and model produce the recorded CID, compares the descriptor byte for byte and validates the export against the reviewed model's digest. The checker uses its installed model. It never runs code from the saved directory or trusts the text preview as evidence.
+Ethotype checks that the expression and model produce the recorded CID, compares the descriptor byte for byte and validates the export. It never runs code from the saved directory or trusts the text preview as evidence.
 
 The copy contains the rule. Checking a specific contract also requires its bytecode and proof data, plus access to any required chain observations. See the [right-to-exit walkthrough](https://github.com/johba37/proof-carrying-contracts/blob/main/docs/exit.md) for what the rule covers and the [offline quickstart](../examples/quickstart/) for an example with supplied proofs.
 

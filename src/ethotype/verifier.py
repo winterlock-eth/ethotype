@@ -27,14 +27,14 @@ def _replay(work, action, rule, code, raw, values=()):
     predicate.write_bytes(rule)
     source.write_text(code.hex())
     evidence.write_bytes(raw)
-    return subprocess.run([CHECKER, action, predicate, source, evidence, *map(str, values)],
+    return subprocess.run([CHECKER, *models.stage(rule, work), action, predicate, source, evidence, *map(str, values)],
                           capture_output=True, timeout=240)
 
 
 def prepare(prop, code, claim):
     """Check a standalone scalar theorem and its extracted program once."""
     if (type(code) is not bytes or not 1 <= len(code) <= MAX_RUNTIME
-            or claim.positions != (0,) or type(claim.rule) is not bytes
+            or claim.positions != (0,) or not isinstance(claim.rule, bytes)
             or type(claim.proof) is not bytes or len(claim.proof) > 1 << 20
             or identity.property_id(claim.rule) != prop):
         raise ValueError("Expected a standalone claim for the selected property and runtime")
@@ -105,7 +105,7 @@ def verify(prop, codes, rows, claims):
     unknown = (2,) * len(rows)
     try:
         if not 1 <= len(claims) <= composition.MAX_NODES or any(
-                not isinstance(c, Claim) or type(c.rule) is not bytes or type(c.proof) is not bytes
+                not isinstance(c, Claim) or not isinstance(c.rule, bytes) or type(c.proof) is not bytes
                 or len(c.proof) > 1 << 20 or type(c.positions) is not tuple for c in claims):
             return unknown
         identity.check_installation()

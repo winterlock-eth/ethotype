@@ -116,11 +116,11 @@ def readPredicate (env : Kernel.Environment) (path : String) : IO (Expr × Input
   let inputs ← inputShape header
   let some body := (decode rows).bind (·.back?) | throw <| IO.userError "invalid predicate table"
   let decl := Declaration.defnDecl {
-    name := `Wallet.predicate, levelParams := [], type := predicateType inputs.arity,
+    name := `_pcc.predicate, levelParams := [], type := predicateType inputs.arity,
     value := body, hints := .abbrev, safety := .safe }
   let .ok checked := env.addDeclCore 5000000 8192 decl none
     | throw <| IO.userError "kernel rejected predicate"
-  discard <| (audit checked `Wallet.predicate).run {}
+  discard <| (audit checked `_pcc.predicate).run {}
   return (body, inputs)
 
 def readPremise (env : Kernel.Environment) (path : String) : IO (Expr × Inputs) := do
@@ -129,10 +129,10 @@ def readPremise (env : Kernel.Environment) (path : String) : IO (Expr × Inputs)
   return (rule, inputs)
 
 -- Used only in the fixed local Target.lean supplied by the developer tool.
-elab "predicate%" : term => do
+elab "predicate%" own:(ident)? : term => do
   let (header, _) ← readTable "predicate.expr"
-  let model := if (← inputShape header).codes > 0 then `Bytecode else `ExitModel
-  let base ← importModules #[{module := model}] {}
+  let models := if (← inputShape header).codes > 0 then #[`Bytecode] else #[`ExitModel] ++ (own.map (·.getId)).toArray
+  let base ← importModules (models.map fun name => {module := name}) {}
   return (← readPredicate base.toKernelEnv "predicate.expr").1
 
 elab "premise% " n:num : term => do

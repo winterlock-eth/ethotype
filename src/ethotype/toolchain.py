@@ -69,7 +69,7 @@ def needed(name):
     path = PurePosixPath(name)
     parts = path.parts[1:]  # Without the name of the release.
     if len(parts) < 2 or parts[0] != "lib":
-        return parts[:1] in (("LICENSE",), ("LICENSES",)) or parts in (("bin", "lean"), ("bin", "cadical"))
+        return parts[:1] in (("LICENSE",), ("LICENSES",)) or parts in (("bin", "lean"), ("bin", "leanexport"), ("bin", "cadical"))
     base, _, suffix = path.name.partition(".")
     if base.startswith("lib"):
         shared = ".so" in path.name or suffix.endswith("dylib")

@@ -165,7 +165,7 @@ ethotype fetch --definitions "$property" > model.ndjson
 ethotype fetch --raw "$property" > property.cbor
 ```
 
-Each property links a Lean expression and one [installed model](../src/ethotype/models.py). For the exit example the model is [ExitModel](../src/ethotype/lean/ExitModel.lean). The 48-hour deadline lives in [the expression](../examples/wallet-rules/RightToExit.lean). `show` renders it in Lean. `fetch --definitions` checks all five blocks and emits the shared export of 694 declarations (1,298,108 bytes).
+Each property links a Lean expression and one [model](../src/ethotype/models.py), the definitions that the expression uses. A wallet downloads a model that it doesn't have. For the exit example the model is [ExitModel](../src/ethotype/lean/ExitModel.lean). The 48-hour deadline lives in [the expression](../examples/wallet-rules/RightToExit.lean). `show` renders it in Lean. `fetch --definitions` checks all five blocks and emits the shared export of 694 declarations (1,298,108 bytes).
 
 ```mermaid
 flowchart TD
@@ -229,7 +229,7 @@ The developer uses the following command on a running Kubo node with the publish
 ethotype publish proof "$property" runtime.hex --lean Proof.lean
 ```
 
-Pass only trusted local source to `--lean`. The developer compiles it locally. The wallet checks proof data against its existing model without loading the developer's source.
+Pass only trusted local source to `--lean`. The developer compiles it locally. The wallet checks proof data against the model that the rule pins without loading the developer's source.
 
 ## What each participant does
 
@@ -241,8 +241,8 @@ The [private harness](../tests/integration/local.py) starts ordinary Kubo nodes.
 
 ## What the result means
 
-**PASS (0)** proves the selected property in the installed model. **FAIL (1)** proves its negation. **UNKNOWN (2)** means the check could not establish either result. Missing, invalid or unavailable evidence must never count as approval.
+**PASS (0)** proves the selected property in its model. **FAIL (1)** proves its negation. **UNKNOWN (2)** means the check could not establish either result. Missing, invalid or unavailable evidence must never count as approval.
 
-The wallet trusts its installed Lean toolchain, [proof checker](../src/ethotype/lean/Verify.lean), model and Ethereum RPC endpoint. The checker requires an exact match to the expected property encoding and checks the installed toolchain file and model sources against recorded hashes. The kernel checks the proof against the exact statement the wallet builds from the runtime and policy. No downloaded Lean source runs. Providers can withhold evidence or delay discovery. A block number alone does not establish finality or authenticate chain data.
+The wallet trusts its installed Lean toolchain, [proof checker](../src/ethotype/lean/Verify.lean), the rule with its model and the Ethereum RPC endpoint. The checker requires an exact match to the expected property encoding and checks the installed toolchain file and model sources against recorded hashes. The kernel checks the proof against the exact statement the wallet builds from the runtime and policy. No downloaded Lean source runs. Providers can withhold evidence or delay discovery. A block number alone does not establish finality or authenticate chain data.
 
 The [right-to-exit example](https://github.com/johba37/proof-carrying-contracts/blob/main/docs/exit.md#what-counts-as-a-switch-in-this-demo) checks the ability to change a pointer, assumes the user can act as owner, and does not establish how a real wallet routes calls through that pointer.

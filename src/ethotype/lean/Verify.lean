@@ -1,4 +1,5 @@
 import Predicate
+import PccModel
 import Lean.PrettyPrinter
 open Lean PCC
 
@@ -21,7 +22,7 @@ private structure Evidence where
 
 private def readEvidence (path : String) (code : Demo.Code) (digest : String)
     (linked := false) : IO Evidence := do
-  let (header, rows) ← readTable path
+  let (header, rows) ← readTable path proofBytes
   -- Each of up to eight references adds a selector and a predicate CID.
   unless header.utf8ByteSize ≤ (if linked then 714 else 90) do
     throw <| IO.userError "invalid proof header"
@@ -29,7 +30,7 @@ private def readEvidence (path : String) (code : Demo.Code) (digest : String)
     | throw <| IO.userError "invalid proof header"
   unless size == toString code.size && hash == digest do
     throw <| IO.userError "invalid proof header"
-  let some terms := decode rows (some code.bytes) | throw <| IO.userError "invalid expression table"
+  let some terms := decode rows (some code.bytes) proofRows | throw <| IO.userError "invalid expression table"
   let some proof := terms.back? | throw <| IO.userError "missing proof"
   return ⟨sign, extra, terms, proof⟩
 
@@ -39,11 +40,11 @@ private def Evidence.evaluator (data : Evidence) (base : Kernel.Environment)
   let some value := (nat index).bind (fun i => data.terms[i]?)
     | throw <| IO.userError "invalid evaluator"
   let decl := Declaration.defnDecl {
-    name := `Wallet.evaluate, levelParams := [], type := bindInputs count (mkConst `Bool),
+    name := `_pcc.evaluate, levelParams := [], type := bindInputs count (mkConst `Bool),
     value, hints := .abbrev, safety := .safe }
   let .ok checked := base.addDeclCore 5000000 8192 decl none
     | throw <| IO.userError "kernel rejected evaluator"
-  discard <| (audit checked `Wallet.evaluate).run {}
+  discard <| (audit checked `_pcc.evaluate).run {}
   return value
 
 private def evaluateInputs (base : Kernel.Environment) (evaluator : Expr) (count : Nat)
@@ -60,7 +61,7 @@ private def evaluateInputs (base : Kernel.Environment) (evaluator : Expr) (count
     let eq := mkApp3 (mkConst `Eq [.succ .zero]) (mkConst `Bool) test (mkConst result)
     let refl := mkApp2 (mkConst `Eq.refl [.succ .zero]) (mkConst `Bool) (mkConst result)
     let answer := Declaration.thmDecl {
-      name := `Wallet.result, levelParams := [], type := eq, value := refl }
+      name := `_pcc.result, levelParams := [], type := eq, value := refl }
     if let .ok _ := base.addDeclCore 5000000 8192 answer none then
       return label
   throw <| IO.userError "evaluator did not reduce to a Boolean"
@@ -200,7 +201,7 @@ private def checkGraph (base : Kernel.Environment) (file : String → String) : 
     -- Store one checked theorem per node. A diamond reuses the same fact
     -- without expanding its complete proof at every parent.
     let goal := conclusion (← applyCodes rule codes) evaluator inputs.count
-    let name := Name.str `Wallet s!"node{i}"
+    let name := Name.str `_pcc s!"node{i}"
     derived ← addTheorem derived name goal proof
     facts := facts.push ⟨node.subjects, rule, mkConst name⟩
     result := some (inputs.count, evaluator)
@@ -220,21 +221,25 @@ private def verifyLink (base : Kernel.Environment) (dir : String) (validate : Bo
   let file := fun (name : String) => (System.FilePath.mk dir / name).toString
   if validate then validateLink base file else checkGraph base file
 
+-- Whether an installed model or the rule's own one defines this name.
+-- Definitions that a rule brings along are the only ones without a module.
+private def belongs (env : Environment) (name : Name) (models : List Name) : Bool :=
+  match env.getModuleIdxFor? name with
+  | some i => env.header.moduleNames[i]?.any models.contains
+  | none => env.contains name
+
 -- Display only. Expand one application of a definition supplied by the
 -- installed model, without unfolding arbitrary Lean library internals.
 private def expandModel? (env : Environment) (model : Name) (rule : Expr) : Option Expr := do
   let .lam binder type body info := rule | none
   let .const name [] := body.getAppFn | none
-  let idx ← env.getModuleIdxFor? name
-  guard (env.header.moduleNames[idx]? == some model)
+  guard (belongs env name [model])
   let some (.defnInfo decl) := env.find? name | none
   return Expr.lam binder type (decl.value.beta body.getAppArgs) info
 
 -- Look up a declaration directly. Never parse the supplied name as Lean code.
 private def modelDefinition? (env : Environment) (name : Name) : Option DefinitionVal := do
-  let idx ← env.getModuleIdxFor? name
-  let moduleName ← env.header.moduleNames[idx]?
-  guard (moduleName == `Bytecode || moduleName == `ExitModel)
+  guard (belongs env name [`Bytecode, `ExitModel])
   let some (.defnInfo decl) := env.find? name | none
   return decl
 
@@ -261,6 +266,9 @@ private def inspectPredicate (env : Environment) (model : Name) (path : String)
   IO.println text
 
 def main (args : List String) : IO Unit := do
+  let (definitions, args) := match args with
+    | "--model" :: path :: rest => (some path, rest)
+    | _ => (none, args)
   let label :: rest := args | throw <| IO.userError "missing model"
   let model ← match label with
     | "Bytecode" => pure `Bytecode
@@ -270,11 +278,14 @@ def main (args : List String) : IO Unit := do
   -- `audit` relies on this. Only the verifier itself may add anything to the model.
   unless env.header.moduleNames.toList.dropWhile (· != model) == model :: verifierModules do
     throw <| IO.userError "unexpected modules beside the model"
+  let env ← match definitions with
+    | some path => pure <| Environment.ofKernelEnv (← Model.load env.toKernelEnv path)
+    | none => pure env
   let base := env.toKernelEnv
   match rest with
   | ["inspect", path] => inspectPredicate env model path none
   | ["inspect", path, name] => inspectPredicate env model path (some name.toName)
   | ["link-validate", dir] | ["link-check", dir] =>
-    unless model == `Bytecode do throw <| IO.userError "link requires Bytecode model"
+    unless model == `Bytecode && definitions.isNone do throw <| IO.userError "link requires Bytecode model"
     verifyLink base dir (rest.head? == some "link-validate")
   | _ => verify base rest

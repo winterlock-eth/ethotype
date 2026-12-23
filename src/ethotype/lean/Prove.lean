@@ -1,5 +1,6 @@
 import PccPack
 import Predicate
+import PccModel
 open Lean PCC.Producer
 
 -- A developer supplies one closed theorem in a locally compiled Proof module.
@@ -32,7 +33,7 @@ private def certificate (env : Environment) (inputs : PCC.Inputs) (refs : List S
   return (sign, mkConst `certificate)
 
 private def write (base env : Environment) (header : String) (term : Expr) (path : String)
-    (runtime : Option Nat := none) (evaluated := false) (refs : List String := []) : IO Unit := do
+    (runtime : Option Nat := none) (evaluated := false) (refs : List String := []) : IO Table := do
   let (header, start) ← if evaluated then do
     let (index, table) ← (pack base env runtime (mkConst `evaluate)).run {}
     pure (String.intercalate " " (header :: toString index :: refs), table)
@@ -40,17 +41,48 @@ private def write (base env : Environment) (header : String) (term : Expr) (path
   else pure (header, {})
   let (_, t) ← (pack base env runtime term).run start
   IO.FS.writeFile path (String.intercalate "\n" (header :: t.rows.toList) ++ "\n")
+  return t
 
-def produce (args : List String) : IO Unit := do
+-- Everything that a model file defines, apart from its theorems. An export adds what these need.
+private def definitions (model : Name) : IO Unit := do
+  let env ← importModules #[{module := model}] {}
+  let some i := env.getModuleIdx? model | throw <| IO.userError "missing model"
+  for info in env.header.moduleData[i]!.constants do
+    -- Notation and tactics of the author have no place in the meaning of a rule.
+    let syntactic := info.type.getUsedConstants.any (`Lean).isPrefixOf
+    if (info matches .defnInfo _ | .inductInfo _) && !info.isUnsafe && !info.isPartial && !syntactic then
+      IO.println (info.name.toString false)
+
+-- The environment that checks this rule or proof. The packer spells out everything else.
+-- `definitions` is the export of the author's own model.
+private def installed (definitions : Option String) (producer : Environment) : IO Environment := do
+  let some path := definitions | importModules #[{module := `ExitModel}] {}
+  try discard <| PCC.Model.load producer.toKernelEnv path
+  catch e => throw <| IO.userError s!"The Lean source of the model differs from the definitions that the rule pins. {e}"
+  let base ← importModules #[{module := `Bytecode}] {}
+  return Environment.ofKernelEnv (← PCC.Model.load base.toKernelEnv path)
+
+private def produce (own : Option String) (args : List String) : IO Unit := do
+  if let ["definitions", model] := args then return ← definitions model.toName
   if let ["author", name, header, path] := args then
-    let base ← importModules #[{module := `ExitModel}] {}
     let count := (← PCC.inputShape header).arity
     let env ← importModules #[{module := `Question}] {}
+    let base ← installed own env
     let some (.defnInfo info) := env.find? name.toName
       | throw <| IO.userError s!"expected def {name}"
     unless info.levelParams.isEmpty && (Kernel.isDefEq env {} info.type (PCC.predicateType count)).toOption == some true do
       throw <| IO.userError "predicate arguments must match declared inputs (two Nats for code:SLOT), returning Prop"
-    return ← write base env header (mkConst name.toName) path
+    let rule := mkConst name.toName
+    let table ← write base env header rule path
+    if own.isSome then
+      -- A rule that needs nothing from the author's model keeps the CID it would have without one.
+      let without ← installed none env
+      if table.ids.any fun e _ => match e with
+          | .const n _ | .proj n _ _ => base.contains n && !without.contains n
+          | _ => false then
+        IO.println "MODEL"
+      else discard <| write without env header rule path
+    return
   let (runtime, digest, refs, path) ← match args with
     | ["certificate", runtime, digest, path] => pure (runtime, digest, [], path)
     | "link" :: runtime :: digest :: rest => do
@@ -62,14 +94,15 @@ def produce (args : List String) : IO Unit := do
   let inputs ← PCC.inputShape header
   if inputs.codes > 0 && refs.isEmpty then
     throw <| IO.userError "code inputs require a link certificate"
-  let model := if refs.isEmpty then `ExitModel else `Bytecode
-  let base ← importModules #[{module := model}] {}
   let code ← PCC.readRuntime runtime
   let env ← importModules #[{module := `Proof}] {}
+  let base ← if refs.isEmpty then installed own env else importModules #[{module := `Bytecode}] {}
   let (sign, proof) ← certificate env inputs refs
-  write base env s!"proof-v2 {sign} {code.size} {digest}" proof path (some code.bytes)
+  discard <| write base env s!"proof-v2 {sign} {code.size} {digest}" proof path (some code.bytes)
     (inputs.count > 0) refs
 
 def main (args : List String) : IO Unit := do
   initSearchPath (← findSysroot)
-  produce args
+  match args with
+  | "--model" :: own :: rest => produce (some own) rest
+  | _ => produce none args

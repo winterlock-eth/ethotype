@@ -59,7 +59,7 @@ def render():
 
     lines.extend((".SH VERIFICATION",
                   "Use ethotype show to inspect the exact rule and the order of its inputs. "
-                  "A PASS covers only that rule in the installed model. "
+                  "A PASS covers only that rule, in the model that it pins. "
                   "Obtain expected values independently of the deployment being checked.",
                   ".PP",
                   "Use a 20-byte hex address starting with 0x to check a deployment. "

@@ -33,7 +33,7 @@ def suites(flows):
     yield "quickstart", [ROOT / "tools/examples", "quickstart"], ROOT
     for name in FLOWS if flows else ():
         yield f"flow/{name}", [ROOT / "tools/examples", name], ROOT
-    for name in ("author", "catalog") if flows else ():
+    for name in ("author", "catalog", "model") if flows else ():
         yield f"flow/{name}", [sys.executable, "-EsBu", ROOT / f"tests/integration/{name}_flow.py"], ROOT
 
 

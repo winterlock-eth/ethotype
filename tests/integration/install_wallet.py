@@ -10,7 +10,7 @@ VERIFIER = (
     "ethotype/composition.py", "ethotype/content.py", "ethotype/identity.py",
     "ethotype/inputs.py", "ethotype/models.py", "ethotype/verifier.py", "ethotype/predicate.py",
     "ethotype/lean/modules.py", "ethotype/lean/runtime.py", "ethotype/lean/lean-toolchain", "ethotype/lean/Bytecode.lean",
-    "ethotype/lean/ExitModel.lean", "ethotype/lean/PccCodec.lean", "ethotype/lean/Predicate.lean", "ethotype/lean/check", "ethotype/lean/Verify.lean",
+    "ethotype/lean/ExitModel.lean", "ethotype/lean/PccCodec.lean", "ethotype/lean/PccModel.lean", "ethotype/lean/Predicate.lean", "ethotype/lean/check", "ethotype/lean/Verify.lean",
 )
 FILES = VERIFIER + (
     "ethotype/__main__.py", "ethotype/cli.py", "ethotype/commands.py", "ethotype/ipfs.py",

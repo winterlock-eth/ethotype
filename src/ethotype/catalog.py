@@ -143,6 +143,7 @@ def document(text):
     except ImportError:
         raise ValueError("Local catalogs need Python 3.11 or later") from None
     obj = tomllib.loads(text)
+    obj.pop("model", None)  # Only authors use it. See project.model().
     indexes = obj.pop("indexes", [])
     if set(obj) != {"properties"} or not isinstance(obj["properties"], dict) or not isinstance(indexes, list):
         raise ValueError("Expected a single [properties] table, with an optional list of proof indexes above it")

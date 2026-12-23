@@ -54,7 +54,23 @@ ethotype id size-limit
 
 The build prints the catalog CID on stdout and the rules and sizes on stderr. It inlines local helpers, exports the predicate as a compact Lean expression, and checks its type and dependencies with the installed kernel. It rejects unfinished terms and unauthorized axioms. Review what the predicate actually says. Lean can also type-check a rule that always returns true.
 
-Keep one file per property in the project directory. Put any helper definitions in that file. Import [Bytecode](../src/ethotype/lean/Bytecode.lean) for byte-level rules or [ExitModel](../src/ethotype/lean/ExitModel.lean) for the exit interpreter. The exported predicate determines the model. A reference to an `Exit.*` constant or projection selects the exit environment. Other rules use the smaller bytecode environment. A proof must work in the same environment as its rule. The current portable format supports closed predicates over that environment and a bounded subset of Lean expressions. Arbitrary external packages and new inductive types are outside this first version.
+Keep one file per property in the project directory. Put any helper definitions in that file. Import [Bytecode](../src/ethotype/lean/Bytecode.lean) for byte-level rules or [ExitModel](../src/ethotype/lean/ExitModel.lean) for the exit interpreter. A proof must work with the same definitions as its rule. The portable format supports closed predicates and a bounded subset of Lean expressions.
+
+## Bring your own definitions
+
+Some rules need more than byte access or the exit interpreter, for example a list of all instructions or a larger part of the EVM. Put such definitions into one Lean file and name it at the top of `ethotype.toml`, above `[properties]`.
+
+```toml
+model = "Opcodes.lean"
+```
+
+Rules and proofs can then `import Opcodes`. The file itself can import `Bytecode` or `ExitModel`. New inductive types, structures and recursive functions are fine. Axioms, `sorry` and unsafe code are not. `build` exports what the file defines, and `publish` uploads the export with the rules that use it. Theorems, notation and tactics stay with you.
+
+Wallets need no update. They fetch the definitions with the rule and check them with Lean's kernel. The CID of the rule covers them, so any change to a definition gives the rule a new CID. Rules that use none of your definitions keep the CID that they have without the file.
+
+Whoever writes a proof for such a rule needs your Lean file and the same line in their `ethotype.toml`. The compressed export is limited to 1 MiB.
+
+[This example](../examples/own-model/) asks whether a contract is free of instructions that run foreign code.
 
 ## Publish the reviewed build
 

@@ -60,7 +60,7 @@ class Transport(unittest.TestCase):
         for term, selected, wrong in ((TERM, models.BYTECODE, models.EXIT),
                                       (EXIT_RULE, models.EXIT, models.BYTECODE)):
             self.assertEqual(models.select(term), selected)
-            forged = dag.prefix(wrong) + dag.link(ipfs.cid(term))
+            forged = dag.root(dag.model_cid(wrong), ipfs.cid(term))
             with patch.object(ipfs, "get", side_effect=[forged, term]), self.assertRaises(ValueError):
                 dag.fetch(ipfs.cid(forged, ipfs.DAG))
         self.assertEqual(dag.model_cid(models.EXIT),

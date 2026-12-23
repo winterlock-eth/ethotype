@@ -1,4 +1,5 @@
 """Offline compilation of trusted author projects. Publishing never compiles a project."""
+from base64 import b64decode, b64encode
 from hashlib import sha256
 import json
 from pathlib import Path
@@ -6,8 +7,10 @@ import re
 import subprocess
 import sys
 import tempfile
+import tomllib
+import zlib
 
-from . import catalog, inputs as arguments, ipfs, library, property_dag
+from . import catalog, inputs as arguments, ipfs, library, models, property_dag
 
 BUILD = Path(".ethotype-build.json")
 STARTER = """import Bytecode
@@ -31,6 +34,28 @@ def init():
     print("Created ethotype.toml and SizeLimit.lean. Edit the rule, then run ethotype build.")
 
 
+def _source(filename, purpose):
+    if not isinstance(filename, str) or not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]*\.lean", filename):
+        raise ValueError(f"{purpose} must name a local Lean file such as SizeLimit.lean")
+    path = Path(filename)
+    if path.is_symlink() or not path.is_file():
+        raise ValueError(f"Expected a regular file in this directory for {purpose}")
+    return path
+
+
+def model():
+    """The Lean file with the author's own definitions, if ethotype.toml names one."""
+    if not catalog.FILE.is_file():
+        return None
+    filename = tomllib.loads(catalog.read_text()).get("model")
+    if filename is None:
+        return None
+    path = _source(filename, "model")
+    if path.stem in ("Bytecode", "ExitModel", "Predicate", "Proof", "Question", "Target", "Verify") or path.stem.startswith("Pcc"):
+        raise ValueError(f"Rename {filename}. Ethotype uses that name itself")
+    return path
+
+
 def inputs():
     entries = catalog.table(catalog.read_text())
     files = {}
@@ -42,13 +67,27 @@ def inputs():
             arguments.header(names)
         else:
             filename, names = spec, []
-        if not isinstance(filename, str) or not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]*\.lean", filename):
-            raise ValueError(f"{label} must name a local Lean file such as SizeLimit.lean")
-        path = Path(filename)
-        if path.is_symlink() or not path.is_file():
-            raise ValueError(f"Expected a regular file in this directory for {label}")
-        files[label] = [filename, sha256(path.read_bytes()).hexdigest(), *names]
+        files[label] = [filename, sha256(_source(filename, label).read_bytes()).hexdigest(), *names]
+    if own := model():
+        # No label can contain a dot.
+        files[own.name] = [own.name, sha256(own.read_bytes()).hexdigest()]
     return files
+
+
+def _export(*args):
+    return subprocess.run([sys.executable, "-IB", property_dag.ROOT / "lean/export", *args], stdout=sys.stderr, timeout=360)
+
+
+def _define(own, work):
+    """Compile the author's model into one block."""
+    print(f"Exporting the definitions in {own}…", file=sys.stderr, flush=True)
+    target = work / "definitions.ndjson"
+    if _export("--define", own.absolute(), target).returncode:
+        raise ValueError(f"Rejected {own}")
+    block = zlib.compress(target.read_bytes(), level=9)
+    if len(block) > ipfs.MAX_BLOCK:
+        raise ValueError(f"The definitions in {own} exceed 1 MiB compressed")
+    return block
 
 
 def entries(terms):
@@ -75,15 +114,20 @@ def build():
         # This is the only file owned by the build command.
         if not BUILD.is_file() or not BUILD.read_bytes().startswith(b'{"catalog":'):
             raise ValueError(f"Refusing to overwrite unrelated {BUILD}")
-    terms = {}
+    terms, own = {}, model()
     with tempfile.TemporaryDirectory() as work:
+        work = Path(work).resolve()
+        block = _define(own, work) if own else None
+        extra = ["--model", own.absolute(), work / "definitions.ndjson"] if own else []
         for i, (name, (filename, _, *names)) in enumerate(sorted(sources.items())):
-            target = Path(work).resolve() / f"{i}.expr"
-            result = subprocess.run([property_dag.ROOT / "lean/author", Path(filename).absolute(), target, *names],
-                                    stdout=sys.stderr, timeout=360)
-            if result.returncode:
+            if own and name == own.name:
+                continue
+            target = work / f"{i}.expr"
+            if _export(*extra, "--author", Path(filename).absolute(), target, *names).returncode:
                 raise ValueError(f"Rejected {filename}")
             data = target.read_bytes()
+            if Path(f"{target}.model").exists():
+                data = models.pin(data, (block,))
             if arguments.names(data) != tuple(names):
                 raise ValueError("Unexpected predicate input declarations")
             raw = property_dag.predicate(data)
@@ -94,6 +138,9 @@ def build():
     key = snapshot(terms)
     # The cache is private to the working tree. Never upload source filenames or digests.
     artifact = {"catalog": key, "inputs": sources, "terms": {k: v.decode() for k, v in terms.items()}}
+    if own:
+        artifact["model"] = {"block": b64encode(block).decode(),
+                             "labels": [name for name, term in terms.items() if isinstance(term, models.Rule)]}
     with tempfile.NamedTemporaryFile(dir=".", delete=False) as tmp:
         tmp.write(catalog.canonical(artifact))
     staged = Path(tmp.name)
@@ -109,16 +156,20 @@ def read():
     if not BUILD.is_file() or BUILD.is_symlink():
         raise ValueError("Run ethotype build in the trusted author project first")
     sources = inputs()
-    if BUILD.stat().st_size > len(sources) * (2 * property_dag.MAX_EXPR + 1024):
+    if BUILD.stat().st_size > len(sources) * (2 * property_dag.MAX_EXPR + 1024) + 2 * ipfs.MAX_BLOCK:
         raise ValueError("Oversized build artifact")
     obj = json.loads(BUILD.read_bytes())
     if not isinstance(obj, dict) or obj.get("inputs") != sources:
         raise ValueError("Project changed. Run ethotype build again")
     data = obj.get("terms")
-    if (not isinstance(data, dict) or data.keys() != sources.keys()
+    own = model()
+    if (not isinstance(data, dict) or data.keys() != sources.keys() - ({own.name} if own else set())
             or not all(isinstance(v, str) for v in data.values())):
         raise ValueError("Invalid project build")
     terms = {name: value.encode() for name, value in data.items()}
+    if own:
+        block = b64decode(obj["model"]["block"])
+        terms |= {name: models.pin(terms[name], (block,)) for name in obj["model"]["labels"]}
     for name, term in terms.items():
         if arguments.names(term) != tuple(sources[name][2:]):
             raise ValueError("Inconsistent predicate inputs. Run ethotype build again")

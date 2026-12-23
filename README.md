@@ -31,7 +31,7 @@ To check a deployed contract on Ethereum, give its address instead of `--runtime
 | FAIL | The rule does not hold. This is proved too. | 1 |
 | UNKNOWN | No valid proof either way. Never treat this as a pass. | 2 |
 
-A PASS covers that rule, for those bytes, in the installed model of the EVM. [What you still have to trust](docs/assumptions.md)
+A PASS covers that rule, for those bytes, in the rule's own model of the EVM. [What you still have to trust](docs/assumptions.md)
 
 ## Prove your own contract
 
@@ -63,7 +63,7 @@ tools/npm build       # the npm packages, into dist/npm
 tools/npm trial       # install them from there into an empty home and check a contract
 ```
 
-`src/ethotype/lean` holds the checker and its models. Published property IDs depend on those models, so a changed byte there makes the checker refuse to run.
+`src/ethotype/lean` holds the checker and its models. Published property IDs depend on `Bytecode.lean` and `ExitModel.lean`, so a changed byte there makes the checker refuse to run.
 
 ## License
 

@@ -1,0 +1,100 @@
+#!/usr/bin/env python3
+"""A rule can bring its own Lean definitions. Try to smuggle something past the checker with them."""
+from concurrent.futures import ThreadPoolExecutor
+import json
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[2]
+LEAN = ROOT / "src/ethotype/lean"
+EXAMPLE = ROOT / "examples/own-model"
+
+
+def run(*args, status=0):
+    result = subprocess.run(args, capture_output=True, text=True, timeout=300)
+    assert result.returncode == status, (args, result.returncode, result.stdout, result.stderr[-1500:])
+    return result
+
+
+def main(work):
+    good = work / "good.ndjson"
+    rule, code = work / "rule.expr", work / "code.hex"
+    export = [sys.executable, "-IB", LEAN / "export"]
+    model = ["--model", EXAMPLE / "Opcodes.lean", good]
+    code.write_text("60f400")
+    run(*export, "--define", EXAMPLE / "Opcodes.lean", good)
+    run(*export, *model, "--author", EXAMPLE / "OwnCodeOnly.lean", rule)
+    assert (work / "rule.expr.model").exists()
+    run(*export, *model, rule, code, EXAMPLE / "Proof.lean", work / "proof")
+
+    lines = good.read_text().splitlines()
+    rows = [json.loads(line) for line in lines]
+    strings = {row["in"]: row["str"] for row in rows if "str" in row}
+
+    def name(i):
+        return "" if i == 0 else (name(strings[i]["pre"]) + "." + strings[i]["str"]).lstrip(".") if i in strings else "?"
+
+    found = {name(row["def"]["name"]): i for i, row in enumerate(rows) if "def" in row}
+    record = next(i for i, row in enumerate(rows) if "inductive" in row
+                  and name(row["inductive"]["types"][0]["name"]) == "Opcodes.Instruction")
+
+    def changed(i, edit):
+        row = json.loads(lines[i])
+        edit(row)
+        return "\n".join([*lines[:i], json.dumps(row), *lines[i + 1:]]) + "\n"
+
+    def redefine(target, source):
+        value = rows[found[source]]["def"]["value"]
+        return changed(found[target], lambda row: row["def"].update(value=value))
+
+    def extra(*more):
+        return "\n".join([*lines, *(json.dumps(row) for row in more)]) + "\n"
+
+    # A proof of False, in every form that the format offers.
+    free = 1 + max(row.get("in", 0) for row in rows)
+    term = 1 + max(row.get("ie", 0) for row in rows)
+    false = [{"in": free, "str": {"pre": 0, "str": "False"}}, {"in": free + 1, "str": {"pre": 0, "str": "cheat"}},
+             {"ie": term, "const": {"name": free, "us": []}}]
+    cheat = {"name": free + 1, "levelParams": [], "type": term}
+    cases = {
+        "differs from the installed Lean": redefine("Demo.Code.read", "Opcodes.length"),
+        "is a new axiom": extra(*false, {"axiom": {**cheat, "isUnsafe": False}}),
+        "is a new opaque": extra(*false, {"opaque": {**cheat, "value": term, "isUnsafe": False, "all": [free + 1]}}),
+        "the kernel rejected cheat": extra(*false, {"thm": {**cheat, "value": term, "all": [free + 1]}}),
+        "the kernel rejected Opcodes.length": changed(
+            found["Opcodes.length"], lambda row: row["def"].update(value=row["def"]["type"])),
+        "unsafe definition": changed(found["Opcodes.length"], lambda row: row["def"].update(safety="unsafe")),
+        "unsafe inductive type": changed(record, lambda row: row["inductive"]["types"][0].update(isUnsafe=True)),
+        "Opcodes.Instruction.rec differs": changed(
+            record, lambda row: row["inductive"]["recs"][0].update(type=row["inductive"]["types"][0]["type"])),
+        "missing constructor": changed(record, lambda row: row["inductive"].update(ctors=[])),
+        "Opcodes.length differs": extra({"def": {**rows[found["Opcodes.length"]]["def"],
+                                                  "value": rows[found["Opcodes.sweep"]]["def"]["value"]}}),
+        "unknown expression": extra({"def": {**rows[found["Opcodes.length"]]["def"], "value": term + 99}}),
+        "unsupported declaration": extra({"surprise": {}}),
+        "unknown format": good.read_text().replace('"version":"3.1.0"', '"version":"9.9.9"'),
+        "invalid size or end": good.read_text()[:-1],
+        "kernel rejected predicate": "\n".join(lines[:min(record, *(found[n] for n in found if n.startswith("Opcodes")))]) + "\n",
+    }
+
+    def attack(item):
+        i, (reason, text) = item
+        path = work / f"bad{i}.ndjson"
+        path.write_text(text)
+        result = run(LEAN / "check", "--model", path, "verify", rule, code, work / "proof", status=2)
+        return None if reason in result.stderr and not result.stdout else (reason, result.stdout, result.stderr[-300:])
+
+    with ThreadPoolExecutor(4) as pool:
+        wrong = list(filter(None, pool.map(attack, enumerate(cases.items()))))
+    assert not wrong, wrong
+    # The same rule and proof pass with the real definitions, and never without any.
+    assert run(LEAN / "check", "--model", good, "verify", rule, code, work / "proof").stdout == "PASS\n"
+    assert not run(LEAN / "check", "verify", rule, code, work / "proof", status=2).stdout
+    print(f"The checker refused {len(cases)} kinds of changed definitions")
+
+
+if __name__ == "__main__":
+    with tempfile.TemporaryDirectory() as directory:
+        main(Path(directory).resolve())

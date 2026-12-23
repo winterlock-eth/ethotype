@@ -33,6 +33,10 @@ def _file(path, limit):
 
 
 def _check_export(model, data):
+    if model.blocks:
+        if data != b"".join(map(models.unpack, model.blocks)):
+            raise ValueError("definitions.ndjson differs from the model of this rule")
+        return data
     if sha256(data).hexdigest() != EXPORTS[model]:
         raise ValueError(f"definitions.ndjson differs from the reviewed {model.module} model")
     return data
@@ -47,6 +51,8 @@ def definitions(rule):
     """Read an offline export from a saved copy or a full author installation."""
     identity.check_installation()
     model = models.select(rule)
+    if model.blocks:
+        return b"".join(map(models.unpack, model.blocks))
     if saved():
         return _export(Path("."), model)
     parts = []
@@ -79,6 +85,10 @@ def read(path=Path(".")):
         raise ValueError("A saved copy needs one fixed property CID in ethotype.toml")
     (name, key), = entries.items()
     rule = _file(path / "predicate.expr", models.MAX_EXPR)
+    # Decompression can't be undone reliably. So a copy also keeps the blocks that the CID covers.
+    blocks = [_file(path / f"{part}.zlib", 1 << 20) for part in ("model", "tail") if (path / f"{part}.zlib").exists()]
+    if blocks:
+        rule = models.pin(rule, blocks)
     descriptor = _descriptor(key, rule)
     if _file(path / "property.cbor", len(descriptor)) != descriptor:
         raise ValueError("property.cbor does not match the property CID")
@@ -100,6 +110,8 @@ def save(path, name, key, rule, statement, definitions_data=None):
         "statement.txt": (statement.rstrip() + "\n").encode(),
         "ethotype.toml": f'{HEADER}[properties]\n{name} = "{key}"\n'.encode(),
     }
+    model = models.select(rule)
+    files.update({f"{part}.zlib": block for (part, _, _), block in zip(model.parts, model.blocks)})
     # Exclusive creation also protects an empty directory or dangling symlink.
     # Roll back only our own files. Write the catalog last.
     try:

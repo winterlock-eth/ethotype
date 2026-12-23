@@ -16,6 +16,10 @@ def small (s : String) : Option Nat := do
   guard (n ≤ 8)
   return n
 
+-- Rules stay readable. Proofs can be longer, see composition.MAX_PROOF.
+def proofBytes := 1048576
+def proofRows := 65536
+
 def decode (rows : List String) (runtime : Option Nat := none)
     (maxRows : Nat := 16384) : Option (Array Expr) := do
   guard (rows.length ≤ maxRows)
@@ -46,7 +50,7 @@ def decode (rows : List String) (runtime : Option Nat := none)
 
 -- The verifier runs in the environment that also holds the model. Its own
 -- modules are not part of any model, so no rule or proof may refer to them.
-def verifierModules : List Name := [`PccCodec, `Predicate, `Verify]
+def verifierModules : List Name := [`PccCodec, `Predicate, `PccModel, `Verify]
 
 -- Inspect the entire dependency closure, including helper theorem bodies.
 partial def audit (env : Kernel.Environment) (n : Name) : StateT NameSet IO Unit := do
@@ -90,7 +94,7 @@ def addTheorem (env : Kernel.Environment) (name : Name) (goal proof : Expr) :
   return checked
 
 def checkTheorem (base : Kernel.Environment) (goal proof : Expr) : IO Unit := do
-  discard <| addTheorem base `Wallet.answer goal proof
+  discard <| addTheorem base `_pcc.answer goal proof
 
 -- Tiny postfix language for wallet builds. The extractor is only a hint.
 -- Reconstruct the evaluator from the exact string being shipped, then

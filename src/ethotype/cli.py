@@ -25,7 +25,7 @@ def lean(mode, rule, code=b"", *, trusted_source=None, components=()):
         predicate = path / "predicate.expr"
         predicate.write_bytes(rule)
         if mode == "inspect":
-            proc = subprocess.run([ROOT / "lean/check", "inspect", predicate],
+            proc = subprocess.run([ROOT / "lean/check", *models.stage(rule, path), "inspect", predicate],
                                   capture_output=True, timeout=240)
             if proc.returncode or not proc.stdout.strip():
                 raise ValueError("Lean rejected this predicate")
@@ -41,6 +41,11 @@ def lean(mode, rule, code=b"", *, trusted_source=None, components=()):
                     term = path / f"component{i}.expr"
                     term.write_bytes(data)
                     command.extend([str(index), term])
+            if definitions := models.stage(rule, path):
+                if not (own := project.model()):
+                    raise ValueError("This rule brings its own Lean definitions. To write a proof, put their source file "
+                                     'in this directory and add the line model = "NAME.lean" at the top of ethotype.toml')
+                command[3:3] = ["--model", own.absolute(), definitions[1]]
             proc = subprocess.run(command, capture_output=True, timeout=360)
             if proc.returncode or proc.stdout not in (b"PASS\n", b"FAIL\n", b"CHECKED\n"):
                 detail = proc.stderr.decode(errors="replace").strip()[-1000:]

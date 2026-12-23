@@ -204,9 +204,9 @@ def make_parser():
     action.add_argument("--lean", type=Path, metavar="FILE.lean", help="Compile a trusted proof or refutation")
     prove.add_argument("--out", type=Path, metavar="FILE", help="New proof file (default replaces the runtime extension with .pcc)")
 
-    env = add("env", "Run Lean with the installed models",
+    env = add("env", "Run Lean with the models",
               "Run one trusted local Lean file offline with the pinned toolchain and "
-              "the Bytecode and ExitModel imports available. Lean code can have side effects.",
+              "Bytecode, ExitModel and the model of this project available. Lean code can have side effects.",
               "ethotype env lean SizeLimit.lean")
     env.add_argument("tool", choices=["lean"])
     env.add_argument("source", metavar="FILE.lean", help="Trusted local source")

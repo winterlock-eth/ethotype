@@ -28,7 +28,7 @@ def compile_proof(rule, path, trusted_source, lean, using=None):
     if using and composition.premises(raw, code) != expected:
         raise ValueError("Composition differs from the requested properties")
     if not 0 < len(raw) <= composition.MAX_PROOF:
-        raise ValueError("Empty proof or proof exceeds 256 KiB")
+        raise ValueError("Empty proof or proof exceeds 1 MiB")
     return code, zlib.compress(raw, level=6)
 
 

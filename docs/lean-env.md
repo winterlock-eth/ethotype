@@ -14,7 +14,7 @@ ethotype show "$property" --print Exit.NoOutsiderWrites
 ethotype show "$property" --print Exit.PreservesTime
 ```
 
-`show` checks the predicate before displaying it. The name selects a definition from the installed model used for that predicate. You can also inspect a helper such as `Demo.Code.read`. A successful lookup means the name is available in the model. The predicate may use only some of the available definitions. For bytecode-only predicates, only definitions from `Bytecode` are available.
+`show` checks the predicate before displaying it. The name selects a definition from the model of that predicate. You can also inspect a helper such as `Demo.Code.read`. A successful lookup means the name is available in the model. The predicate may use only some of the available definitions. For bytecode-only predicates, only definitions from `Bytecode` are available.
 
 ## Reproduce the property ID from source
 
@@ -50,6 +50,6 @@ ethotype env lean Review.lean
 
 Ethotype checks the model sources and toolchain pin, prepares the installed modules in a temporary directory, then runs Lean with that module path. Your default toolchain and editor configuration stay unchanged. `ExitModel` imports `Bytecode`. A file that uses only `Demo.Code` can start with `import Bytecode`.
 
-Ethotype can reuse compiled copies of `Bytecode`, `ExitModel` and `Predicate` in the user's private `~/.cache/ethotype-lean` directory. The cache key covers the installed sources and toolchain pin. Ethotype checks the file digests before reuse. This cache holds only installed modules. Proofs and verdicts are checked on each run. Set `ETHOTYPE_NO_CACHE=1` to compile the modules afresh.
+Ethotype can reuse compiled copies of its Lean modules in the user's private `~/.cache/ethotype-lean` directory. The cache key covers the installed sources and toolchain pin. Ethotype checks the file digests before reuse. This cache holds only installed modules. Proofs and verdicts are checked on each run. Set `ETHOTYPE_NO_CACHE=1` to compile the modules afresh.
 
-This command accepts one local Lean file. It supplies the models independently of any selected property or runtime. It does not generate `Target` or export a portable predicate. Use [`ethotype build`](authoring.md#create-and-review-a-project-offline) to check whether a property can be exported and to compute its CID.
+This command accepts one local Lean file. It supplies `Bytecode`, `ExitModel` and the [model of your project](authoring.md#bring-your-own-definitions), independently of any selected property or runtime. It does not generate `Target` or export a portable predicate. Use [`ethotype build`](authoring.md#create-and-review-a-project-offline) to check whether a property can be exported and to compute its CID.
