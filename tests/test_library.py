@@ -17,7 +17,7 @@ NEXT = identity.property_id(RULE.replace(b"True", b"False"))
 
 class Library(unittest.TestCase):
     def setUp(self):
-        self.home = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.home = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         self.enterContext(chdir(self.home))
         self.enterContext(patch.dict(os.environ, XDG_CACHE_HOME=str(self.home / "cache"), ETHOTYPE_NO_CACHE="0"))
         self.enterContext(redirect_stderr(StringIO()))

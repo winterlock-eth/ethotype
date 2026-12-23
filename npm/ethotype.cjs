@@ -70,12 +70,17 @@ let child;
 process.on("SIGINT", () => setTimeout(() => child.kill("SIGINT"), 1000).unref());
 for (const signal of ["SIGTERM", "SIGHUP"]) process.on(signal, () => child.kill(signal));
 
-child = spawn(path.join(root, "python", "bin", "python3.14"), ["-IB", main, ...process.argv.slice(2)],
-              { stdio: ["inherit", "inherit", "inherit", "pipe"], env });
+const failed = (err) => stop(`Could not start Ethotype (${err.message}). Reinstall it with npm install -g ethotype.`);
+try {
+  child = spawn(path.join(root, "python", "bin", "python3.14"), ["-IB", main, ...process.argv.slice(2)],
+                { stdio: ["inherit", "inherit", "inherit", "pipe"], env });
+} catch (err) {
+  failed(err); // macOS reports a damaged program here, Linux below.
+}
 let reported = "";
 child.stdio[3].on("data", (data) => { reported += data; });
 child.stdio[3].on("error", () => {});
-child.on("error", (err) => stop(`Could not start Ethotype. ${err.message}`));
+child.on("error", failed);
 child.on("close", (code, signal) => {
   // A damaged runtime can also exit with 0 or 1. Those are verdicts only if Ethotype says so itself.
   if (!signal && reported !== String(code) && [0, 1, 126, 127].includes(code)) {

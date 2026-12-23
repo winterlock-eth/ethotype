@@ -89,10 +89,10 @@ printf 'proof-v2 PASS 1 %s\ns 1\nc True.intro\nl 0 1\nc Exit.State\na 2 3\n' "$o
 expect UNKNOWN base.expr one.hex extra.pcc
 grep -q 'kernel rejected proof' diagnostic
 # A discarded runtime reference must also be rejected in a predicate.
-sed '3a r' base.expr > bad.expr
+awk '{ print } NR == 3 { print "r" }' base.expr > bad.expr
 expect UNKNOWN bad.expr one.hex positive.pcc
 grep -q 'invalid predicate table' diagnostic
-sed '1c proof-v1 PASS 1 0' positive.pcc > old.pcc
+{ echo 'proof-v1 PASS 1 0'; tail -n +2 positive.pcc; } > old.pcc
 expect UNKNOWN one.expr one.hex old.pcc
 grep -q 'invalid proof header' diagnostic
 echo 'Portable checks passed'

@@ -69,8 +69,8 @@ class Launcher(unittest.TestCase):
             status, out, err = self.run_it(*args)
             self.assertEqual((status, out), (2, ""))
             self.assertIn("ended unexpectedly", err)
-        self.python.write_text("")
-        fails_with("ended unexpectedly")
+        self.python.write_text("")  # Linux runs an empty file, macOS refuses.
+        fails_with("Reinstall it")
         self.python.chmod(0o644)
         fails_with("Could not start Ethotype")
         self.python.unlink()
