@@ -193,7 +193,7 @@ mod tests {
     #[test]
     fn shared_with_the_first_version() {
         // From key() in modules.py for the same sources.
-        assert_eq!(key(), "93c9f4543dfb8d209484556fa3d69952ae0e0fff6efe0549263b764494ff1624");
+        assert_eq!(key(), "91bdb7ec043e2f9dd0de5fafb7a8f0c459b35d5bde377db24140f8563f21e37f");
     }
 
     #[test]

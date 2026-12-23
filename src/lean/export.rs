@@ -116,10 +116,9 @@ pub fn define(source: &Path, log: &mut Log, limit: Limit) -> Result<Vec<u8>> {
     shop.compile(source, &[file])?;
     let listed = shop.produce(&["definitions".into(), name.into()])?;
     let listed = String::from_utf8(listed).map_err(|_| invalid!("Invalid names in {name}.lean"))?;
-    need!(!listed.trim().is_empty(), "{name}.lean defines nothing");
     let mut command = toolchain::command("leanexport")?;
     command.env("LEAN_PATH", shop.work.path()).current_dir(shop.work.path());
-    command.args([name, "--"]).args(listed.split_whitespace());
+    command.args([name, "Bytecode", "--"]).args(listed.split_whitespace());
     let (status, output) = shop.log.run(&mut command, limit, Limits::default(), true)?;
     if status.success() { Ok(output) } else { Err(printed()) }
 }
@@ -179,12 +178,13 @@ fn premises(shop: &Workshop, rule: &Rule, components: &[(usize, Rule)]) -> Resul
     Ok((refs, declarations))
 }
 
-/// The module that a proof imports. It holds the rule and the exact runtime.
+/// The module that a proof imports. It holds the rule and the exact runtime. The author's model takes the place of
+/// ExitModel, like in the verifier.
 fn target(model: &str, declarations: &str, arguments: usize) -> String {
-    let import = if model.is_empty() { String::new() } else { format!("import {model}\n") };
+    let import = if model.is_empty() { "ExitModel" } else { model };
     format!(
-        "import Predicate\nimport ExitModel\n{import}namespace Target\ndef runtime : Demo.Code := runtimeCode%\n\
-         {declarations}def property : Demo.Code → {}Prop := predicate% {model}\nend Target\n",
+        "import Predicate\nimport Bytecode\nimport {import}\nnamespace Target\n\
+         def runtime : Demo.Code := runtimeCode%\n{declarations}def property : Demo.Code → {}Prop := predicate% {model}\nend Target\n",
         "Nat → ".repeat(arguments)
     )
 }
@@ -256,12 +256,12 @@ mod tests {
     fn generated_module() {
         assert_eq!(
             target("", "", 0),
-            "import Predicate\nimport ExitModel\nnamespace Target\ndef runtime : Demo.Code := runtimeCode%\n\
-             def property : Demo.Code → Prop := predicate% \nend Target\n"
+            "import Predicate\nimport Bytecode\nimport ExitModel\nnamespace Target\n\
+             def runtime : Demo.Code := runtimeCode%\ndef property : Demo.Code → Prop := predicate% \nend Target\n"
         );
         assert_eq!(
             target("Own", "def p0 : Demo.Code → Prop := premise% 0\n", 2),
-            "import Predicate\nimport ExitModel\nimport Own\nnamespace Target\n\
+            "import Predicate\nimport Bytecode\nimport Own\nnamespace Target\n\
              def runtime : Demo.Code := runtimeCode%\ndef p0 : Demo.Code → Prop := premise% 0\n\
              def property : Demo.Code → Nat → Nat → Prop := predicate% Own\nend Target\n"
         );

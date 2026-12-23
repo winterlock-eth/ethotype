@@ -1,5 +1,6 @@
 //! Offline compilation of trusted author projects. Publishing never compiles a project.
 use crate::{
+    cache,
     catalog::{self, Catalog},
     content::{Codec, cid, hex, sha256},
     error::{Error, Kind, Result},
@@ -16,11 +17,12 @@ use crate::{
 };
 use serde_json::{Value, json};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs,
     io::Write,
     os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
+    sync::{Mutex, PoisonError},
 };
 
 const BUILD: &str = ".ethotype-build.json";
@@ -37,6 +39,9 @@ pub type Terms = BTreeMap<String, Rule>;
 /// Name to filename, SHA-256 and input sources. The author's model appears under its filename, because
 /// no name of a rule can contain a dot.
 type Sources = BTreeMap<String, Vec<String>>;
+
+/// Digests of what this process compiled.
+static BUILT: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
 
 /// Every path below is relative to the current directory. Tests use another one.
 const HERE: &str = "";
@@ -187,7 +192,9 @@ pub fn build(quiet: bool) -> Result<String> {
     let (terms, block) = compile(here, &sources, own.as_deref(), quiet)?;
     need!(inputs()?.0 == sources, "Project changed while building. Run ethotype build again");
     let key = snapshot(&terms)?;
-    save(here, &artifact(&key, &sources, &terms, block.as_deref()))?;
+    let text = artifact(&key, &sources, &terms, block.as_deref());
+    save(here, &text)?;
+    remember(cache::directory("builds").as_deref(), text.as_bytes());
     Ok(key)
 }
 
@@ -259,7 +266,24 @@ fn save(here: &Path, text: &str) -> Result {
     fs::rename(&staged, here.join(BUILD)).map_err(|err| Error::file(BUILD, err))
 }
 
-/// The rules of the last build, if it matches the sources.
+/// Note privately that this user compiled these rules here. A project from somewhere else could bring a build file
+/// that does not match its own sources.
+fn remember(root: Option<&Path>, raw: &[u8]) {
+    let digest = hex(&sha256(raw));
+    if let Some(root) = root {
+        // Without this note the next command compiles again.
+        let _ = cache::write(root, &digest, b"");
+    }
+    BUILT.lock().unwrap_or_else(PoisonError::into_inner).insert(digest);
+}
+
+fn compiled_here(root: Option<&Path>, raw: &[u8]) -> bool {
+    let digest = hex(&sha256(raw));
+    root.is_some_and(|root| root.join(&digest).is_file())
+        || BUILT.lock().unwrap_or_else(PoisonError::into_inner).contains(&digest)
+}
+
+/// The rules of the last build, if this user made it here and it matches the sources.
 pub fn read() -> Result<Terms> {
     let path = Path::new(BUILD);
     if !sys::regular(path) {
@@ -268,6 +292,11 @@ pub fn read() -> Result<Terms> {
     let (sources, own) = inputs()?;
     let limit = sources.len() * (2 * models::MAX_EXPR + 1024) + 2 * ipfs::MAX_BLOCK;
     let raw = sys::read_limited(path, limit)?.ok_or_else(|| invalid!("Oversized build artifact"))?;
+    if !compiled_here(cache::directory("builds").as_deref(), &raw) {
+        return Err(outdated(
+            "The rules in this directory were compiled somewhere else. Run ethotype build if you trust them",
+        ));
+    }
     let (key, terms) = restore(&raw, &sources, own.as_deref())?;
     if key != snapshot(&terms)? {
         return Err(outdated("Project changed. Run ethotype build again"));
@@ -526,6 +555,21 @@ mod tests {
         fs::remove_file(&path).unwrap();
         symlink("absent", &path).unwrap();
         assert!(replaceable(here).unwrap_err().text.contains("symlink"));
+    }
+
+    #[test]
+    fn only_own_builds_count() {
+        let folder = TempDir::new().unwrap();
+        let root = Some(folder.path());
+        // No other test uses these bytes.
+        let (ours, foreign) = (&b"{\"catalog\":\"ours\"}"[..], b"{\"catalog\":\"foreign\"}");
+        assert!(!compiled_here(root, ours) && !compiled_here(None, ours));
+        // Without a cache, a build counts in this process only.
+        remember(None, ours);
+        assert!(compiled_here(None, ours) && !compiled_here(root, foreign));
+        // Another process left this note.
+        fs::write(folder.path().join(hex(&sha256(foreign))), "").unwrap();
+        assert!(compiled_here(root, foreign) && !compiled_here(None, foreign));
     }
 
     #[test]
