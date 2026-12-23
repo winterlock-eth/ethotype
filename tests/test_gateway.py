@@ -87,6 +87,19 @@ class PublicReader(unittest.TestCase):
         self.assertEqual(ipfs.get(RULE), ROOT)
         self.assertEqual(self.hosts(), ["one.test"])
 
+    def test_our_request_limit_names_the_service_once_and_the_next_gateway_answers(self):
+        self.addCleanup(gateway._over_limit.cache_clear)
+        for host, status, notices in (("ipfs.winterlock.app", 429, 1), ("ipfs.winterlock.app", 503, 0), ("one.test", 429, 0)):
+            gateway._over_limit.cache_clear()
+            with patch.dict(os.environ, ETHOTYPE_GATEWAYS=f"https://{host},https://two.test"), \
+                    redirect_stdout(StringIO()) as out, redirect_stderr(StringIO()) as err:
+                for _ in range(2):
+                    self.forget()
+                    self.http.getresponse.side_effect = [Response(b"", status), Response(ROOT)]
+                    self.assertEqual(ipfs.get(RULE), ROOT)
+            self.assertEqual(err.getvalue().count("https://ethotype.winterlock.app"), notices, (host, status))
+            self.assertEqual(out.getvalue(), "")
+
     def test_unexpected_error_is_reported_instead_of_waiting_forever(self):
         self.http.getresponse.side_effect = RuntimeError("bug")
         with self.assertRaisesRegex(RuntimeError, "bug"):

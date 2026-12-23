@@ -10,7 +10,9 @@ from urllib.parse import urlsplit
 
 from . import __version__, cache
 from .content import DAG, PB, RAW, cid, valid
+from .display import progress
 
+OURS = "ipfs.winterlock.app"
 DEFAULT = ("https://ipfs.winterlock.app,https://ipfs.filebase.io,"
            "https://gateway.pinata.cloud,https://trustless-gateway.link")
 HEAD_START = 1.0  # Seconds before a slow gateway gets company.
@@ -67,6 +69,13 @@ def _fetch(host, key, codec, limit):
     return data, kind
 
 
+@lru_cache(maxsize=None)
+def _over_limit():
+    """Say it once per command. The other gateways still deliver the verdict."""
+    progress(f"The request limit of {OURS} is reached. For regular use, see Ethotype Cloud at "
+             "https://ethotype.winterlock.app")
+
+
 def _read(hosts, key, codec, limit):
     """Ask gateways in order. A failed or slow one brings in the next. First verified answer wins."""
     results = SimpleQueue()
@@ -92,6 +101,8 @@ def _read(hosts, key, codec, limit):
             return found
         if not isinstance(err, (HTTPException, OSError, ValueError)):
             raise err
+        if host == OURS and str(err) == "HTTP 429":
+            _over_limit()
         errors[host] = f"{host} ({str(err)[:100]})"
     raise ValueError(f"Could not retrieve {key}. " + ", ".join(errors[host] for host in hosts) +
                      ". Retry, configure ETHOTYPE_GATEWAYS, or set IPFS_PATH for Kubo.")
