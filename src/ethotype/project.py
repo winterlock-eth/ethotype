@@ -7,7 +7,7 @@ import subprocess
 import sys
 import tempfile
 
-from . import catalog, inputs as arguments, property_dag, ipfs
+from . import catalog, inputs as arguments, ipfs, library, property_dag
 
 BUILD = Path(".ethotype-build.json")
 STARTER = """import Bytecode
@@ -36,9 +36,9 @@ def inputs():
     files = {}
     for label, spec in entries.items():
         if isinstance(spec, dict):
-            if set(spec) != {"file", "inputs"}:
-                raise ValueError(f"{label} needs file and inputs")
-            filename, names = spec["file"], spec["inputs"]
+            if "file" not in spec or not spec.keys() <= {"file", "inputs", *catalog.TEXT}:
+                raise ValueError(f"{label} needs file, and optionally inputs, summary and details")
+            filename, names = spec["file"], spec.get("inputs", [])
             arguments.header(names)
         else:
             filename, names = spec, []
@@ -55,8 +55,15 @@ def entries(terms):
     return {name: ipfs.cid(property_dag.predicate(data), ipfs.DAG) for name, data in terms.items()}
 
 
+def described(terms):
+    """The catalog to publish, with the descriptions and proof indexes from ethotype.toml."""
+    result = catalog.Catalog(entries(terms), *catalog.extras())
+    library.saw(catalog.FILE.name, result)
+    return result
+
+
 def snapshot(terms):
-    return ipfs.cid(catalog.canonical(entries(terms)))
+    return ipfs.cid(described(terms).raw())
 
 
 def build():
@@ -116,7 +123,7 @@ def read():
         if arguments.names(term) != tuple(sources[name][2:]):
             raise ValueError("Inconsistent predicate inputs. Run ethotype build again")
     if obj.get("catalog") != snapshot(terms):
-        raise ValueError("Project build does not match its catalog")
+        raise ValueError("Project changed. Run ethotype build again")
     return terms
 
 

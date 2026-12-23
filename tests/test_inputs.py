@@ -133,7 +133,8 @@ class SnapshotChecks(unittest.TestCase):
             {"number": "0x1", "hash": BLOCK["blockHash"]}, "0x01", "0x" + "0"*63 + "7",
         ])
         rules = [b"predicate-v1\n", b"predicate-v1 storage:0 wallet:owner\n"]
-        with patch.object(ethereum, "rpc", chain), patch.object(cli, "listing", return_value={"a": "x", "b": "y"}), \
+        with patch.object(ethereum, "rpc", chain), patch.object(cli.library, "about", return_value=(None, {})), \
+                patch.object(cli, "listing", return_value=Mock(entries={"a": "x", "b": "y"})), \
                 patch.object(cli.property_dag, "fetch", side_effect=rules), \
                 patch.object(ipfs, "discover", return_value=["cid"]), patch("builtins.print"), \
                 patch.object(ipfs, "get", return_value=zlib.compress(b"proof")), \

@@ -3,33 +3,7 @@ from hashlib import sha256
 import shlex
 import sys
 
-from . import __version__, identity, inputs
-
-# These captions are part of the installed documentation. A domain can reassign
-# a name, so only an exact match to the reviewed expression may select a guide.
-GUIDES = {
-    "bafyreid4tb5quskz6k42hsodn6loms2evh6zqxws3uwikwyo34dwthf42e": (
-        "Does a payment require both phone and laptop approval?",
-        "The administrator must neither bypass nor veto the pair. Three flags represent "
-        "authenticated approvals. The model covers two compiled policy layouts only. "
-        "A refutation alone cannot distinguish an unsupported layout from a policy violation.",
-    ),
-    "bafyreic747h3bqm26rrealdkcn2ioe3bqtqx7cflwf7qxm6qj2sywfv6q4": (
-        "Can the owner switch implementations within 48 hours if the vendor disappears?",
-        "The owner changes the implementation pointer in storage slot 1 and keeps the controller address. "
-        "A second call may be needed. The 48-hour limit covers contract delay, assuming chain time advances, "
-        "enough gas and transaction inclusion. Execution through the pointer is outside this rule. "
-        "Outsider calls must leave state unchanged "
-        "and each call must preserve the bound on the stored time. "
-        "172800#256 means 172,800 seconds encoded as a 256-bit word.",
-    ),
-    "bafyreignlfvc44wskllxtprxwk2qibwmz5nmu4jpmmeeo6u7heck4cklay": (
-        "Does this Ethereum mainnet Safe proxy point to the expected implementation?",
-        "Checks chain ID 1, exact SafeProxy 1.4.1 bytes and the low 160 bits of storage slot 0 "
-        "against a nonzero implementation address you supply independently. "
-        "Owners, modules and implementation behavior are outside this property.",
-    ),
-}
+from . import __version__, ethereum, identity, inputs
 
 
 def progress(message):
@@ -47,11 +21,12 @@ def version():
     return f"Ethotype {__version__} (checker {digest.hexdigest()[:12]}, {pin})"
 
 
-def overview(key, rule, ref):
+def overview(rule, ref, source=None, note=None):
+    """Start with what the catalog called source says about the rule, if anything."""
     lines = []
-    if key in GUIDES:
-        question, scope = GUIDES[key]
-        lines.extend([question, f"Scope (CLI guide)  {scope}"])
+    if note:
+        lines += [note[part] for part in ("summary", "details") if part in note]
+        lines += [f"This description comes from {source}. The Lean below is the exact rule.", ""]
     names = inputs.names(rule)
     paths, scalars = inputs.split(names)
     if names:
@@ -61,7 +36,7 @@ def overview(key, rule, ref):
     flags = "".join(f" --input {name[7:]}=VALUE" for name in scalars if name.startswith("wallet:"))
     lines.append(f"Check        ethotype check {ref} {target}{flags}")
     if deployed:
-        lines.append("             Set ETH_RPC_URL for deployed code and state.")
+        lines.append("             Ethotype asks a public Ethereum service, or yours if ETH_RPC_URL is set.")
     else:
         lines.append("             Supply your own deployed bytecode as runtime.hex.")
     lines.append("             Ethotype looks for proofs on IPFS. A saved property contains only the rule.")
@@ -75,7 +50,21 @@ def observations(prop, snapshot, row, names):
                   checker=version())
     if snapshot.block_hash:
         record.update(block=snapshot.block, block_hash=snapshot.block_hash)
+        if host := ethereum.service():
+            record.update(rpc=host)
     return record
+
+
+def listing(catalog, source):
+    """Print usable names. Descriptions only go to people, so that scripts can split each line."""
+    prefix = f"{source}/" if source else ""
+    width = max(map(len, catalog.entries))
+    for label, key in sorted(catalog.entries.items()):
+        print(f"{prefix}{label:<{width}}  {key}")
+        if sys.stdout.isatty() and "summary" in catalog.notes.get(label, {}):
+            print("  " + catalog.notes[label]["summary"])
+    if source is None:
+        print("\nUse ethotype list --all for known catalogs and fetched copies.")
 
 
 def library_overview(data):

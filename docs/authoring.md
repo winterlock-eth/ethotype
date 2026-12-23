@@ -93,7 +93,7 @@ theorem certificate : Target.property Target.runtime := by
 # Developer
 proof=$(ethotype publish proof "$catalog/size-limit" runtime.hex --lean Proof.lean)
 
-# Wallet, with ETH_RPC_URL
+# Wallet
 ethotype check "$catalog/size-limit" "$address" --proof "$proof"
 ```
 

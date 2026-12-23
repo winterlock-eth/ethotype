@@ -3,7 +3,7 @@ from hashlib import sha256
 from itertools import islice
 import zlib
 
-from . import composition, inputs, ipfs, property_dag, verifier
+from . import composition, inputs, ipfs, library, property_dag, verifier
 
 MAX_OFFERS = 4
 MAX_STEPS = 256
@@ -21,7 +21,7 @@ def _offers(prop, code, proof_cid=None):
 
 
 def _discovered(prop, code):
-    keys = ipfs.discover(prop, sha256(code).hexdigest())
+    keys = ipfs.discover(prop, sha256(code).hexdigest(), *library.indexes())
     for key in keys:
         try:
             yield ipfs.get(key)

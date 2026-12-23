@@ -11,6 +11,7 @@ import zlib
 from . import catalog, domains, inputs, ipfs, models, project, property_dag, resolver, verifier
 from . import bundle, commands, display, lean_env, library, predicate, proving, toolchain
 from .catalog import canonical
+from .content import suggestion
 from .display import progress
 from .ethereum import rpc, subject
 from .identity import ROOT
@@ -58,7 +59,8 @@ def publish_proof(prop, path, trusted_source, using=None):
     code, block = proving.compile_proof(property_dag.fetch(prop), path, trusted_source, lean, using)
     proof = publish("proof", block)
     index = ipfs.announce(prop, sha256(code).hexdigest(), proof)
-    print(f"Proof index snapshot · export ETHOTYPE_INDEXES={index}", file=sys.stderr)
+    print(f"Proof index snapshot · export ETHOTYPE_INDEXES={index}\n"
+          f'To give it to every reader of your catalog, set indexes = ["{index}"] above [properties].', file=sys.stderr)
     return proof
 
 
@@ -179,8 +181,9 @@ def validate_labels(names, wallet, used=None):
 
 def verdict(prop, snapshot, wallet, *, proof_cid=None, used=None, local=None, record=None):
     rule = local if local is not None else property_dag.fetch(prop)
-    if prop in display.GUIDES:
-        progress("\n".join(display.GUIDES[prop]))
+    source, note = library.about(prop)
+    if "summary" in note:
+        progress(f"{note['summary']}  (in the words of {source})")
     names = inputs.names(rule)
     validate_labels(names, wallet, used)
     return verdicts(prop, rule, [snapshot], wallet, proof_cid, record)[0]
@@ -244,7 +247,7 @@ def local_terms():
 
 def listing(source, browse=False):
     if source is None and (terms := local_terms()) is not None:
-        return project.entries(terms)
+        return project.described(terms)
     return catalog.load(source, rpc, browse=browse)
 
 
@@ -253,10 +256,10 @@ def resolve(ref, browse=False):
         terms = local_terms()
         if terms is not None:
             if ref not in terms:
-                raise ValueError(f"No property named {ref} in ethotype.toml. Try ethotype list")
+                raise ValueError(f"No property named {ref} in ethotype.toml.{suggestion(ref, terms)} Try ethotype list")
             return project.entries(terms)[ref], terms[ref]
     if "." in ref and "/" not in ref:
-        raise ValueError("Choose a property from ethotype list DOMAIN, then use DOMAIN/NAME")
+        raise ValueError(f"Choose a property from ethotype list {ref}, then use {ref}/NAME")
     return catalog.lookup(ref, rpc, browse=browse), None
 
 
@@ -271,7 +274,7 @@ def read_rule(key, local):
 
 def check_all(source, target, wallet=None):
     terms = local_terms() if source is None else None
-    entries = project.entries(terms) if terms is not None else listing(source)
+    entries = (project.described(terms) if terms is not None else listing(source)).entries
     snapshot = subject(target)
     used = set()
     results = {}
@@ -305,11 +308,11 @@ def publish_rules(rules):
         ipfs.put(block, ipfs.DAG)
 
 
-def publish_catalog(entries, rules, domain, expected=None):
+def publish_catalog(source, rules, domain, expected=None):
     if domain:
         domains.name(domain)
-    raw = canonical(catalog.validate(entries))
-    if set(entries.values()) != rules.keys():
+    raw = source.raw()
+    if set(source.entries.values()) != rules.keys():
         raise ValueError("Missing or unexpected catalog entries")
     if expected is not None and ipfs.cid(raw) != expected:
         raise ValueError("Catalog differs from the reviewed build")
@@ -329,9 +332,13 @@ def render(key, rule, definition=None):
 
 
 def show(ref, definition=None):
+    if definition is None and ("." in ref and "/" not in ref or ipfs.valid(ref)):
+        display.listing(listing(ref, browse=True), ref)
+        progress(f"Read one of these rules with ethotype show {ref}/NAME.")
+        return
     key, local = resolve(ref, browse=True)
     rule = read_rule(key, local)
-    print(display.overview(key, rule, ref), flush=True)
+    print(display.overview(rule, ref, *library.about(key)), flush=True)
     print("\n" + render(key, rule, definition))
 
 
@@ -352,7 +359,7 @@ def fetch(args):
     key, local = resolve(ref, browse=export)
     if not export:
         rule = read_rule(key, local)
-        overview = display.overview(key, rule, name)
+        overview = display.overview(rule, name, *library.about(key))
         text = overview + "\n\n" + render(key, rule)
         progress("Checking the linked model definitions…")
         data = property_dag.definitions(key) if local is None else None
@@ -404,7 +411,7 @@ def outdated():
     snapshots = {}
     for label, domain in sources.items():
         if domain not in snapshots:
-            snapshots[domain] = catalog.load(domain, rpc)
+            snapshots[domain] = catalog.load(domain, rpc).entries
         new = snapshots[domain].get(label)
         if new != entries[label]:
             print(f"{domain}/{label} {entries[label]} -> {new or 'removed'}")
@@ -455,18 +462,11 @@ def main():
             else:
                 display.library_overview(data)
             return 0
-        entries = listing(args.catalog, browse=True)
+        found = listing(args.catalog, browse=True)
         if args.json:
-            print(canonical(entries).decode())
+            print(canonical(found.entries).decode())
         else:
-            prefix = f"{args.catalog}/" if args.catalog else ""
-            width = max(map(len, entries))
-            for label, key in sorted(entries.items()):
-                print(f"{prefix}{label:<{width}}  {key}")
-                if sys.stdout.isatty() and key in display.GUIDES:
-                    print("  " + display.GUIDES[key][0])
-            if args.catalog is None:
-                print("\nUse ethotype list --all for known catalogs and fetched copies.")
+            display.listing(found, args.catalog)
     elif args.cmd == "show":
         show(args.property, args.definition)
     elif args.cmd == "fetch":
@@ -485,9 +485,9 @@ def main():
         ipfs.require_publisher()
         if args.kind is None:
             terms = project.read()
-            entries = project.entries(terms)
-            rules = {key: terms[name] for name, key in entries.items()}
-            print(publish_catalog(entries, rules, args.domain, args.expect))
+            source = project.described(terms)
+            rules = {key: terms[name] for name, key in source.entries.items()}
+            print(publish_catalog(source, rules, args.domain, args.expect))
         elif args.kind == "property":
             terms = project.read()
             if args.name not in terms:
@@ -496,9 +496,9 @@ def main():
             publish_rules({key: terms[args.name]})
             print(key)
         elif args.kind == "catalog":
-            entries, _ = catalog.local(args.file)
-            rules = {key: property_dag.fetch(key) for key in sorted(set(entries.values()))}
-            print(publish_catalog(entries, rules, args.catalog_domain))
+            source = catalog.described(args.file)
+            rules = {key: property_dag.fetch(key) for key in sorted(set(source.entries.values()))}
+            print(publish_catalog(source, rules, args.catalog_domain))
         else:
             prop, _ = resolve(args.property)
             using = []

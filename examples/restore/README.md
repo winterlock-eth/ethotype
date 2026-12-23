@@ -21,7 +21,7 @@ ethotype check "$rule" --runtime tests/contracts/runtime/PhoneFirst.hex
 ethotype check "$rule" --runtime tests/contracts/runtime/Backdoor.hex
 ```
 
-The second command should exit with status 1 for a verified refutation. Unavailable evidence yields UNKNOWN (2). The demonstration uses [local runtime fixtures](../../tests/contracts/runtime/). For a deployed policy, supply the address in place of `--runtime FILE` and set `ETH_RPC_URL`.
+The second command should exit with status 1 for a verified refutation. Unavailable evidence yields UNKNOWN (2). The demonstration uses [local runtime fixtures](../../tests/contracts/runtime/). For a deployed policy, supply the address in place of `--runtime FILE`.
 
 ## Reproduce the property and evidence
 

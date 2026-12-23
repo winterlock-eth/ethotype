@@ -14,7 +14,7 @@ VERIFIER = (
 )
 FILES = VERIFIER + (
     "ethotype/__main__.py", "ethotype/cli.py", "ethotype/commands.py", "ethotype/ipfs.py",
-    "ethotype/domains.py", "ethotype/catalog.py", "ethotype/gateway.py", "ethotype/cache.py", "ethotype/dnssec.py",
+    "ethotype/domains.py", "ethotype/ens.py", "ethotype/catalog.py", "ethotype/gateway.py", "ethotype/cache.py", "ethotype/dnssec.py",
     "ethotype/project.py", "ethotype/ethereum.py", "ethotype/property_dag.py",
     "ethotype/resolver.py", "ethotype/lean_env.py", "ethotype/bundle.py",
     "ethotype/display.py", "ethotype/proving.py", "ethotype/library.py",

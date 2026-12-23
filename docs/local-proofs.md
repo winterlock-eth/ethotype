@@ -90,6 +90,6 @@ Expect **FAIL** after a verified refutation. For more complex properties, `decid
 
 Run `ethotype list DOMAIN` and `ethotype show DOMAIN/NAME` to inspect the rule and required inputs. A remote lookup needs IPFS. To work offline afterward, run `ethotype fetch DOMAIN/NAME --out reviewed`, enter `reviewed`, and use the local name from `ethotype list`. Compare its CID to the one you reviewed.
 
-- For scalar inputs, `--init` generates an evaluator and a theorem covering **all** input values in the declared order. Supply wallet values to `check` with `--input NAME=VALUE`. For chain inputs, give `check` the deployed address in place of `--runtime FILE` and set `ETH_RPC_URL`. See the [Safe proof](../examples/safe/Proof.lean).
+- For scalar inputs, `--init` generates an evaluator and a theorem covering **all** input values in the declared order. Supply wallet values to `check` with `--input NAME=VALUE`. For chain inputs, give `check` the deployed address in place of `--runtime FILE`. See the [Safe proof](../examples/safe/Proof.lean).
 - Properties with additional code inputs need [composition](authoring.md#compose-proofs). The local command produces a single standalone proof.
 - To publish later, follow the [publisher instructions](authoring.md#prove-and-verify). The publication command compiles your trusted source again. The lower-level `src/ethotype/lean/export` utility writes uncompressed evidence for `lean/check`. Use `ethotype prove` for files intended for `ethotype check --proof`.

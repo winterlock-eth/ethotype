@@ -9,7 +9,7 @@ import tempfile
 import unittest
 from unittest.mock import patch, Mock
 
-from ethotype import catalog, cli, domains, ethereum, ipfs, property_dag
+from ethotype import catalog, cli, display, domains, ens, ethereum, ipfs, library, property_dag
 from integration.local import PATH
 
 TERM = b"predicate-v1\nc Demo.Code\nc True\nl 0 1\n"
@@ -74,6 +74,63 @@ class Catalog(unittest.TestCase):
             self.assertEqual(catalog.lookup(ipfs.cid(raw) + "/x", None), CID)
             with self.assertRaises(ValueError):
                 catalog.lookup(ipfs.cid(raw) + "/y", None)
+
+    def test_descriptions_and_indexes(self):
+        index = ipfs.cid(b"index", ipfs.DAG)
+        note = {"summary": "Can the owner leave?", "details": "Within 48 hours."}
+        full = catalog.Catalog({"exit": CID, "other": NEXT}, {"exit": note}, (index,))
+        raw = full.raw()
+        self.assertEqual(catalog.decode(raw), full)
+        self.assertIn(b'"format":"pcc-catalog-v1"', raw)
+        # A plain map stays exactly what it was, also with a rule named format.
+        for plain in ({"exit": CID}, {"format": CID}):
+            self.assertEqual(catalog.decode(catalog.canonical(plain)), catalog.Catalog(plain))
+        for summary in ("", "x" * 161, "two\nlines", "\x1b[31mred", "\u202eback", 7, None):
+            with self.subTest(summary=summary), self.assertRaises(ValueError):
+                catalog.Catalog({"exit": CID}, {"exit": {"summary": summary}})
+        for notes, indexes in (({"gone": note}, ()), ({"exit": {}}, ()), ({"exit": {"verdict": "PASS"}}, ()),
+                               ({}, ("example.org",)), ({}, (SNAPSHOT,)), ({}, (index,) * 5)):
+            with self.subTest(notes=notes, indexes=indexes), self.assertRaises(ValueError):
+                catalog.Catalog({"exit": CID}, notes, indexes)
+        for bad in (raw + b"\n", raw.replace(b"pcc-catalog-v1", b"pcc-catalog-v2"),
+                    raw.replace(b'"indexes":["' + index.encode() + b'"],', b""), raw.replace(b'"cid"', b'"key"'),
+                    raw.replace(b'"properties":{', b'"properties":[').replace(b"}}}", b"}]}")):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                catalog.decode(bad)
+
+    def test_descriptions_from_toml_reach_readers(self):
+        index = ipfs.cid(b"index", ipfs.DAG)
+        text = (f'indexes = ["{index}"]\n[properties]\nplain = "{NEXT}"\n'
+                f'exit = {{ cid = "{CID}", source = "example.org", summary = "Can the owner leave?" }}\n')
+        with tempfile.TemporaryDirectory() as work, chdir(work), redirect_stderr(StringIO()), \
+                patch.dict(os.environ, XDG_CACHE_HOME=work, ETHOTYPE_NO_CACHE="0"), patch.object(library, "_seen", {}):
+            catalog.FILE.write_text(text)
+            source = catalog.described()
+            self.assertEqual(source, catalog.Catalog({"plain": NEXT, "exit": CID},
+                                                     {"exit": {"summary": "Can the owner leave?"}}, (index,)))
+            catalog.edit("example.org", "exit", NEXT, update=True)  # Adoption keeps the rest of the file.
+            self.assertEqual(catalog.described().indexes, (index,))
+            catalog.FILE.unlink()
+            raw = source.raw()
+            with patch.object(domains, "resolve", return_value=ipfs.cid(raw)), patch.object(ipfs, "get", return_value=raw):
+                for command in ("list", "show"):
+                    output = StringIO()
+                    with patch("sys.argv", ["ethotype", command, DOMAIN]), redirect_stdout(output), \
+                            patch.object(output, "isatty", return_value=True):
+                        cli.main()
+                    self.assertIn(f"{DOMAIN}/exit   {CID}\n  Can the owner leave?\n", output.getvalue())
+                with self.assertRaisesRegex(ValueError, "Did you mean exit"):
+                    cli.resolve(DOMAIN + "/exitt")
+            self.assertEqual(library.indexes()[0], (index,))
+            library._seen.clear()  # A later command finds the remembered copy.
+            self.assertEqual(library.about(CID), (DOMAIN, {"summary": "Can the owner leave?"}))
+            self.assertEqual(library.about(NEXT), (None, {}))
+            named, known = library.indexes()
+            self.assertEqual(named, ())
+            self.assertEqual(known[-1], index)
+            self.assertEqual(len(known), 2)  # The installed one comes first.
+            overview = display.overview(TERM, DOMAIN + "/exit", *library.about(CID))
+            self.assertIn("Can the owner leave?\nThis description comes from example.org.", overview)
 
     def test_local_tracking(self):
         cwd = Path.cwd()
@@ -160,15 +217,15 @@ class Catalog(unittest.TestCase):
             with self.assertRaises(ValueError):
                 domains.name(domain)
 
-    @patch.dict(os.environ, PATH="/nowhere")
-    def test_ens_without_foundry_says_what_to_do(self):
-        with self.assertRaisesRegex(ValueError, "https://getfoundry.sh"):
-            domains.resolve("example.eth", Mock())
-
     @unittest.skipUnless(shutil.which("cast", path=PATH), "Foundry unavailable")
-    @patch.dict(os.environ, PATH=PATH, ENS_RPC_URL="http://localhost")
+    def test_keccak_matches_foundry(self):
+        for size in (0, 1, 31, 135, 136, 137, 272, 1000):
+            data = os.urandom(size)
+            expected = subprocess.check_output(["cast", "keccak", "0x" + data.hex()], env={"PATH": PATH}, text=True)
+            self.assertEqual("0x" + ens.keccak256(data).hex(), expected.strip())
+
+    @patch.dict(os.environ, PATH="/nowhere", ENS_RPC_URL="http://localhost")
     def test_ens(self):
-        # Exercise the actual cast ABI codec, using fixture replies for both RPC calls.
         def word(n):
             return n.to_bytes(32, "big")
         def encode(data):
@@ -184,15 +241,28 @@ class Catalog(unittest.TestCase):
         request = encode(bytes.fromhex("bc1c58d1" +
             "80951d4f1b0705529d5d0a6f89c2937990b5687ecd3bcf6a9e5322600378e481"))
         data = "0x9061b923" + (word(64) + word(64 + len(name)) + name + request).hex()
-        self.assertEqual(params, [{"to": domains.UNIVERSAL, "data": data}, "latest"])
-        for calls in (["0x5"], ["0x1", "0x"], ["0x1", response(b"")],
+        self.assertEqual(params, [{"to": ens.UNIVERSAL, "data": data}, "latest"])
+        # Another chain's endpoint is no reason to fail, but an explicit ENS endpoint must be right.
+        for chain, used in (("0x1", "http://node"), ("0x2105", ethereum.PUBLIC)):
+            rpc = Mock(side_effect=[chain, response(content)])
+            with patch.dict(os.environ, ENS_RPC_URL="", ETH_RPC_URL="http://node"):
+                self.assertEqual(domains.resolve("example.eth", rpc), SNAPSHOT)
+            self.assertEqual(rpc.call_args.args[2], used)
+        rpc = Mock(return_value=response(content))
+        with patch.dict(os.environ, ENS_RPC_URL="", ETH_RPC_URL=""):
+            self.assertEqual(domains.resolve("example.eth", rpc), SNAPSHOT)
+        rpc.assert_called_once_with("eth_call", params, ethereum.PUBLIC)
+        with self.assertRaisesRegex(ValueError, "No catalog is published at pcc.example.eth"):
+            domains.resolve("example.eth", Mock(side_effect=["0x1", response(b"")]))
+        whole = response(content)
+        for calls in (["0x5"], ["0x1", "0x"], ["0x1", whole[:200]], ["0x1", "0x" + "ff" * 64], ["0x1", whole[:-64]],
                       ["0x1", response(b"\xe5" + content[1:])]):
             with self.assertRaises(ValueError):
                 domains.resolve("example.eth", Mock(side_effect=calls))
 
     def test_catalog_verdict(self):
         for other in (0, 1, 2):
-            with patch.object(catalog, "load", return_value={"a": CID, "b": NEXT, "c": CID}), \
+            with patch.object(catalog, "load", return_value=catalog.Catalog({"a": CID, "b": NEXT, "c": CID})), \
                     patch.object(cli, "subject", return_value=ethereum.Snapshot(b"code")) as deployed, \
                     patch.object(cli, "verdict", side_effect=[(0, "PASS"), (other, "test")]) as verify, \
                     patch("builtins.print"):
@@ -204,7 +274,7 @@ class Catalog(unittest.TestCase):
     def test_publish_retains_and_omits_sources(self):
         with patch.object(ipfs, "put", side_effect=ipfs.cid) as put, redirect_stderr(StringIO()), \
                 patch.object(cli, "lean") as inspect:
-            key = cli.publish_catalog({"exit": CID}, {CID: TERM}, DOMAIN)
+            key = cli.publish_catalog(catalog.Catalog({"exit": CID}), {CID: TERM}, DOMAIN)
             inspect.assert_called_once_with("inspect", TERM)
             put.assert_any_call(TERM)
             put.assert_any_call(property_dag.index(property_dag.models.BYTECODE), ipfs.DAG)

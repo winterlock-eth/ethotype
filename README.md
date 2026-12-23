@@ -13,7 +13,7 @@ npm install -g ethotype
 ethotype setup
 ```
 
-`setup` downloads the pinned Lean toolchain once. That is about 600 MB, and 3 GB on disk. [More about installation](https://github.com/winterlock-eth/ethotype/blob/main/docs/install.md)
+`setup` downloads the pinned version of Lean once. That is about 600 MB, and 1.2 GB on disk. [More about installation](https://github.com/winterlock-eth/ethotype/blob/main/docs/install.md)
 
 ## Check a contract
 
@@ -23,7 +23,7 @@ ethotype show winterlock.app/right-to-exit
 ethotype check winterlock.app/right-to-exit --runtime wallet.hex
 ```
 
-To check a deployed contract, set `ETH_RPC_URL` and give its address instead of `--runtime`. Add `--json` for scripts.
+To check a deployed contract on Ethereum, give its address instead of `--runtime`. Set `ETH_RPC_URL` to use your own node or another chain. Add `--json` for scripts.
 
 | Verdict | Meaning | Exit code |
 |---|---|---|

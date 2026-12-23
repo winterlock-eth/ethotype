@@ -4,14 +4,14 @@
 
 **Can I switch implementations within 48 hours if the vendor disappears?**
 
-The wallet chooses the rule, reads the deployed runtime from its Ethereum node and checks a proof it discovers over IPFS. It needs the address of a proof index once per publisher. The Winterlock examples include that address.
+The wallet chooses the rule, reads the deployed runtime from its Ethereum node and checks a proof it discovers over IPFS. It finds the proof index of a publisher in their [catalog](catalogs.md#describe-the-rules-and-point-to-the-proofs).
 
 ```sh
 property=bafyreic747h3bqm26rrealdkcn2ioe3bqtqx7cflwf7qxm6qj2sywfv6q4
 ethotype check "$property" "$address"
 ```
 
-This assumes a trusted RPC at `ETH_RPC_URL` supporting canonical block-hash reads and an address with published evidence. To try it from scratch, run the private test below.
+This assumes an address with published evidence and trusts the [Ethereum service](install.md#online-checks) that supplies its code. An own endpoint in `ETH_RPC_URL` must support canonical block-hash reads. To try it from scratch, run the private test below.
 
 ```mermaid
 flowchart LR
@@ -123,7 +123,7 @@ export ETHOTYPE_INDEXES="$index"
 ethotype check "$property" --runtime runtime.hex
 ```
 
-Setting `ETHOTYPE_INDEXES` replaces the default [Winterlock snapshot](#mirror-the-winterlock-examples). Supply up to 32 sources separated by commas, for example `ETHOTYPE_INDEXES="$alice,$bob"`. This includes the indexes for any premises of a linked proof. A new publisher must share their index or proof CID. Pinning a proof alone does not advertise it to all readers. A check with no verified answer returns UNKNOWN.
+Better, name the index in your [catalog](catalogs.md#describe-the-rules-and-point-to-the-proofs). Whoever checks a rule through the catalog then needs no setting. Ethotype searches the indexes in `ETHOTYPE_INDEXES` first, up to 32 sources separated by commas, then those of the catalog in use. Without the setting it also searches the [Winterlock snapshot](#mirror-the-winterlock-examples) and the indexes of every catalog it has read. This includes the indexes for any premises of a linked proof. Pinning a proof alone does not advertise it to all readers. A check with no verified answer returns UNKNOWN.
 
 HTTPS readers resolve links locally in verified Ethotype snapshots and flat UnixFS proof directories. For an IPNS name, the gateway must return the raw index at `/ipns/<name>?format=raw` with its CID in `X-Ipfs-Roots`. Ethotype checks the block against that CID and treats the name resolution as an untrusted hint. Use a fixed snapshot for a specific release or Kubo for signed IPNS resolution and sharded directories.
 

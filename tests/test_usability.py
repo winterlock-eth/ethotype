@@ -77,7 +77,7 @@ class Usability(unittest.TestCase):
                                                verdict="UNKNOWN", reason="missing input"))
 
     def test_guide_cannot_follow_a_reassigned_domain_name(self):
-        question = display.overview(KEY, TERM, "winterlock.app/right-to-exit")
+        question = display.overview(TERM, "winterlock.app/right-to-exit")
         self.assertNotIn("48 hours", question)
         self.assertIn("ethotype check winterlock.app/right-to-exit", question)
 

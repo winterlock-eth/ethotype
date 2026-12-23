@@ -88,12 +88,13 @@ def marker(property_cid: str, runtime_sha256: str) -> bytes:
     return b"pcc\0" + property_cid.encode() + bytes.fromhex(runtime_sha256)
 
 
-# The existing Winterlock proof directory, addressed by content even if its
-# original publisher disappears. Its UnixFS links use the same lookup keys.
-WINTERLOCK = "bafybeifo44wje3g36midckboudqoqcqr344pfo7xgxolvollwty7fwhukq"
 NAME = re.compile(r"k51[a-z0-9]{59}")
 MAX_INDEXES = 32
 MAX_ENTRIES = 8192
+
+
+def is_index(value):
+    return valid(value, DAG) or valid(value, PB) or isinstance(value, str) and bool(NAME.fullmatch(value))
 
 
 def _snapshot(entries):
@@ -167,12 +168,15 @@ def announce(property_cid: str, runtime_sha256: str, proof_cid: str) -> str:
         return root
 
 
-def indexes():
-    sources = os.environ.get("ETHOTYPE_INDEXES", WINTERLOCK).split(",")
-    if len(sources) > MAX_INDEXES or any(
-            not (valid(x, DAG) or valid(x, PB) or NAME.fullmatch(x)) for x in sources):
+def indexes(named=(), known=()):
+    """The user's choice, then the catalog in use. Other known catalogs only help without a choice."""
+    chosen = os.environ.get("ETHOTYPE_INDEXES")
+    if chosen is None:
+        return tuple(dict.fromkeys((*named, *known)))[:MAX_INDEXES]
+    first = chosen.split(",")
+    if len(first) > MAX_INDEXES or not all(map(is_index, first)):
         raise IpfsError("Set ETHOTYPE_INDEXES to 1–32 comma-separated index CIDs or IPNS names")
-    return tuple(dict.fromkeys(sources))
+    return tuple(dict.fromkeys((*first, *named)))
 
 
 def _lookup(source, key):
@@ -190,12 +194,12 @@ def _lookup(source, key):
     return proof if path == f"/ipfs/{proof}" and valid(proof) else None
 
 
-def discover(property_cid: str, runtime_sha256: str):
+def discover(property_cid: str, runtime_sha256: str, named=(), known=()):
     """Read one direct link per index. Only the verifier accepts a proof."""
     key = cid(marker(property_cid, runtime_sha256))
     seen = set()
     error = None
-    for source in indexes():
+    for source in indexes(named, known):
         try:
             proof = _lookup(source, key)
         except ValueError as err:

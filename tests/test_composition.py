@@ -115,7 +115,7 @@ class Discovery(unittest.TestCase):
         self.enterContext(patch.object(property_dag, "fetch", side_effect=self.rules.__getitem__))
         self.enterContext(patch.object(ipfs, "get", side_effect=self.data.__getitem__))
         self.lookup = self.enterContext(patch.object(ipfs, "discover",
-            side_effect=lambda *key: self.proofs.get(key, ())))
+            side_effect=lambda prop, digest, *_: self.proofs.get((prop, digest), ())))
 
     def offer(self, prop, raw, code=PROXY):
         cid = ipfs.cid(zlib.compress(raw))

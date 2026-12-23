@@ -52,7 +52,7 @@ class Project(unittest.TestCase):
         key = self.fixture()
         terms = project.read()
         self.assertEqual(key, project.snapshot(terms))
-        self.assertEqual(cli.listing(None), project.entries(terms))
+        self.assertEqual(cli.listing(None).entries, project.entries(terms))
         self.assertEqual(cli.resolve("size-limit")[1], TERM)
         data = json.loads(project.BUILD.read_bytes())
         data["terms"]["size-limit"] += "c True\n"
@@ -87,14 +87,14 @@ class Project(unittest.TestCase):
 
     def test_failures_before_any_upload(self):
         key = self.fixture()
-        entries = project.entries(project.read())
-        cid = entries["size-limit"]
+        source = project.described(project.read())
+        cid = source.entries["size-limit"]
         with patch.object(ipfs, "put") as put, patch.object(cli, "lean", side_effect=ValueError) as lean:
             with self.assertRaisesRegex(ValueError, "reviewed"):
-                cli.publish_catalog(entries, {cid: TERM}, None, "wrong")
+                cli.publish_catalog(source, {cid: TERM}, None, "wrong")
             lean.assert_not_called()
             with self.assertRaises(ValueError):
-                cli.publish_catalog(entries, {cid: TERM}, None, key)
+                cli.publish_catalog(source, {cid: TERM}, None, key)
             lean.assert_called_once_with("inspect", TERM)
             put.assert_not_called()
 

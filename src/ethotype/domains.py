@@ -1,5 +1,6 @@
 """Look up a single catalog under pcc.<domain>. Never follow offchain redirects."""
 from base64 import b32encode, b32decode
+from http.client import HTTPException
 from ipaddress import ip_address
 import os
 import re
@@ -7,9 +8,9 @@ import shutil
 import subprocess
 import sys
 
-from . import dnssec, ipfs
+from . import dnssec, ens, ipfs
+from .ethereum import PUBLIC
 
-UNIVERSAL = "0xeEeEEEeE14D718C2B47D9923Deab1335E144EeEe"
 IPFS_NS = b"\xe3\x01"  # ERC-1577 IPFS multicodec
 PUBLIC_DNS = "1.1.1.1"
 LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
@@ -74,8 +75,6 @@ def dnslink(host, browse):
     # Many routers and Ubuntu's default resolver drop signatures. A public resolver only carries
     # the signed answer, but it sees the name. Never ask it in private mode or against a choice.
     if lines is None and not server and not ipfs.use_kubo():
-        print(f"Your DNS resolver did not return a verifiable answer. Asking {PUBLIC_DNS} and "
-              "checking the signature here.", file=sys.stderr)
         lines = _ask(query, PUBLIC_DNS)
     if lines is None:
         raise ValueError(f"No validated DNS response for {query} Set ETHOTYPE_DNS_SERVER to a "
@@ -100,32 +99,22 @@ def dnslink(host, browse):
     return matches[0]
 
 
-def cast(*args):
-    proc = subprocess.run(["cast", *args], cwd="/", capture_output=True, timeout=8)
-    if proc.returncode:
-        raise ValueError("Failed to encode or decode ENS record with Foundry cast")
-    return proc.stdout.decode("ascii").strip()
-
-
-def ens(host, rpc):
-    if not shutil.which("cast"):
-        raise ValueError("Names ending in .eth need the cast command from Foundry. Install it from "
-                         "https://getfoundry.sh, or use a DNS name or a reviewed catalog CID.")
+def _contenthash(host, rpc):
     url = os.environ.get("ENS_RPC_URL") or os.environ.get("ETH_RPC_URL")
-    if not url or rpc("eth_chainId", [], url) != "0x1":
-        raise ValueError("Set ENS_RPC_URL to a trusted Ethereum mainnet RPC endpoint")
-    wire = b"".join(bytes([len(s)]) + s.encode("ascii") for s in host.split(".")) + b"\0"
-    inner = cast("calldata", "contenthash(bytes32)", cast("namehash", host))
-    data = cast("calldata", "resolve(bytes,bytes)", "0x" + wire.hex(), inner)
-    raw = rpc("eth_call", [{"to": UNIVERSAL, "data": data}, "latest"], url)
-    if not re.fullmatch(r"0x[0-9a-fA-F]+", raw):
-        raise ValueError("Invalid ENS RPC response")
-    fields = cast("abi-decode", "resolve(bytes,bytes)(bytes,address)", raw).splitlines()
-    if (len(fields) != 2 or not re.fullmatch(r"0x[0-9a-fA-F]+", fields[0])
-            or not re.fullmatch(r"0x[0-9a-fA-F]{40}", fields[1]) or int(fields[1], 16) == 0):
-        raise ValueError("No ENS resolver for this catalog")
-    encoded = cast("abi-decode", "contenthash(bytes32)(bytes)", fields[0])
-    content = bytes.fromhex(encoded.removeprefix("0x"))
+    if url and rpc("eth_chainId", [], url) != "0x1":
+        if os.environ.get("ENS_RPC_URL"):
+            raise ValueError("ENS_RPC_URL must point to Ethereum mainnet")
+        url = None  # ETH_RPC_URL serves the contract's chain. ENS lives on mainnet.
+    return ens.contenthash(host, lambda params: rpc("eth_call", params, url or PUBLIC))
+
+
+def _catalog(host, rpc):
+    try:
+        content = _contenthash(host, rpc)
+    except (OSError, HTTPException, ValueError) as err:
+        raise ValueError(f"No catalog found at {host}, or its ENS record could not be read. {err}") from err
+    if not content:
+        raise ValueError(f"No catalog is published at {host}. Check the name.")
     key = "b" + b32encode(content[len(IPFS_NS):]).decode().lower().rstrip("=")
     if not content.startswith(IPFS_NS) or not ipfs.valid(key):
         raise ValueError("Expected ENS contenthash to point to an Ethotype catalog CID")
@@ -134,4 +123,4 @@ def ens(host, rpc):
 
 def resolve(domain, rpc, *, browse=False):
     host = name(domain)
-    return ens(host, rpc) if host.endswith(".eth") else dnslink(host, browse)
+    return _catalog(host, rpc) if host.endswith(".eth") else dnslink(host, browse)

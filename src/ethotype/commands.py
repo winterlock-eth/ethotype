@@ -4,6 +4,8 @@ from pathlib import Path
 import sys
 import textwrap
 
+from .content import suggestion
+
 USAGE_ERROR = 64
 PURPOSE = "Publish security properties and check smart contract bytecode with Lean."
 PROPERTY = "DOMAIN/NAME, CATALOG_CID/NAME, a property CID or a local name"
@@ -97,7 +99,8 @@ def make_parser():
 
     show = add("show", "Read a rule and its Lean definition",
                "Check and print the Lean expression, public inputs and property CID. "
-               "Domain names use the network. A built or fetched short name works offline.",
+               "Domain names use the network. A built or fetched short name works offline. "
+               "A domain or catalog CID alone lists its rules.",
                "ethotype show winterlock.app/right-to-exit\n"
                "ethotype show winterlock.app/right-to-exit --print Exit.ExitWithin")
     show.add_argument("property", metavar="PROPERTY", help=PROPERTY)
@@ -123,8 +126,9 @@ def make_parser():
     kind.add_argument("--predicate", action="store_true", help="Portable expression table")
 
     check = add("check", "Verify a property against contract bytecode",
-                "Check a deployment via ETH_RPC_URL or supply runtime hex. Search the Winterlock "
-                "proof snapshot by default or set ETHOTYPE_INDEXES to comma-separated index CIDs or IPNS names. "
+                "Check a deployment on Ethereum mainnet or supply runtime hex. Set ETH_RPC_URL to use your own "
+                "RPC endpoint or another chain. Proofs are found through the catalog. Set ETHOTYPE_INDEXES to "
+                "search your own list of index CIDs or IPNS names first. "
                 "Use a built or fetched rule with local files to "
                 "check offline. State-dependent rules require a deployment. " + EXITS,
                 "ethotype check size-limit --runtime runtime.hex --proof runtime.pcc\n"
@@ -249,7 +253,8 @@ def make_parser():
     cat.add_argument("--domain", dest="catalog_domain", metavar="DOMAIN", help="Print the DNS or ENS record on stderr without setting it")
     proof = add("publish proof", "Compile and index proof evidence",
                 "First publish the rule. Compile trusted Lean source again, check the certificate, pin the proof on IPFS "
-                "and print the proof CID. Share the snapshot CID from stderr via ETHOTYPE_INDEXES. "
+                "and print the proof CID. Add the snapshot CID from stderr to indexes in your catalog file, "
+                "or share it via ETHOTYPE_INDEXES. "
                 "To accumulate proofs under a stable name, set ETHOTYPE_PUBLISH_INDEX to the name "
                 "from ethotype init --index. For a local certificate use ethotype prove. " + PUBLISHER,
                 "ethotype publish proof size-limit runtime.hex --lean Proof.lean", parent=kinds)
@@ -276,7 +281,9 @@ def parse(argv, version):
         elif name in topics:
             topics[name].print_help()
         else:
-            root.error("Unknown help topic. Run ethotype help to list commands.")
+            root.error(f"Unknown help topic {name}.{suggestion(name, ('tutorial', *topics))} Run ethotype help to list commands.")
         return None, None
+    if not argv[0].startswith("-") and argv[0] not in topics:
+        root.error(f"Unknown command {argv[0]}.{suggestion(argv[0], [name for name in topics if ' ' not in name])}")
     args = root.parse_args(argv)
     return args, topics[args.cmd]

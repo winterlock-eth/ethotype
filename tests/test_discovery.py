@@ -40,9 +40,18 @@ class IndexDiscovery(unittest.TestCase):
                 self.assertEqual(run.call_count, 2)
 
     def test_any_unixfs_directory_can_be_a_snapshot(self):
-        for root in (ipfs.WINTERLOCK, ipfs.cid(b"directory", ipfs.PB)):
-            with patch.dict(os.environ, ETHOTYPE_INDEXES=root):
-                self.assertEqual(ipfs.indexes(), (root,))
+        root = ipfs.cid(b"directory", ipfs.PB)
+        with patch.dict(os.environ, ETHOTYPE_INDEXES=root):
+            self.assertEqual(ipfs.indexes(), (root,))
+
+    def test_own_choice_then_catalog_in_use_then_known_catalogs(self):
+        own, named, known = (ipfs.cid(name, ipfs.DAG) for name in (b"own", b"named", b"known"))
+        with patch.dict(os.environ):
+            os.environ.pop("ETHOTYPE_INDEXES", None)
+            self.assertEqual(ipfs.indexes((named,), (known, named)), (named, known))
+            self.assertEqual(ipfs.indexes(), ())
+            os.environ["ETHOTYPE_INDEXES"] = own
+            self.assertEqual(ipfs.indexes((named, own), (known,)), (own, named))
 
     def test_invalid_sources_before_network(self):
         for value in ("", "self", "/ipns/x", CID + "/foo", "example.org", ipfs.cid(b"proof"),
@@ -77,14 +86,14 @@ class CatalogBudget(unittest.TestCase):
             self.assertEqual(catalog.table(project).keys(), entries.keys())
             raw = catalog.canonical(entries)
             with patch.object(ipfs, "_run", return_value=raw), redirect_stderr(StringIO()):
-                self.assertEqual(catalog.load(ipfs.cid(raw), None), entries)
+                self.assertEqual(catalog.load(ipfs.cid(raw), None).entries, entries)
 
         project = "[properties]\n" + "".join(f'{label} = "Rule.lean"\n' for label in self.over)
         with self.assertRaisesRegex(ValueError, "32 KiB"):
             catalog.table(project)
         with patch.object(cli, "publish_rules") as publish, patch.object(ipfs, "put") as put:
             with self.assertRaisesRegex(ValueError, "32 KiB"):
-                cli.publish_catalog(self.over, {CID: b"rule"}, None)
+                cli.publish_catalog(catalog.Catalog(self.over), {CID: b"rule"}, None)
             publish.assert_not_called()
             put.assert_not_called()
         raw = catalog.canonical(self.over)

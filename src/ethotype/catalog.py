@@ -1,15 +1,23 @@
-"""An IPFS catalog is a canonical JSON map. Only local TOML remembers update sources."""
+"""An IPFS catalog is canonical JSON. It names rules, describes them and says where to look for proofs.
+
+The first format is a plain map from names to property CIDs. A catalog that also carries descriptions
+or proof indexes uses the second one. Only local TOML remembers update sources.
+"""
+from dataclasses import dataclass, field
 import json
 from pathlib import Path
 import sys
 import tempfile
 
 from . import domains, ipfs
-from .content import SLUG, validate_name
+from .content import SLUG, suggestion, validate_name
 
 LIMIT = 32768
 LOCAL_LIMIT = 256 * 1024  # Also allow tracked domains and comments in local TOML.
 FILE = Path("ethotype.toml")
+FORMAT = "pcc-catalog-v1"
+TEXT = {"summary": 160, "details": 1200}  # What the publisher says about a rule, in characters.
+MAX_INDEXES = 4
 
 
 def canonical(obj):
@@ -35,19 +43,66 @@ def validate(entries):
     return entries
 
 
+@dataclass(frozen=True)
+class Catalog:
+    entries: dict  # Name to property CID.
+    notes: dict = field(default_factory=dict)  # Name to the publisher's summary and details. Nobody verifies them.
+    indexes: tuple = ()  # Proof indexes. Hints as well, because Lean checks every proof.
+
+    def __post_init__(self):
+        validate(self.entries)
+        if not isinstance(self.notes, dict) or not self.notes.keys() <= self.entries.keys():
+            raise ValueError("Descriptions must belong to a rule in the catalog")
+        for label, note in self.notes.items():
+            if not isinstance(note, dict) or not note or not note.keys() <= TEXT.keys():
+                raise ValueError(f"Describe {label} with summary and details")
+            for name, text in note.items():
+                # Line breaks and terminal control characters could imitate other output.
+                if not isinstance(text, str) or not text.isprintable() or not 1 <= len(text) <= TEXT[name]:
+                    raise ValueError(f"The {name} of {label} must be one line of 1 to {TEXT[name]} printable characters")
+        if len(self.indexes) > MAX_INDEXES or not all(map(ipfs.is_index, self.indexes)):
+            raise ValueError(f"Expected up to {MAX_INDEXES} proof index CIDs or IPNS names")
+        if len(self.raw()) > LIMIT:
+            raise ValueError("Catalog exceeds 32 KiB of canonical JSON")
+
+    def raw(self):
+        if not self.notes and not self.indexes:
+            return canonical(self.entries)
+        return canonical({"format": FORMAT, "indexes": list(self.indexes),
+                          "properties": {label: {"cid": key, **self.notes.get(label, {})}
+                                         for label, key in self.entries.items()}})
+
+
+def decode(raw):
+    obj = json.loads(raw)
+    if isinstance(obj, dict) and obj.get("format") == FORMAT:
+        rules, indexes = obj.get("properties"), obj.get("indexes")
+        if (not isinstance(rules, dict) or not isinstance(indexes, list)
+                or not all(isinstance(rule, dict) and "cid" in rule for rule in rules.values())):
+            raise ValueError("Expected a canonical Ethotype catalog")
+        notes = {label: {k: v for k, v in rule.items() if k != "cid"} for label, rule in rules.items() if len(rule) > 1}
+        result = Catalog({label: rule["cid"] for label, rule in rules.items()}, notes, tuple(indexes))
+    else:
+        result = Catalog(obj)
+    if result.raw() != raw:
+        raise ValueError("Expected a canonical Ethotype catalog")
+    return result
+
+
 def load(source, rpc, *, browse=False):
+    """Read a Catalog. Its descriptions and proof indexes stay available through library."""
+    from . import library
     if source is None:
-        return local()[0]
+        result = described()
+        library.saw(FILE.name, result)
+        return result
     key = source if ipfs.valid(source) else domains.resolve(source, rpc, browse=browse)
     raw = ipfs.get(key, LIMIT)
-    entries = validate(json.loads(raw))
-    if canonical(entries) != raw:
-        raise ValueError("Expected a canonical Ethotype catalog")
+    result = decode(raw)
+    library.saw("the catalog" if ipfs.valid(source) else source, result)
     if not ipfs.valid(source):
-        from .library import remember_catalog
-        remember_catalog(source, raw)
-    print(f"catalog {key}", file=sys.stderr)
-    return entries
+        library.remember_catalog(source, raw)
+    return result
 
 
 def lookup(ref, rpc, *, browse=False):
@@ -61,11 +116,11 @@ def lookup(ref, rpc, *, browse=False):
     if source is None and not FILE.exists():
         raise ValueError(f"No {FILE} in this directory. Use DOMAIN/{label} from ethotype list "
                          f"or run ethotype add DOMAIN/{label} to save the short name.")
-    entries = load(source, rpc, browse=browse)
+    entries = load(source, rpc, browse=browse).entries
     if label not in entries:
-        raise ValueError(f"No property named {label} in {source or FILE}")
+        raise ValueError(f"No property named {label} in {source or FILE}.{suggestion(label, entries)}")
     key = entries[label]
-    if not browse:
+    if not browse and not sys.stdout.isatty():  # A terminal shows the CID with the result.
         print(f"property {label} {key}", file=sys.stderr)
     return key
 
@@ -82,26 +137,42 @@ def read_text(path=FILE):
     return data.decode("utf-8").replace("\r\n", "\n")
 
 
-def table(text):
+def document(text):
     try:
         import tomllib
     except ImportError:
         raise ValueError("Local catalogs need Python 3.11 or later") from None
     obj = tomllib.loads(text)
-    if set(obj) != {"properties"} or not isinstance(obj["properties"], dict):
-        raise ValueError("Expected a single [properties] table")
+    indexes = obj.pop("indexes", [])
+    if set(obj) != {"properties"} or not isinstance(obj["properties"], dict) or not isinstance(indexes, list):
+        raise ValueError("Expected a single [properties] table, with an optional list of proof indexes above it")
     validate_names(obj["properties"])
-    return obj["properties"]
+    return obj["properties"], tuple(indexes)
+
+
+def table(text):
+    return document(text)[0]
+
+
+def extras(path=None):
+    """The descriptions and proof indexes in a local file, for any kind of entry."""
+    rules, indexes = document(read_text(path or FILE))
+    notes = {label: {name: value[name] for name in TEXT if name in value}
+             for label, value in rules.items() if isinstance(value, dict)}
+    return {label: note for label, note in notes.items() if note}, indexes
 
 
 def parse(text):
     entries, sources = {}, {}
     for label, value in table(text).items():
         if isinstance(value, dict):
-            if set(value) != {"cid", "source"} or not isinstance(value["source"], str):
-                raise ValueError("Expected cid and source in a tracked property")
-            domains.name(value["source"])
-            sources[label] = value["source"]
+            if "cid" not in value or not value.keys() <= {"cid", "source", *TEXT}:
+                raise ValueError(f"Expected cid, and optionally source, summary and details for {label}")
+            if "source" in value:
+                if not isinstance(value["source"], str):
+                    raise ValueError(f"Expected a domain as the source of {label}")
+                domains.name(value["source"])
+                sources[label] = value["source"]
             value = value["cid"]
         entries[label] = value
     return validate(entries), sources
@@ -114,6 +185,11 @@ def local(path=FILE):
     return parse(read_text(path))
 
 
+def described(path=None):
+    path = path or FILE
+    return Catalog(local(path)[0], *extras(path))
+
+
 def edit(domain, label, key, *, update=False):
     """Preserve comments and hand-written entries. Check the entire edit before replacing."""
     domains.name(domain)
@@ -124,17 +200,18 @@ def edit(domain, label, key, *, update=False):
     entries, sources = parse(old) if old is not None else ({}, {})
 
     def line(cid):
-        return f'{label} = {{ cid = "{cid}", source = "{domain}" }}'
+        return f'{label} = {{ cid = "{cid}", source = "{domain}"'
 
     if update:
         if sources.get(label) != domain:
             raise ValueError(f"No tracked property {domain}/{label}")
         original = line(entries[label])
-        text = "\n".join(line(key) if row == original else row for row in old.split("\n"))
+        # A description may follow the source on the same line.
+        text = "\n".join(line(key) + row[len(original):] if row.startswith(original) else row for row in old.split("\n"))
     else:
         if label in entries:
             raise ValueError(f"{label} already exists in {FILE}")
-        text = (old or "[properties]").rstrip("\n") + "\n" + line(key) + "\n"
+        text = (old or "[properties]").rstrip("\n") + "\n" + line(key) + " }\n"
     entries[label], sources[label] = key, domain
     data = text.encode("utf-8")
     check_local_size(data)

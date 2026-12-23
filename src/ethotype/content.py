@@ -1,5 +1,6 @@
 """Canonical IDs and catalog labels, independent of transport."""
 from base64 import b32decode, b32encode
+from difflib import get_close_matches
 from hashlib import sha256
 import re
 
@@ -20,6 +21,12 @@ def valid(value: str, codec=RAW) -> bool:
         return False
     data = b32decode(value[1:].upper() + "======")
     return data.startswith(PREFIX[codec]) and b32encode(data).decode().lower().rstrip("=") == value[1:]
+
+
+def suggestion(name, known):
+    """Point out a likely typing mistake."""
+    close = get_close_matches(name, known, 1)
+    return f" Did you mean {close[0]}?" if close else ""
 
 
 def validate_name(label):

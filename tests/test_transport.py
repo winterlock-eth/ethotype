@@ -132,6 +132,28 @@ class Transport(unittest.TestCase):
             with patch.object(ethereum, "urlopen", return_value=BytesIO(body)), self.assertRaises(ValueError):
                 cli.subject("0x" + "00"*20)
 
+    @patch.dict(os.environ, ETH_RPC_URL="")
+    def test_public_services_take_over_and_are_named(self):
+        self.addCleanup(ethereum.public.cache_clear)
+        def answer(result):
+            return BytesIO(json.dumps({"jsonrpc": "2.0", "id": 1, "result": result}).encode())
+        ethereum.public.cache_clear()
+        self.assertIsNone(ethereum.service())
+        # The first is down, the second is on another chain, the third serves the whole command.
+        with patch.object(ethereum, "urlopen", side_effect=[OSError("down"), answer("0x5"), answer("0x1"),
+                                                            answer("0x1"), answer("0x1")]) as opened:
+            for _ in range(2):
+                self.assertEqual(ethereum.rpc("eth_chainId", []), "0x1")
+        used = [call.args[0].full_url for call in opened.call_args_list]
+        self.assertEqual(used, [*ethereum.PUBLIC[:3], ethereum.PUBLIC[2], ethereum.PUBLIC[2]])
+        self.assertEqual(ethereum.service(), ethereum.PUBLIC[2].split("/")[2])
+        with patch.dict(os.environ, ETH_RPC_URL="https://node.example/secret-key"):
+            self.assertIsNone(ethereum.service())  # A private address never reaches the output.
+        ethereum.public.cache_clear()
+        with patch.object(ethereum, "urlopen", side_effect=OSError("down")), \
+                self.assertRaisesRegex(ValueError, "No public Ethereum service answered"):
+            ethereum.rpc("eth_chainId", [])
+
     def test_checker_errors_are_unknown(self):
         for rc, text in [(1, b""), (0, b"FAIL\n"), (1, b"PASS\n"), (0, b"PASS\nerror")]:
             result = subprocess.CompletedProcess([], rc, text)
