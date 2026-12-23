@@ -33,5 +33,6 @@ pub mod sys;
 pub mod toolchain;
 pub mod uint;
 pub mod verifier;
+pub mod world;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
