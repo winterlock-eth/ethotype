@@ -1,24 +1,25 @@
 """One proof graph checks two candidate runtimes and shares a premise across branches."""
 import argparse
 from concurrent.futures import ThreadPoolExecutor
-import os
 from pathlib import Path
 import tempfile
-from unittest.mock import patch
 import zlib
 
 from chain import anvil, rpc
 from composition_flow import (
     A, B, EXAMPLE as COMPOSITION, OPEN, PROXY, deploy, digest, expect_graph,
-    ipfs, proxy, publish_proof, publish_rules, set_implementation,
+    proxy, publish_proof, publish_rules, set_implementation,
 )
-from flow import cli, received
-from install_wallet import REPO, install, install_verifier, validate
-from local import swarm
+from flow import cli, fetch, received
+from formats import ROOT, property_cid, unpack
+from local import announce, discover, get, put, swarm, wallet
 from offline import replay
-from ethotype import ethereum, inputs, property_dag, resolver
 
-GRAPH = REPO / "examples/graph"
+GRAPH = ROOT / "examples/graph"
+# The proofs in the order that the wallet reports them. Each has its rule, the contracts it is about
+# (0 is the account, 1 and 2 are the candidates) and the earlier proofs that it uses.
+CLAIMS = (("guarded", "1", "-"), ("outsider-safe", "1", "0"), ("owner-paid", "1", "0"),
+          ("guarded", "2", "-"), ("outsider-safe", "2", "3"), ("candidates", "0,1,2", "1,2,4"))
 
 
 def deploy_candidates(url):
@@ -35,20 +36,17 @@ def deploy_candidates(url):
 
 def corrupt_premise(developer, client, rule, original):
     """Keep A's header and replace its proof with a number. Confirm discovery separately."""
-    with patch.dict(os.environ, developer, clear=True):
-        header, _ = zlib.decompress(ipfs.get(original)).split(b"\n", 1)
-        forged = ipfs.put(zlib.compress(header + b"\nn 1\n"))
-        ipfs.announce(rule, digest(A), forged)
-    with patch.dict(os.environ, client, clear=True):
-        if list(ipfs.discover(rule, digest(A))) != [forged]:
-            raise RuntimeError("The replacement proof did not supersede the original")
+    header, _ = unpack(get(developer, original)).split(b"\n", 1)
+    forged = put(developer, zlib.compress(header + b"\nn 1\n"))
+    announce(developer, rule, digest(A), forged)
+    if discover(client, rule, digest(A)) != [forged]:
+        raise RuntimeError("The replacement proof did not supersede the original")
 
 
 def run_flow():
-    with tempfile.TemporaryDirectory(prefix="ethotype-graph-") as tmp, anvil(Path(tmp)) as url, \
-            swarm(publishers=5) as nodes:
+    with tempfile.TemporaryDirectory(prefix="ethotype-graph-") as tmp, wallet(Path(tmp) / "wallet") as reader, \
+            anvil(Path(tmp)) as url, swarm(publishers=5) as nodes:
         community, developer, safety, payments, architect, client = nodes
-        wallet = install(Path(tmp) / "wallet")
         client["ETH_RPC_URL"] = url
         target, owner, other, first, second, unrestricted = deploy_candidates(url)
         rules = publish_rules(community, {
@@ -74,7 +72,7 @@ def run_flow():
 
         def check(label, expected, verdict):
             block = rpc(url, "eth_blockNumber")
-            result = cli(client, wallet / "ethotype/__main__.py", "check", rules["candidates"], target,
+            result = cli(client, reader, "check", rules["candidates"], target,
                          "--input", f"owner={expected}", status={"PASS": 0, "FAIL": 1, "UNKNOWN": 2}[verdict])
             if verdict != "UNKNOWN":
                 expect_graph(result, verdict, block, link, url, (first, second), components)
@@ -84,15 +82,13 @@ def run_flow():
 
         check("A and B, five distinct component proofs", owner, "PASS")
         print(f"Fresh wallet received {received(client)} Bitswap bytes")
-        with patch.dict(os.environ, client, clear=True):
-            prop = rules["candidates"]
-            rule = property_dag.fetch(prop)
-            codes, _, rows = resolver.observe([ethereum.subject(target)], inputs.names(rule),
-                                              {"owner": int(owner, 16)})
-            claims = next(resolver.resolve(prop, rule, codes))
-        if [ipfs.cid(c.proof) for c in claims] != [*components, link]:
-            raise RuntimeError("Offline replay must use the same six proofs as the online check")
-        replay(install_verifier(Path(tmp) / "offline"), client, prop, codes, rows, claims)
+        # Hand the checker the same six proofs that the online check reported.
+        tables = {name: fetch(client, reader, "--predicate", prop) for name, prop in rules.items()}
+        if {name: property_cid(table) for name, table in tables.items()} != rules:
+            raise RuntimeError("A rule differs from its CID")
+        claims = [(tables[name], unpack(get(client, proof)), positions, used)
+                  for (name, positions, used), proof in zip(CLAIMS, [*components, link], strict=True)]
+        replay(reader, client, (PROXY, A, B), (int(owner, 16), int(owner, 16)), claims)
         print(f"{'Offline replay of the same six claims':<44} PASS")
         check("Wrong expected owner", other, "FAIL")
         set_implementation(url, target, unrestricted, slot=2)
@@ -101,7 +97,6 @@ def run_flow():
         check("Original B restored", owner, "PASS")
         corrupt_premise(developer, client, rules["guarded"], components[0])
         check("Mutated shared proof for A", owner, "UNKNOWN")
-        validate(wallet)
 
 
 if __name__ == "__main__":

@@ -7,8 +7,10 @@ from unittest.mock import Mock, patch
 import zlib
 
 HERE = Path(__file__).resolve().parent
-sys.path[:0] = [str(HERE), str(HERE.parents[1] / "src")]
-from ethotype import content, inputs, predicate
+ROOT = HERE.parents[1]
+sys.path[:0] = [str(HERE), str(ROOT / "tests/integration"), str(ROOT)]
+from examples.recovery.guard import evaluate as ask
+from formats import DAG, RAW, cid, guard
 from exchange import LIMIT, NAMES, WIRE_LIMIT, descriptor, fetch, inflate, local, publish, replay
 from policy import PROPERTY, evaluate
 
@@ -37,7 +39,7 @@ class ReplayBoundary(unittest.TestCase):
                 (NAMES[::-1], zlib.compress(b"proof"), "input order"),
                 (NAMES, zlib.compress(b"proof"), "wallet policy"),
             ]:
-                (source / "property.expr").write_bytes(inputs.header(names) + b"\n")
+                (source / "property.expr").write_bytes(" ".join(("predicate-v1", *names)).encode() + b"\n")
                 (source / "proof.zlib").write_bytes(proof)
                 with self.subTest(error=error), self.assertRaisesRegex(ValueError, error):
                     replay(work, lean, b"local model", *local(source), b"\x00")
@@ -49,36 +51,36 @@ class ReplayBoundary(unittest.TestCase):
         code = b"example"
         obs = {"storage:0": 7, "wallet:signer": 7}
         for prop, expected in ((old, "UNKNOWN"), (PROPERTY, "PASS")):
-            packet = predicate._package(prop, code, NAMES, b"test proof", "1z!01=&")
-            pin = content.cid(packet)
-            self.assertEqual(predicate.evaluate(packet, pin, code, obs)["verdict"], "PASS")
+            packet = guard(prop, code, b"test proof", NAMES, "1z!01=&")
+            pin = cid(packet)
+            self.assertEqual(ask(packet, pin, code, obs, prop=prop)["verdict"], "PASS")
             self.assertEqual(evaluate(packet, pin, code, obs)["verdict"], expected)
             self.assertEqual(evaluate(packet + b" ", pin, code, obs)["verdict"], "UNKNOWN")
             self.assertEqual(evaluate(packet, pin, code + b"!", obs)["verdict"], "UNKNOWN")
 
     def test_publication_allowlist_and_fetch(self):
         manifest, rule, proof = b"model", b"rule", b"proof"
-        root = descriptor(manifest, content.cid(rule))
+        root = descriptor(manifest, cid(rule))
         files = {"model.json": manifest, "property.expr": rule, "proof.zlib": proof,
                  "property.cbor": root, "prepared.json": b"private", "runtime.hex": b"00"}
         blocks = {}
 
-        def store(data, codec=content.RAW):
-            key = content.cid(data, codec)
+        def store(env, data, codec="raw"):
+            key = cid(data, {"raw": RAW, "dag-cbor": DAG}[codec])
             blocks[key] = data
             return key
 
-        with patch("exchange.ipfs.put", store), patch("builtins.print"):
+        with patch("exchange.put", store), patch("builtins.print"):
             publish(files)
         self.assertEqual(set(blocks.values()), {manifest, rule, proof, root})
-        with patch("exchange.PROPERTY", content.cid(root, content.DAG)), patch(
-                "exchange.ipfs.get", lambda key, limit: blocks[key]):
-            self.assertEqual(fetch(manifest, content.cid(proof)), (rule, proof))
+        with patch("exchange.PROPERTY", cid(root, DAG)), patch(
+                "exchange.get", lambda key, limit: blocks[key]):
+            self.assertEqual(fetch(manifest, cid(proof)), (rule, proof))
             with self.assertRaisesRegex(ValueError, "model"):
-                fetch(b"wrong model", content.cid(proof))
-            blocks[content.cid(manifest)] = b"damaged"
+                fetch(b"wrong model", cid(proof))
+            blocks[cid(manifest)] = b"damaged"
             with self.assertRaisesRegex(ValueError, "manifest"):
-                fetch(manifest, content.cid(proof))
+                fetch(manifest, cid(proof))
 
 
 if __name__ == "__main__":

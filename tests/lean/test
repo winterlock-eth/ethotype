@@ -1,17 +1,16 @@
 #!/bin/sh
-# Exercise a wallet without the producer, compiler inputs or local proof fixtures.
+# Check hand-written predicates and proofs, valid and forged ones.
 set -eu
-cd "$(dirname "$0")"
+root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
+ethotype=${ETHOTYPE:-$root/target/release/ethotype}
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
-python3 -I ../integration/install_wallet.py "$work/wallet"
 cd "$work"
-wallet=./wallet/ethotype/lean/check
 expect() {
     want=$1
     shift
     status=0
-    out=$("$wallet" verify "$@" 2>diagnostic) || status=$?
+    out=$("$ethotype" lean-check verify "$@" 2>diagnostic) || status=$?
     case "$want:$status:$out" in
         PASS:0:PASS|FAIL:1:FAIL) ;;
         UNKNOWN:2:) grep -q 'uncaught exception:' diagnostic || { cat diagnostic >&2; exit 1; } ;;
@@ -104,4 +103,4 @@ grep -q 'invalid predicate table' diagnostic
 { echo 'proof-v1 PASS 1 0'; tail -n +2 positive.pcc; } > old.pcc
 expect UNKNOWN one.expr one.hex old.pcc
 grep -q 'invalid proof header' diagnostic
-echo 'Portable checks passed'
+echo 'Checker tests passed'

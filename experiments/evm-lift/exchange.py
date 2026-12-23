@@ -2,10 +2,13 @@
 from base64 import b32encode
 from hashlib import sha256
 import json
+import os
 from pathlib import Path
+import subprocess
 import zlib
 
-from ethotype import content, identity, inputs, ipfs, predicate
+from formats import DAG, RAW, Link, cid, dag_cbor, guard, valid
+from local import ETHOTYPE, put
 from dependencies import REVISION, URL
 from policy import PROPERTY
 
@@ -27,24 +30,33 @@ def model_manifest(owner):
 
 
 def descriptor(manifest, rule_cid):
-    return (b"\xa2\x65model" + identity.link(content.cid(manifest)) +
-            b"\x69predicate" + identity.link(rule_cid))
+    return dag_cbor({"model": Link(cid(manifest)), "predicate": Link(rule_cid)})
+
+
+def get(key, limit):
+    """Read one block with ethotype fetch, over HTTPS or from the node in IPFS_PATH."""
+    done = subprocess.run([ETHOTYPE, "fetch", "--raw", key], capture_output=True, timeout=300)
+    if done.returncode:
+        raise ValueError(done.stderr.decode().strip())
+    if len(done.stdout) > limit or cid(done.stdout, DAG if valid(key, DAG) else RAW) != key:
+        raise ValueError(f"Oversized or wrong block for {key}")
+    return done.stdout
 
 
 def fetch(manifest, proof_cid):
-    root = ipfs.get(PROPERTY, 128)
+    root = get(PROPERTY, 128)
     rule_id = "b" + b32encode(root[-36:]).decode().lower().rstrip("=")
-    if not content.valid(rule_id) or root != descriptor(manifest, rule_id):
+    if not valid(rule_id) or root != descriptor(manifest, rule_id):
         raise ValueError("Unexpected model or property descriptor")
-    if ipfs.get(content.cid(manifest), len(manifest)) != manifest:
+    if get(cid(manifest), len(manifest)) != manifest:
         raise ValueError("Model manifest differs from the installation")
-    return ipfs.get(rule_id, RULE_LIMIT), ipfs.get(proof_cid, WIRE_LIMIT)
+    return get(rule_id, RULE_LIMIT), get(proof_cid, WIRE_LIMIT)
 
 
 def publish(files):
     for name in ("model.json", "property.expr", "proof.zlib"):
-        print(f"Pinned {name} {ipfs.put(files[name])}", flush=True)
-    print(f"Pinned property {ipfs.put(files['property.cbor'], content.DAG)}", flush=True)
+        print(f"Pinned {name} {put(os.environ, files[name])}", flush=True)
+    print(f"Pinned property {put(os.environ, files['property.cbor'], 'dag-cbor')}", flush=True)
 
 
 def bounded_read(path, limit):
@@ -75,10 +87,10 @@ def local(directory, producer=False):
 def replay(work, lean, manifest, rule, proof, code):
     if not 0 < len(proof) <= WIRE_LIMIT or not 0 < len(rule) <= RULE_LIMIT:
         raise ValueError("Empty or oversized proof or property")
-    if inputs.names(rule) != NAMES:
+    if rule.partition(b"\n")[0] != " ".join(("predicate-v1", *NAMES)).encode():
         raise ValueError("Unexpected input order")
-    root = descriptor(manifest, content.cid(rule))
-    prop = content.cid(root, content.DAG)
+    root = descriptor(manifest, cid(rule))
+    prop = cid(root, DAG)
     if prop != PROPERTY:
         raise ValueError(f"Property {prop} differs from the wallet policy {PROPERTY}")
     raw = inflate(proof)
@@ -88,9 +100,9 @@ def replay(work, lean, manifest, rule, proof, code):
     print(f"Checking {prop} in the Lean kernel…", flush=True)
     lean("Verifier.Replay", run=True)
     program = (work / "checked.program").read_text()
-    packet = predicate._package(PROPERTY, code, NAMES, proof, program)
-    pin = content.cid(packet)
-    print(f"Proof {content.cid(proof)} ({len(proof)} bytes compressed, {len(raw)} expanded)")
+    packet = guard(PROPERTY, code, proof, NAMES, program)
+    pin = cid(packet)
+    print(f"Proof {cid(proof)} ({len(proof)} bytes compressed, {len(raw)} expanded)")
     print(f"Prepared {pin} ({len(packet)} bytes, program {program})", flush=True)
     return {"model.json": manifest, "property.cbor": root, "property.expr": rule,
             "proof.zlib": proof, "prepared.json": packet, "runtime.hex": (code.hex() + "\n").encode()}

@@ -2,13 +2,13 @@
 """A rule can bring its own Lean definitions. Try to smuggle something past the checker with them."""
 from concurrent.futures import ThreadPoolExecutor
 import json
+import os
 from pathlib import Path
 import subprocess
-import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
-LEAN = ROOT / "src/ethotype/lean"
+ETHOTYPE = os.environ.get("ETHOTYPE") or ROOT / "target/release/ethotype"
 EXAMPLE = ROOT / "examples/own-model"
 
 
@@ -21,7 +21,7 @@ def run(*args, status=0):
 def main(work):
     good = work / "good.ndjson"
     rule, code = work / "rule.expr", work / "code.hex"
-    export = [sys.executable, "-IB", LEAN / "export"]
+    export = [ETHOTYPE, "lean-export"]
     model = ["--model", EXAMPLE / "Opcodes.lean", good]
     code.write_text("60f400")
     run(*export, "--define", EXAMPLE / "Opcodes.lean", good)
@@ -83,15 +83,15 @@ def main(work):
         i, (reason, text) = item
         path = work / f"bad{i}.ndjson"
         path.write_text(text)
-        result = run(LEAN / "check", "--model", path, "verify", rule, code, work / "proof", status=2)
+        result = run(ETHOTYPE, "lean-check", "--model", path, "verify", rule, code, work / "proof", status=2)
         return None if reason in result.stderr and not result.stdout else (reason, result.stdout, result.stderr[-300:])
 
     with ThreadPoolExecutor(4) as pool:
         wrong = list(filter(None, pool.map(attack, enumerate(cases.items()))))
     assert not wrong, wrong
     # The same rule and proof pass with the real definitions, and never without any.
-    assert run(LEAN / "check", "--model", good, "verify", rule, code, work / "proof").stdout == "PASS\n"
-    assert not run(LEAN / "check", "verify", rule, code, work / "proof", status=2).stdout
+    assert run(ETHOTYPE, "lean-check", "--model", good, "verify", rule, code, work / "proof").stdout == "PASS\n"
+    assert not run(ETHOTYPE, "lean-check", "verify", rule, code, work / "proof", status=2).stdout
     print(f"The checker refused {len(cases)} kinds of changed definitions")
 
 

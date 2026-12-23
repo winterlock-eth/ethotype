@@ -4,6 +4,7 @@
 # ///
 """Exercise a previously pinned payment predicate on a local Prague chain."""
 import argparse
+import os
 from pathlib import Path
 import sys
 import tempfile
@@ -139,7 +140,7 @@ def run(packet, pin):
     initial = evaluate(packet, pin, flow.account.SOLE_CODE, {"storage:0": 7, "wallet:signer": 7})
     require(initial["verdict"] == "PASS", initial.get("reason", "Wrong lifecycle decision"))
     with tempfile.TemporaryDirectory() as tmp, flow.anvil(Path(tmp), trace_steps=True) as url:
-        with patch("subprocess.Popen", side_effect=AssertionError("runtime process")):
+        with patch.dict(os.environ, flow.ALONE):
             exercise(url, packet, pin)
             withdraw(url, packet, pin)
             exhausted_factory(url)

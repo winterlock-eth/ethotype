@@ -6,13 +6,13 @@ import zlib
 
 from chain import CONTROLLERS, rpc
 from flow import PUBLISHER, expect_proof, fetch, cli, received, runtime_digest, scenario, size
-from install_wallet import REPO
+from formats import ROOT
 from local import run
 
 
 def publish_rule(community, hours="48", domain=None):
     """Build the wallet's Lean rule offline, then pin that exact snapshot."""
-    source = (REPO / "examples/wallet-rules/RightToExit.lean").read_text(encoding="utf-8")
+    source = (ROOT / "examples/wallet-rules/RightToExit.lean").read_text(encoding="utf-8")
     if hours == "0":
         source = source.replace("172800", "0").replace("within 48 hours", "immediately")
     with tempfile.TemporaryDirectory(prefix="ethotype-rule-") as tmp:
@@ -32,7 +32,7 @@ def publish_rule(community, hours="48", domain=None):
 
 def controller_proof(build, name, hours="48"):
     """Specialize the developer's local lemmas for the selected demo contract."""
-    text = (REPO / "tests/contracts/Exit.lean").read_text(encoding="utf-8").replace("import ExitModel", "import Target")
+    text = (ROOT / "tests/contracts/Exit.lean").read_text(encoding="utf-8").replace("import ExitModel", "import Target")
     # The exporter compiles one standalone source. Embed the freshly built
     # runtimes so the lemmas reduce against the same instructions Anvil runs.
     for contract in CONTROLLERS:
@@ -51,8 +51,8 @@ def controller_proof(build, name, hours="48"):
     return source
 
 
-def exercise(wallet_dir, hours):
-    with scenario(wallet_dir) as lab:
+def exercise(hours):
+    with scenario() as lab:
         nodes = (lab.community, lab.developer, lab.client)
         print("Private loopback swarm:", run("ipfs", "version", env=lab.client))
         for role, env in zip(("community", "developer", "wallet"), nodes):
@@ -101,10 +101,9 @@ def exercise(wallet_dir, hours):
 
 def main():
     parser = argparse.ArgumentParser(prog="./tools/examples ipfs", description=__doc__)
-    parser.add_argument("--wallet-dir", type=Path, help="directory created by install_wallet.py")
     parser.add_argument("--hours", choices=["0", "48"], default="48")
     args = parser.parse_args()
-    exercise(args.wallet_dir, args.hours)
+    exercise(args.hours)
 
 
 if __name__ == "__main__":

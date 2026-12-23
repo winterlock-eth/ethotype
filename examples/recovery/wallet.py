@@ -1,8 +1,8 @@
 """Wallet side of the exercise. No RPC, source compilation or discovery here."""
 from dataclasses import dataclass
 
-from ethotype import predicate
 from .account import FACTORY, creation, predict
+from .guard import evaluate
 from .state import EMPTY_TRIE, data, require, verify
 
 # Chosen by the wallet, before consulting a directory, developer or RPC.
@@ -58,7 +58,7 @@ def check(root, address, recovered, evidence, installed, *, factory=None):
     packet, pin = installed[subject.runtime]
     observations = {"storage:0": subject.primary, "storage:1": subject.secondary,
                     "wallet:signer": int.from_bytes(recovered, "big")}
-    result = predicate.evaluate(packet, pin, subject.runtime, observations, property_id=PROPERTY)
+    result = evaluate(packet, pin, subject.runtime, observations, prop=PROPERTY)
     return dict(result, address="0x" + address.hex(), state_root="0x" + root.hex(),
                 phase="counterfactual" if factory is not None else "deployed",
                 signer="0x" + recovered.hex(), primary=hex(subject.primary), secondary=hex(subject.secondary))

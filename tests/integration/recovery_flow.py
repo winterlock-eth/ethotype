@@ -6,6 +6,7 @@
 import argparse
 from copy import deepcopy
 import json
+import os
 from pathlib import Path
 import shutil
 import sys
@@ -17,15 +18,17 @@ from eth_account import Account
 from eth_account.messages import encode_intended_validator
 
 from chain import anvil, rpc
-from local import run, swarm
+from formats import ROOT
+from local import ETHOTYPE, run, swarm
 
-ROOT = Path(__file__).resolve().parents[2]
-sys.path[:0] = [str(ROOT / "src"), str(ROOT)]
-from examples.recovery import account, wallet
+sys.path.insert(0, str(ROOT))
+from examples.recovery import account, guard, wallet
 from examples.recovery.state import data, word, require
 
 EXAMPLE = ROOT / "examples/recovery"
-CLI = ROOT / "src/ethotype/__main__.py"
+guard.PROGRAM = ETHOTYPE
+# From here on the wallet can find neither Lean nor IPFS.
+ALONE = dict.fromkeys(("PATH", "HOME", "ELAN_HOME", "XDG_DATA_HOME"), "/nonexistent")
 AMOUNT = 12345
 
 
@@ -178,7 +181,7 @@ def publish(directory, publisher):
         shutil.copyfile(EXAMPLE / name, directory / name)
 
     def cli(*args):
-        return run(CLI, *args, cwd=directory, env=publisher, timeout=360)
+        return run(ETHOTYPE, *args, cwd=directory, env=publisher, timeout=360)
 
     cli("build")
     require(cli("id", "sole-signer") == wallet.PROPERTY, "Review the changed wallet property")
@@ -197,7 +200,7 @@ def prepare_wallet(directory, reader):
         runtime = directory / (name + ".hex")
         runtime.write_text(hx(code))
         output = directory / (name + ".json")
-        pin = run(CLI, "prepare", wallet.PROPERTY, runtime, "--out", output,
+        pin = run(ETHOTYPE, "prepare", wallet.PROPERTY, runtime, "--out", output,
                   cwd=directory, env=reader, timeout=360)
         packet = output.read_bytes()
         installed[code] = (packet, pin)
@@ -238,7 +241,7 @@ def run_flow(out=None):
                 mismatch = wallet.check(root, target, other, envelope, installed)
                 require(mismatch["verdict"] == "FAIL", "Accepted a different recovered key")
 
-        with anvil(project) as url, patch("subprocess.Popen", side_effect=AssertionError("runtime process")):
+        with anvil(project) as url, patch.dict(os.environ, ALONE):
             exercise(url, verify)
         require(len(installed) == 2 and len(results) == 6, "Missing predicate or verdict")
         for before, after in zip(results[:3], results[3:], strict=True):

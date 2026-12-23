@@ -11,8 +11,8 @@ import sys
 import tempfile
 
 HERE = Path(__file__).resolve().parent
-sys.path[:0] = [str(HERE.parents[1] / "src"), str(HERE.parents[1])]
-from ethotype import content, ipfs
+sys.path[:0] = [str(HERE.parents[1] / "tests/integration"), str(HERE.parents[1])]
+from formats import cid
 from examples.recovery import account
 import builder
 import dependencies
@@ -26,12 +26,12 @@ PROOF = "bafkreidsex5kzvosulnyd37dhj7ecaz523dtc34sgr5tb6fx2h3hik55se"
 def check(args):
     online = not (args.build or args.replay)
     tools = ["git", "lake", "lean", "anvil"]
-    if args.publish or (online and ipfs.use_kubo()):
+    if args.publish:
         tools.append("ipfs")
     missing = [tool for tool in tools if not shutil.which(tool)]
     if missing:
         raise ValueError(f"Missing tools: {', '.join(missing)}")
-    if args.publish or (online and ipfs.use_kubo()):
+    if args.publish:
         subprocess.run(["ipfs", "id", "--format=<id>"], stdout=subprocess.DEVNULL,
                        check=True, timeout=15)
     owner = dependencies.prepare(args.build)
@@ -48,7 +48,7 @@ def check(args):
                 print("Fetching the pinned property and proof from IPFS…", flush=True)
                 try:
                     rule, proof = exchange.fetch(manifest, PROOF)
-                except ipfs.IpfsError as err:
+                except ValueError as err:
                     raise ValueError(f"{err}. To build locally, run ./tools/examples lifecycle --build") from err
             else:
                 rule, proof = exchange.local(args.replay)
@@ -56,7 +56,7 @@ def check(args):
         files = exchange.replay(work, lean, manifest, rule, proof, account.SOLE_CODE)
 
     packet = files["prepared.json"]
-    wallet_test.run(packet, content.cid(packet))
+    wallet_test.run(packet, cid(packet))
     if args.out:
         args.out.mkdir()
         for name, data in files.items():

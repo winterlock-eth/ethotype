@@ -2,15 +2,11 @@
 import json
 import os
 from pathlib import Path
-import sys
-from unittest.mock import patch
 
 from chain import rpc
 from flow import PUBLISHER, expect_proof, cli, received, runtime_digest, scenario, size
-from install_wallet import ROOT
-
-sys.path.insert(0, str(ROOT))
-from ethotype import ipfs, models, property_dag
+from formats import DAG, model_cid, valid
+from local import announce, discover
 
 
 def run_flow():
@@ -42,15 +38,15 @@ def run_flow():
             assert not (project / "ipfs-called").exists()
             key = cli(lab.community, PUBLISHER, "publish", "--expect", reviewed, "--domain", "example.org")
             assert key == reviewed
-            assert ipfs.valid(key)
+            assert valid(key)
             entries = json.loads(lab.wallet("list", key, "--json"))
             assert entries == local
-            assert set(entries) == {"small"} and ipfs.valid(entries["small"], ipfs.DAG)
+            assert set(entries) == {"small"} and valid(entries["small"], DAG)
             ref = f"{key}/small"
             shown = lab.wallet("show", ref)
             print(ref, shown, sep="\n")
             assert entries["small"] in shown
-            assert property_dag.model_cid(models.BYTECODE) in shown
+            assert model_cid("Bytecode") in shown
             return ref, entries["small"]
 
         ref, prop = publish(512)
@@ -61,7 +57,7 @@ def run_flow():
         source = Path(lab.developer["HOME"]) / "Proof.lean"
         source.write_text("import Target\ntheorem certificate : Target.property Target.runtime := by\n  change Target.runtime.size < 512\n  decide\n")
         proof = cli(lab.developer, PUBLISHER, "publish", "proof", ref, runtime, "--lean", source)
-        assert ipfs.valid(proof)
+        assert valid(proof)
         before = received(lab.client)
         result = lab.wallet("check", ref, addr)
         expect_proof(result, "PASS", block, proof, digest, url=lab.url)
@@ -84,10 +80,8 @@ def run_flow():
         # Check that it really was discoverable so UNKNOWN cannot be a lookup miss.
         other_ref, other = publish(1)
         assert other != prop and other_ref != ref
-        with patch.dict(os.environ, lab.developer, clear=True):
-            ipfs.announce(other, digest, proof)
-        with patch.dict(os.environ, lab.client, clear=True):
-            assert proof in ipfs.discover(other, digest)
+        announce(lab.developer, other, digest, proof)
+        assert proof in discover(lab.client, other, digest)
         refused = lab.wallet("check", other_ref, addr, status=2)
         assert refused.startswith(f"UNKNOWN block={block} No ")
         print("Replayed against code.size < 1:", refused)

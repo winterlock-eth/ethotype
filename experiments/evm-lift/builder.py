@@ -10,7 +10,7 @@ import subprocess
 import sys
 
 HERE = Path(__file__).resolve().parent
-PORTABLE = HERE.parents[1] / "src/ethotype/lean"
+PORTABLE = HERE.parents[1] / "lean"
 
 
 def compiler(work, owner):

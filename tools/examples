@@ -2,7 +2,8 @@
 set -eu
 root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 PATH="$PATH:$HOME/.elan/bin:$HOME/.foundry/bin"
-export ELAN_TOOLCHAIN="$(cat "$root/src/ethotype/lean/lean-toolchain")"
+# The program to use. Every example treats it as a black box.
+export ETHOTYPE="${ETHOTYPE:-$root/target/release/ethotype}"
 
 usage() {
     cat <<'HELP'
@@ -12,21 +13,24 @@ Offline
   quickstart                      Check two exit proofs with Lean
 
 Private IPFS and Anvil
-  ipfs [--hours 0|48] [--wallet-dir DIR]
+  ipfs [--hours 0|48]             Check three controllers with three separate nodes
   recovery [--out DIR]            Check CREATE2 accounts before and after deployment (uv)
   composition                     Compose proxy and implementation proofs
   graph                           Check nested proofs with shared dependencies
   inputs                          Reuse one proof across owner changes
   lean-account DIR                Check a proxy from a trusted Lean Account checkout
-  external [--negative-tests] [--wallet-dir DIR]
+  external [--negative-tests]     Prove a new contract for an unchanged wallet
 
 Public IPFS and Anvil
   lifecycle [--out DIR]           Verify deployment and withdrawal, then exercise both (uv)
+
+They use target/release/ethotype, or the program in ETHOTYPE. ETHOTYPE_WALLET gives the wallets another version.
 HELP
 }
 
-case "${1:-}" in
-    ''|-h|--help) usage; exit 0 ;;
+case "${1:-}" in ''|-h|--help) usage; exit 0 ;; esac
+[ -x "$ETHOTYPE" ] || { echo "There is no program at $ETHOTYPE. Run cargo build --release first." >&2; exit 2; }
+case "$1" in
     lifecycle)
         shift
         exec uv run --no-project --script "$root/experiments/evm-lift/check.py" "$@" ;;

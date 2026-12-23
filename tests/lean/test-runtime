@@ -1,7 +1,8 @@
 #!/bin/sh
 # Exercise the exact EIP-170 limit, including one leading zero and CRLF.
 set -eu
-root=$(CDPATH= cd -- "$(dirname -- "$0")/../../src/ethotype/lean" && pwd)
+root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
+ethotype=${ETHOTYPE:-$root/target/release/ethotype}
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 cd "$work"
@@ -22,8 +23,8 @@ import Target
 theorem certificate : Target.property Target.runtime :=
   ⟨rfl, rfl, rfl, Eq.refl Target.runtime⟩
 LEAN
-"$root/author" Boundary.lean property.expr
-"$root/export" property.expr runtime.hex Proof.lean proof.pcc
+"$ethotype" lean-export --author Boundary.lean property.expr
+"$ethotype" lean-export property.expr runtime.hex Proof.lean proof.pcc
 # An explicit runtime in the proof body must survive the expression table.
 python3 -I - <<'PY'
 from pathlib import Path
@@ -38,10 +39,10 @@ runtime = bytes.fromhex(Path("runtime.hex").read_text().strip()[2:])
 assert digest == sha256(runtime).hexdigest().encode()
 assert rows.count(b"r") == 1 and len(raw) < 2048
 PY
-[ "$("$root/check" verify property.expr runtime.hex proof.pcc)" = PASS ]
+[ "$("$ethotype" lean-check verify property.expr runtime.hex proof.pcc)" = PASS ]
 for input in changed oversize; do
     status=0
-    "$root/check" verify property.expr "$input.hex" proof.pcc 2>diagnostic || status=$?
+    "$ethotype" lean-check verify property.expr "$input.hex" proof.pcc 2>diagnostic || status=$?
     [ "$status" = 2 ]
     case "$input" in
       changed) grep -q 'invalid proof header' diagnostic ;;
