@@ -91,7 +91,8 @@ def render():
                   "ethotype env lean passes through the Lean process status.",
                   ".SH ENVIRONMENT"))
     paragraph("ETHOTYPE_GATEWAYS", "Up to four comma-separated HTTPS origins serving raw blocks. "
-              "Defaults to https://gateway.pinata.cloud then https://trustless-gateway.link. "
+              "Defaults to https://ipfs.winterlock.app, https://ipfs.filebase.io, "
+              "https://gateway.pinata.cloud and https://trustless-gateway.link. The next one is asked after an error or one second. "
               "Gateways see requested IDs. Ethotype checks each CID. IPNS lookups are untrusted hints.")
     paragraph("IPFS_PATH", "Set to a Kubo repository to disable public gateway requests. "
               "LIBP2P_FORCE_PNET=1 also disables them. Publishing requires Kubo.")
@@ -107,7 +108,7 @@ def render():
     paragraph("ETH_RPC_URL", "HTTP or HTTPS Ethereum RPC endpoint for deployments.")
     paragraph("ENS_RPC_URL", "Ethereum mainnet RPC endpoint for ENS. Defaults to ETH_RPC_URL. "
               "ENS also requires Foundry cast.")
-    paragraph("ETHOTYPE_NO_CACHE", "Set to 1 to skip browsing history, gateway block reuse and the compiled Lean module cache.")
+    paragraph("ETHOTYPE_NO_CACHE", "Set to 1 to skip browsing history, downloaded blocks and the compiled Lean module cache.")
     lines.append(".SH FILES")
     paragraph("ethotype.toml", "Local project, tracked CID choices or a fetched rule. In a source project "
               'the [properties] table maps each label to a file, for example size-limit = "SizeLimit.lean".')

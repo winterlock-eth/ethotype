@@ -1,15 +1,19 @@
-"""Read bounded IPFS blocks over HTTPS. Only immutable, CID-checked bytes are cached."""
+"""Read bounded IPFS blocks over HTTPS. Only immutable blocks are cached, and every read checks the CID."""
 from base64 import b32encode
 from functools import lru_cache
 from http.client import HTTPException, HTTPSConnection
 import os
+from queue import Empty, SimpleQueue
 import re
+from threading import Thread
 from urllib.parse import urlsplit
 
-from . import __version__
+from . import __version__, cache
 from .content import DAG, PB, RAW, cid, valid
 
-DEFAULT = "https://gateway.pinata.cloud,https://trustless-gateway.link"
+DEFAULT = ("https://ipfs.winterlock.app,https://ipfs.filebase.io,"
+           "https://gateway.pinata.cloud,https://trustless-gateway.link")
+HEAD_START = 1.0  # Seconds before a slow gateway gets company.
 HEADERS = {"Accept": "application/vnd.ipld.raw", "Accept-Encoding": "identity",
            "User-Agent": f"ethotype/{__version__}"}
 
@@ -21,7 +25,7 @@ def origins():
     hosts = []
     for value in values:
         if not re.fullmatch(r"https://[A-Za-z0-9.-]+(?::[0-9]{1,5})?/?", value):
-            raise ValueError("Use comma-separated HTTPS origins in ETHOTYPE_GATEWAYS, e.g. https://gateway.pinata.cloud")
+            raise ValueError("Use comma-separated HTTPS origins in ETHOTYPE_GATEWAYS, e.g. https://ipfs.winterlock.app")
         url = urlsplit(value)
         if not url.hostname or url.port == 0:
             raise ValueError("Invalid ETHOTYPE_GATEWAYS origin")
@@ -47,26 +51,49 @@ def _request(host, path, limit):
         conn.close()
 
 
-def _read(hosts, key, codec, limit):
+def _fetch(host, key, codec, limit):
     # A name supplies only an untrusted index hint. Never use a response
     # header to replace an expected CID, including for the proof itself.
-    errors = []
-    for host in hosts:
+    if codec is None:
+        data, expected = _request(host, "/ipns/" + key, limit)
+        kind = DAG if valid(expected, DAG) else PB
+        if not valid(expected, kind):
+            raise ValueError("missing index CID")
+    else:
+        data, _ = _request(host, "/ipfs/" + key, limit)
+        expected, kind = key, codec
+    if cid(data, kind) != expected:
+        raise ValueError("CID mismatch")
+    return data, kind
+
+
+def _read(hosts, key, codec, limit):
+    """Ask gateways in order. A failed or slow one brings in the next. First verified answer wins."""
+    results = SimpleQueue()
+
+    def ask(host):
         try:
-            if codec is None:
-                data, expected = _request(host, "/ipns/" + key, limit)
-                kind = DAG if valid(expected, DAG) else PB
-                if not valid(expected, kind):
-                    raise ValueError("missing index CID")
-            else:
-                data, _ = _request(host, "/ipfs/" + key, limit)
-                expected, kind = key, codec
-            if cid(data, kind) != expected:
-                raise ValueError("CID mismatch")
-            return data, kind
-        except (HTTPException, OSError, ValueError) as err:
-            errors.append(f"{host} ({str(err)[:100]})")
-    raise ValueError(f"Could not retrieve {key}. " + ", ".join(errors) +
+            results.put((host, _fetch(host, key, codec, limit), None))
+        except Exception as err:  # The reader below must hear about every outcome.
+            results.put((host, None, err))
+
+    waiting, running, errors = list(hosts), 0, {}
+    while waiting or running:
+        if waiting:
+            # A daemon thread lets the command exit while a slow gateway is still answering.
+            Thread(target=ask, args=(waiting.pop(0),), daemon=True).start()
+            running += 1
+        try:
+            host, found, err = results.get(timeout=HEAD_START if waiting else None)
+        except Empty:
+            continue
+        running -= 1
+        if err is None:
+            return found
+        if not isinstance(err, (HTTPException, OSError, ValueError)):
+            raise err
+        errors[host] = f"{host} ({str(err)[:100]})"
+    raise ValueError(f"Could not retrieve {key}. " + ", ".join(errors[host] for host in hosts) +
                      ". Retry, configure ETHOTYPE_GATEWAYS, or set IPFS_PATH for Kubo.")
 
 
@@ -74,8 +101,15 @@ _cached = lru_cache(maxsize=16)(_read)
 
 
 def read(key, codec, limit):
-    fetch = _read if codec is None or os.environ.get("ETHOTYPE_NO_CACHE") == "1" else _cached
-    return fetch(origins(), key, codec, limit)
+    hosts = origins()
+    if codec is None or os.environ.get("ETHOTYPE_NO_CACHE") == "1":
+        return _read(hosts, key, codec, limit)
+    data = cache.load_block(key, limit)
+    if data is not None and cid(data, codec) == key:
+        return data, codec
+    data, kind = _cached(hosts, key, codec, limit)
+    cache.save_block(key, data)
+    return data, kind
 
 
 def _records(data, codec):

@@ -21,7 +21,7 @@ Winterlock comes with the CLI. After a successful DNS or ENS catalog lookup, Eth
 
 For scripts, `ethotype list --all --json` returns `catalogs` and `fetched`. A single catalog or project listing with `--json` returns its name-to-CID map.
 
-Ethotype stores catalog snapshots and absolute directory paths in `$XDG_CACHE_HOME/ethotype/library`, normally `~/.cache/ethotype/library`. Clearing that directory leaves fetched files and project choices in place. `ETHOTYPE_NO_CACHE=1` skips the browsing history and the Lean module cache.
+Ethotype stores catalog snapshots and absolute directory paths in `$XDG_CACHE_HOME/ethotype/library`, normally `~/.cache/ethotype/library`. Clearing that directory leaves fetched files and project choices in place. `ETHOTYPE_NO_CACHE=1` skips the browsing history, [downloaded blocks](ipfs.md#reading-through-https) and the Lean module cache.
 
 ## Reopen the copy
 

@@ -3,46 +3,28 @@ from hashlib import sha256
 import json
 import os
 from pathlib import Path
-import tempfile
 
-from . import bundle, catalog, domains
+from . import bundle, cache, catalog, domains
 
 STARTER = "winterlock.app"
 SNAPSHOT = Path(__file__).with_name("winterlock.toml")
 
 
 def directory():
-    if os.environ.get("ETHOTYPE_NO_CACHE") == "1":
-        return None
-    base = Path(os.environ.get("XDG_CACHE_HOME", ""))
-    if not base.is_absolute():
-        base = Path.home() / ".cache"
-    root = base / "ethotype/library"
-    if root.is_symlink() or root.parent.is_symlink():
-        return None
-    if root.exists():
-        info = root.stat()
-        if info.st_uid != os.getuid() or info.st_mode & 0o077:
-            return None
-    return root
+    return cache.directory("library")
 
 
 def _write(filename, data):
-    # One atomic file per item. Concurrent commands never replace the whole index.
     try:
         root = directory()
         if root is None:
             return
-        root.mkdir(mode=0o700, parents=True, exist_ok=True)
         dest = root / filename
         if dest.suffix == ".path" and dest.is_file() and not dest.is_symlink():
             with dest.open("rb") as saved:
                 if saved.read(len(data) + 1) == data:
                     return
-        with tempfile.TemporaryDirectory(dir=root) as work:
-            staged = Path(work) / "record"
-            staged.write_bytes(data)
-            staged.replace(dest)
+        cache.write(root, filename, data)
     except OSError:
         pass  # A read-only cache must not break browsing or saving.
 

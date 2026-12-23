@@ -5,11 +5,14 @@ from io import BytesIO, StringIO
 import json
 import os
 from pathlib import Path
+import shutil
 import tempfile
+from threading import Event
+import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
-from ethotype import cli, gateway, identity, ipfs
+from ethotype import cache, cli, gateway, identity, ipfs
 from integration.local import swarm
 
 TERM = b"predicate-v1\nc Demo.Code\nc True\nl 0 1\n"
@@ -31,24 +34,131 @@ class Response(BytesIO):
 
 class PublicReader(unittest.TestCase):
     def setUp(self):
-        self.enterContext(patch.dict(os.environ, {"ETHOTYPE_GATEWAYS": "https://one.test,https://two.test"}, clear=True))
+        self.home = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.blocks = self.home / "ethotype/blocks"
+        self.enterContext(patch.dict(os.environ, {"ETHOTYPE_GATEWAYS": "https://one.test,https://two.test",
+                                                  "XDG_CACHE_HOME": str(self.home)}, clear=True))
         gateway._cached.cache_clear()
         self.addCleanup(gateway._cached.cache_clear)
         self.kubo = self.enterContext(patch.object(ipfs, "_run", side_effect=AssertionError("unexpected Kubo")))
         self.connect = self.enterContext(patch.object(gateway, "HTTPSConnection"))
         self.http = self.connect.return_value
 
+    def forget(self):
+        gateway._cached.cache_clear()
+        shutil.rmtree(self.blocks, ignore_errors=True)
+
+    def hosts(self):
+        return [call.args[0] for call in self.connect.call_args_list]
+
+    def test_slow_gateway_brings_in_the_next_and_first_verified_answer_wins(self):
+        release = Event()
+        self.addCleanup(release.set)
+
+        def connect(answers):
+            def open_host(host, timeout):
+                conn = Mock()
+                conn.getresponse.side_effect = lambda: answers[host]()
+                return conn
+            self.connect.side_effect = open_host
+
+        def stuck():
+            release.wait(30)
+            return Response(ROOT)
+
+        with patch.object(gateway, "HEAD_START", 0.05):
+            connect({"one.test": stuck, "two.test": lambda: Response(ROOT)})
+            start = time.monotonic()
+            self.assertEqual(ipfs.get(RULE), ROOT)
+            self.assertLess(time.monotonic() - start, 10)
+            self.assertEqual(self.hosts(), ["one.test", "two.test"])
+            # A fast wrong answer never beats a slow right one.
+            self.forget()
+
+            def late():
+                time.sleep(0.2)
+                return Response(ROOT)
+            connect({"one.test": late, "two.test": lambda: Response(b"tampered")})
+            self.assertEqual(ipfs.get(RULE), ROOT)
+        # The preferred gateway is the only one asked when it answers in time.
+        self.forget()
+        self.connect.reset_mock()
+        connect({"one.test": lambda: Response(ROOT), "two.test": lambda: Response(ROOT)})
+        self.assertEqual(ipfs.get(RULE), ROOT)
+        self.assertEqual(self.hosts(), ["one.test"])
+
+    def test_unexpected_error_is_reported_instead_of_waiting_forever(self):
+        self.http.getresponse.side_effect = RuntimeError("bug")
+        with self.assertRaisesRegex(RuntimeError, "bug"):
+            ipfs.get(RULE)
+
+    def test_blocks_on_disk_are_checked_before_every_use(self):
+        saved = self.blocks / RULE
+
+        def read(connections, **env):
+            """A new process starts with an empty memory cache."""
+            gateway._cached.cache_clear()
+            self.connect.reset_mock()
+            self.http.getresponse.side_effect = [Response(ROOT)]
+            with patch.dict(os.environ, env):
+                self.assertEqual(ipfs.get(RULE), ROOT)
+            self.assertEqual(self.connect.call_count, connections)
+
+        read(1, ETHOTYPE_NO_CACHE="1")
+        self.assertFalse(self.blocks.exists())
+        read(1)
+        self.assertEqual(self.blocks.stat().st_mode & 0o777, 0o700)
+        read(0)
+        read(1, ETHOTYPE_NO_CACHE="1")
+        for bad in (b"tampered", b"", ROOT + b"x"):
+            saved.write_bytes(bad)
+            read(1)
+            self.assertEqual(saved.read_bytes(), ROOT)
+        # Never follow a link, wait on a pipe or use a folder others can reach.
+        target = self.home / "elsewhere"
+        target.write_bytes(ROOT)
+        saved.unlink()
+        saved.symlink_to(target)
+        read(1)
+        self.assertFalse(saved.is_symlink())
+        saved.unlink()
+        os.mkfifo(saved)
+        read(1)
+        self.blocks.chmod(0o755)
+        read(1)
+        self.blocks.chmod(0o700)
+        # Bad data and a private node's reads never reach the folder.
+        self.forget()
+        self.http.getresponse.side_effect = [Response(b"bad"), Response(b"bad")]
+        with self.assertRaises(ipfs.IpfsError):
+            ipfs.get(RULE)
+        self.kubo.side_effect = None
+        self.kubo.return_value = ROOT
+        with patch.dict(os.environ, IPFS_PATH="/private"):
+            self.assertEqual(ipfs.get(RULE), ROOT)
+        self.assertFalse(self.blocks.exists())
+
+    def test_disk_cache_drops_the_oldest_blocks(self):
+        with patch.object(cache, "MAX_BLOCKS", 250):
+            for n, name in enumerate(("a", "b", "c")):
+                cache.save_block(name, b"x" * 100)
+                if (self.blocks / name).exists():
+                    os.utime(self.blocks / name, (n + 1, n + 1))
+        self.assertEqual(sorted(x.name for x in self.blocks.iterdir()), ["b", "c"])
+        self.assertIsNone(cache.load_block("b", 99))
+        self.assertEqual(cache.load_block("b", 100), b"x" * 100)
+
     def test_gateway_fallback_and_cache_only_verified_data(self):
         for bad in (TimeoutError(), Response(b"redirect", 302), Response(b"missing", 404),
                     Response(b"tampered", root=ipfs.cid(b"tampered")), Response(b"x" * 129),
                     Response(b"", length=129)):
             with self.subTest(bad=bad):
-                gateway._cached.cache_clear()
+                self.forget()
                 self.connect.reset_mock()
                 self.http.getresponse.side_effect = [bad, Response(ROOT)]
                 self.assertEqual(ipfs.get(RULE, 128), ROOT)
                 self.assertEqual(ipfs.get(RULE, 128), ROOT)
-                self.assertEqual([x.args[0] for x in self.connect.call_args_list], ["one.test", "two.test"])
+                self.assertEqual(self.hosts(), ["one.test", "two.test"])
                 self.http.request.assert_called_with("GET", f"/ipfs/{RULE}?format=raw", headers=gateway.HEADERS)
                 self.assertEqual(self.http.close.call_count, 2)
 
@@ -116,7 +226,7 @@ class PublicReader(unittest.TestCase):
             os.environ["ETHOTYPE_INDEXES"] = f"{ipfs.cid(bad, ipfs.DAG)},{ipfs.cid(good, ipfs.DAG)}"
             self.http.getresponse.side_effect = [Response(bad), Response(good)]
             self.assertEqual(list(ipfs.discover(RULE, DIGEST)), [PROOF])
-            gateway._cached.cache_clear()
+            self.forget()
 
 
 class IndexFormats(unittest.TestCase):
@@ -131,8 +241,9 @@ class IndexFormats(unittest.TestCase):
             for n in (23, 255):
                 entries.update({ipfs.cid(str(i).encode()): {"/": proof} for i in range(n)})
                 samples.append(ipfs.get(ipfs._snapshot(entries)))
+        home = self.enterContext(tempfile.TemporaryDirectory())
         for data, codec in zip(samples, [ipfs.DAG, ipfs.PB, ipfs.DAG, ipfs.DAG], strict=True):
-            with patch.dict(os.environ, {"ETHOTYPE_INDEXES": ipfs.cid(data, codec)}, clear=True), \
+            with patch.dict(os.environ, {"ETHOTYPE_INDEXES": ipfs.cid(data, codec), "XDG_CACHE_HOME": home}, clear=True), \
                     patch.object(gateway, "_request", return_value=(data, "")):
                 self.assertEqual(list(ipfs.discover(RULE, DIGEST)), [PROOF])
                 self.assertEqual(list(ipfs.discover(RULE, "00"*32)), [])
