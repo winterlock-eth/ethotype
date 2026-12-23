@@ -3,6 +3,7 @@ name: npm
 on:
   push:
     branches: [main]
+    tags: ["retry-*"]  # Repeats the tests for a commit when no machine was free.
   pull_request:
   workflow_dispatch:
 permissions:
