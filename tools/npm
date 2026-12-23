@@ -264,12 +264,14 @@ def tested():
 
 
 def current(file):
-    """Compare the packed sources with the ones in this commit."""
+    """Compare everything in the main package, except what the build generates, with this commit."""
     with tarfile.open(file) as tar:
-        packed = {m.name.removeprefix("package/lib/"): tar.extractfile(m).read() for m in tar.getmembers()
-                  if m.name.startswith("package/lib/") and "__pycache__" not in m.name}
-    return packed == {str(f.relative_to(ROOT / "src")): f.read_bytes() for f in (ROOT / "src/ethotype").rglob("*")
-                      if f.is_file() and "__pycache__" not in f.parts}
+        packed = {m.name.removeprefix("package/"): tar.extractfile(m).read() for m in tar.getmembers()
+                  if m.name != "package/package.json" and "__pycache__" not in m.name}
+    source = {"bin/ethotype.cjs": ROOT / "npm/ethotype.cjs", "README.md": ROOT / "README.md", "LICENSE": ROOT / "LICENSE"}
+    source |= {f"lib/{f.relative_to(ROOT / 'src')}": f for f in (ROOT / "src/ethotype").rglob("*")
+               if f.is_file() and "__pycache__" not in f.parts}
+    return packed == {name: f.read_bytes() for name, f in source.items()}
 
 
 def publish():
