@@ -101,7 +101,9 @@ class Catalog(unittest.TestCase):
                 cli.track("example.org/exit", False, CID)
             edit.assert_not_called()
 
+    @patch.object(shutil, "which", lambda name, **_: f"/usr/bin/{name}")
     def test_dns(self):
+        # delv itself never runs here. test_dnssec covers machines without it.
         def read(text, browse=False):
             response = subprocess.CompletedProcess([], 0, stdout=text.encode())
             with patch.object(subprocess, "run", return_value=response):

@@ -4,9 +4,11 @@ import json
 import os
 from pathlib import Path
 import secrets
+import shutil
 import subprocess
 import tempfile
 import time
+from unittest import SkipTest
 
 HOME = Path.home()
 PATH = os.pathsep.join([os.environ["PATH"], str(HOME / ".foundry/bin"), str(HOME / ".elan/bin")])
@@ -43,6 +45,8 @@ def daemon(command, cwd, env, marker):
 
 @contextmanager
 def node(key):
+    if not shutil.which("ipfs", path=PATH):
+        raise SkipTest("Kubo unavailable")  # Ends a flow with an error and skips a unit test.
     with tempfile.TemporaryDirectory(prefix="ethotype-ipfs-") as home:
         repo = Path(home) / "repo"
         env = dict(PATH=PATH, HOME=home, IPFS_PATH=str(repo), LIBP2P_FORCE_PNET="1",

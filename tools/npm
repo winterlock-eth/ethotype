@@ -5,7 +5,7 @@
   tools/npm build linux-x64  selected platforms
   tools/npm trial            install them into an empty home on this machine and check a contract
   tools/npm serve PORT       offer dist/npm as a registry on this machine
-  tools/npm publish          upload dist/npm to npm, after npm login. Safe to repeat if it stops halfway
+  tools/npm publish          upload dist/npm after npm login, if GitHub's tests passed. Safe to repeat
 
 One package carries the launcher and the Python sources. One package per platform carries a
 Python runtime. They share the name ethotype and differ in version, for example
@@ -249,16 +249,39 @@ def trial():
         run(0, "\nPASS ", "ethotype", "check", "size-limit", "--runtime", "runtime.hex", "--proof", "runtime.pcc")
 
 
+def tested():
+    """A published version can never be replaced, so ask GitHub whether this commit passed everywhere."""
+    commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
+    runs = COMMON["homepage"].partition("#")[0].replace("github.com/", "api.github.com/repos/") + "/actions/workflows/npm.yml/runs"
+    with urllib.request.urlopen(f"{runs}?head_sha={commit}", timeout=30) as response:
+        results = [run["conclusion"] or run["status"] for run in json.load(response)["workflow_runs"]]
+    if "success" not in results:
+        sys.exit(f"Not published. The tests on Linux and macOS must pass for commit {commit[:7]} first. "
+                 f"Result so far: {', '.join(results) or 'not started, push the commit'}.")
+
+
+def current(file):
+    """Compare the packed sources with the ones in this commit."""
+    with tarfile.open(file) as tar:
+        packed = {m.name.removeprefix("package/lib/"): tar.extractfile(m).read() for m in tar.getmembers()
+                  if m.name.startswith("package/lib/") and "__pycache__" not in m.name}
+    return packed == {str(f.relative_to(ROOT / "src")): f.read_bytes() for f in (ROOT / "src/ethotype").rglob("*")
+                      if f.is_file() and "__pycache__" not in f.parts}
+
+
 def publish():
     release = version()
     if subprocess.check_output(["git", "status", "--porcelain"], cwd=ROOT):
-        sys.exit("Commit or remove local changes first, then build again.")
+        sys.exit("Not published. There are uncommitted changes. Commit them, push, and build again.")
+    tested()
     built = {file.name for file in OUT.glob("*.tgz")}
     # The command comes last, so nobody can install it before its runtimes exist.
     for suffix, tag in [*((f"-{target}", target) for target in TARGETS), ("", "latest")]:
         file = f"ethotype-{release}{suffix}.tgz"
         if file not in built:
             sys.exit(f"{file} is missing. Run tools/npm build first.")
+    if not current(OUT / f"ethotype-{release}.tgz"):
+        sys.exit("Not published. The packages are older than the source. Run tools/npm build first.")
     subprocess.run(["npm", "whoami"], check=True)
     for suffix, tag in [*((f"-{target}", target) for target in TARGETS), ("", "latest")]:
         spec = f"ethotype@{release}{suffix}"

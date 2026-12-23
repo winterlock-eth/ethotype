@@ -199,6 +199,7 @@ class PublicReader(unittest.TestCase):
     def test_wrong_certificate_returns_unknown_without_replay(self):
         self.http.getresponse.side_effect = [Response(ROOT), Response(TERM), Response(b"wrong"), Response(b"wrong")]
         with tempfile.TemporaryDirectory() as work, patch.object(cli.verifier, "verify") as verify, \
+                patch.object(cli.toolchain, "require"), \
                 redirect_stdout(StringIO()) as out, redirect_stderr(StringIO()):
             target = Path(work) / "runtime.hex"
             target.write_text("00")

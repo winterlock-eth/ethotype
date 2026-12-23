@@ -28,7 +28,9 @@ jobs:
       matrix:
         os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest, macos-15-intel]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 40
+    timeout-minutes: 60
+    env:
+      ELAN_HOME: ${{ github.workspace }}/../lean
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce  # v7.2.0
@@ -41,5 +43,6 @@ jobs:
         with:
           name: npm
           path: dist/npm
-      - run: tools/test npm dnssec gateway catalog commands setup
+      # The first step downloads Lean the way a user does. The tests then use the same copy.
       - run: tools/npm trial
+      - run: tools/test
