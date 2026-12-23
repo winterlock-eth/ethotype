@@ -24,16 +24,16 @@ configuration only. It says nothing about owners, modules or singleton behavior.
 
 ## Reproduce the proof locally
 
-With the repository's Lean toolchain, curl and jq, run from the repository root.
+With curl and jq, run from the repository root.
 
 ```sh
 tmp=$(mktemp -d)
 curl -fsSL 'https://unpkg.com/@safe-global/safe-contracts@1.4.1/build/artifacts/contracts/proxies/SafeProxy.sol/SafeProxy.json' \
   | jq -r '.deployedBytecode' > "$tmp/runtime.hex"
-./src/ethotype/lean/author examples/safe/SafeImplementation.lean "$tmp/safe.expr" chainid storage:0 wallet:implementation
-./src/ethotype/lean/export "$tmp/safe.expr" "$tmp/runtime.hex" examples/safe/Proof.lean "$tmp/safe.pcc"
+ethotype lean-export --author examples/safe/SafeImplementation.lean "$tmp/safe.expr" chainid storage:0 wallet:implementation
+ethotype lean-export "$tmp/safe.expr" "$tmp/runtime.hex" examples/safe/Proof.lean "$tmp/safe.pcc"
 singleton=373389394463453170563902478002223176709740906010
-./src/ethotype/lean/check verify "$tmp/safe.expr" "$tmp/runtime.hex" "$tmp/safe.pcc" 1 "$singleton" "$singleton"
+ethotype lean-check verify "$tmp/safe.expr" "$tmp/runtime.hex" "$tmp/safe.pcc" 1 "$singleton" "$singleton"
 ```
 
 Expect `PASS` for this recorded Ethereum mainnet observation. At block 26,681,222

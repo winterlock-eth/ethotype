@@ -52,16 +52,19 @@ Then [write a proof for a real contract](docs/local-proofs.md), [define your own
 
 ## Work on Ethotype
 
+You need [Rust](https://rustup.rs/) and a C compiler. The tests and tools also use Python 3.11 or later.
+
 ```sh
-uv run ethotype --version
-tools/test            # unit, Lean and contract tests, in parallel
-tools/test --flows    # also private IPFS and Anvil runs
-tools/npm build       # the npm packages, into dist/npm
-tools/npm trial       # install them from there into an empty home and check a contract
+cargo build --release    # the program, at target/release/ethotype
+tools/test               # unit, Lean and contract tests, in parallel
+tools/test --flows       # also private IPFS and Anvil runs
+tools/npm build          # the program for this machine as npm ships it
+tools/npm pack           # the npm packages, into dist/npm
+tools/npm trial          # install them from there into an empty home and check a contract
 ```
 
-`src/ethotype/lean` holds the checker and its models. Published property IDs depend on `Bytecode.lean` and `ExitModel.lean`, so a changed byte there makes the checker refuse to run.
+`src` holds the program. `lean` holds the checker and its models, which the program contains. Published property IDs depend on `Bytecode.lean` and `ExitModel.lean`, so a changed byte there makes the program refuse to run.
 
 ## License
 
-Ethotype is free software under the [GNU AGPL](LICENSE), version 3 or later. The exported models include definitions from Lean, which has [its own license](src/ethotype/notices/Lean-LICENSE). The example Solidity contracts are CC0.
+Ethotype is free software under the [GNU AGPL](LICENSE), version 3 or later. The exported models include definitions from Lean, which has [its own license](npm/licenses/lean.txt). The example Solidity contracts are CC0.

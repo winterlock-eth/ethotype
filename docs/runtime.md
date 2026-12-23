@@ -37,7 +37,7 @@ ethotype evaluate wallet-build/shared.json wallet-build/shared.hex --expect "$pi
 # FAIL
 ```
 
-These synthetic inputs illustrate the decision. For actual recovery, [wallet.py](../examples/recovery/wallet.py) authenticates the code and both slots, supplies its own signer, and calls the same evaluator. Missing evidence, a changed file or a different runtime yields UNKNOWN.
+These synthetic inputs illustrate the decision. For actual recovery, [wallet.py](../examples/recovery/wallet.py) authenticates the code and both slots, supplies its own signer, and runs the same command. Missing evidence, a changed file or a different runtime yields UNKNOWN.
 
 ## Prepare a rule in your own build
 
@@ -49,20 +49,12 @@ pin=$(ethotype prepare sole-signer account.hex --proof account.pcc --out guard.j
 
 Store the returned CID in trusted configuration for that property and runtime. A CID from the same untrusted source as the JSON file proves nothing about verification. The JSON file commits to the property CID (including its model), the ordered input sources, runtime SHA-256, proof CID, program and format. The prepared CID covers that whole file. No account-specific answers are cached.
 
-For a Python wallet, the only Ethotype modules needed during evaluation are [predicate.py](../src/ethotype/predicate.py), [inputs.py](../src/ethotype/inputs.py) and [content.py](../src/ethotype/content.py). They use the standard library.
-
-```python
-from ethotype.predicate import evaluate
-
-receipt = evaluate(packet_bytes, trusted_pin, authenticated_runtime,
-                   {"storage:0": primary, "storage:1": secondary, "wallet:signer": signer},
-                   property_id=expected_property)
-```
+A wallet runs `ethotype evaluate` as a separate process. It needs neither Lean nor a network. Accept an answer only if the exit status, the word and the property all agree, as in this [example for Python](../examples/recovery/guard.py). A crash or a missing program must count as UNKNOWN. A wallet in another language can also implement the format itself. The [evaluator](../src/predicate.rs) is short.
 
 ## How the program connects to Lean
 
-[The checker](../src/ethotype/lean/Verify.lean) checks the original certificate for every input, extracts a program, then reads that exact program back into a Lean expression. The kernel checks the original proof against the rebuilt expression too. This second check prevents an extraction mistake from silently changing the question.
+[The checker](../lean/Verify.lean) checks the original certificate for every input, extracts a program, then reads that exact program back into a Lean expression. The kernel checks the original proof against the rebuilt expression too. This second check prevents an extraction mistake from silently changing the question.
 
 The first version supports standalone `decide` expressions over up to eight scalar inputs. Each digit from `0` to `7` pushes the corresponding input. `z` pushes zero. `=` and `!` compare two words for equality and inequality. `&` and `|` combine two Booleans. A valid program ends with exactly one Boolean. The shared account's entire program is `2z!02=1z=12=|&&`.
 
-The wallet trusts the small interpreter and the build that selected its pin. Lean checks the program's meaning in the model. The Python interpreter itself has execution tests, with no machine-checked proof of equivalence yet. Use `ethotype check` for full Lean replay, linked proofs, or evaluators outside this subset.
+The wallet trusts the small interpreter and the build that selected its pin. Lean checks the program's meaning in the model. The interpreter itself has execution tests, with no machine-checked proof of equivalence yet. Use `ethotype check` for full Lean replay, linked proofs, or evaluators outside this subset.

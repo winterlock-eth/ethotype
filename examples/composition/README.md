@@ -75,7 +75,7 @@ ethotype check "$owner_only" "$account" --input owner="$alice"
 ethotype check "$owner_only" "$account" --also "$another" --input owner="$alice"
 ```
 
-The [resolver](../../src/ethotype/resolver.py) discovers the link proof by the final property CID and proxy runtime digest. Here the link header assigns the delegates property to the proxy (index 0) and the guarded property to the first code input (index 1). For each, the wallet discovers evidence by the observed runtime's digest. Providers never choose an implementation address. The [kernel checker](../../src/ethotype/lean/Verify.lean) validates both premises independently, then checks the result of applying the link theorem to the observed implementation and both proof terms. The final goal comes from the wallet's original property.
+The [resolver](../../src/resolver.rs) discovers the link proof by the final property CID and proxy runtime digest. Here the link header assigns the delegates property to the proxy (index 0) and the guarded property to the first code input (index 1). For each, the wallet discovers evidence by the observed runtime's digest. Providers never choose an implementation address. The [kernel checker](../../lean/Verify.lean) validates both premises independently, then checks the result of applying the link theorem to the observed implementation and both proof terms. The final goal comes from the wallet's original property.
 
 A batch uses one block hash, one pair of exact runtimes and one set of wallet expectations. Each proxy supplies its own observed inputs. A later check takes a fresh snapshot.
 

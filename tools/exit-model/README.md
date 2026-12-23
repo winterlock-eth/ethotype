@@ -9,7 +9,7 @@ The bytecode and exit models have independent exports. Each contains the declara
 
 The bytecode root reaches `Demo.Code`, its constructor, both fields and `Demo.Code.read`. The check rejects an export missing any of these or containing an `Exit.*` declaration. The exit export starts with the dependencies of `Exit.run` and appends the remaining policy definitions. Its blocks retain their original CIDs. The two exports overlap in mathematical content and are compressed separately.
 
-The exports include definitions from Lean 4.36.0. See the [Lean license](../../src/ethotype/notices/Lean-LICENSE) and [upstream notices](../../src/ethotype/notices/Lean-LICENSES).
+The exports include definitions from Lean 4.36.0. See the [Lean license](../../npm/licenses/lean.txt) and [upstream notices](../../npm/licenses/lean-dependencies.txt).
 
 ## Check a release
 

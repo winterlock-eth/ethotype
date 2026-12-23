@@ -59,27 +59,13 @@ flowchart LR
     V --> D["PASS / FAIL / UNKNOWN"]
 ```
 
-A wallet can call the [verifier](../src/ethotype/verifier.py) directly. Here is the internal Python interface for a property with a wallet input named `owner`. The wallet chooses `prop`, `address` and an integer `owner`.
+The program keeps the two halves apart. The [resolver](../src/resolver.rs) reads the code and the declared values at one block and collects claims from the network. The [verifier](../src/verifier.rs) works offline. It gets only the property CID that the wallet chose, the code, the values and the claims.
 
-```python
-from ethotype import ethereum, inputs, property_dag, resolver, verifier
-
-# Online
-rule = property_dag.fetch(prop)
-snapshot = ethereum.subject(address)
-codes, addresses, rows = resolver.observe([snapshot], inputs.names(rule), {"owner": owner})
-candidates = resolver.resolve(prop, rule, codes)
-claims = next(candidates, ())
-
-# Offline, with the pinned Lean toolchain and reviewed local model
-statuses = verifier.verify(prop, codes, rows, claims)
-```
-
-`codes` starts with the target runtime, followed by the declared code inputs. Each row holds one account's scalar observations. Each claim contains code positions, a predicate table and its compressed proof. The verifier recomputes the property CIDs, reconstructs the graph and runs Lean. A status of 0 means PASS, 1 means FAIL and 2 means UNKNOWN. The CLI tries further candidates when a check returns UNKNOWN.
+The code starts with the target runtime, followed by the declared code inputs. Each row of values holds one account's scalar observations. Each claim contains code positions, a predicate table and its compressed proof. The verifier recomputes the property CIDs, reconstructs the graph and runs Lean. If a check gives UNKNOWN, `ethotype check` tries further candidates.
 
 A replay answers the question for the supplied bytes and values. The wallet remains responsible for authenticating them and deciding whether its snapshot is fresh enough. Keep the block hash and addresses with the wallet's record of the check. A new block may change the result.
 
-Run `./tools/examples graph` to see the same six claims checked in a [separate installation](../tests/integration/install_wallet.py) with only the verifier and its dependencies. The [test](../tests/integration/offline.py) uses a private network namespace when available on Linux. The interface stays internal. There is no new file format or publication step.
+Run `./tools/examples graph` to see the same six claims checked again without IPFS or Ethereum. The [test](../tests/integration/offline.py) uses a private network namespace when available on Linux. The interface stays internal. There is no new file format or publication step.
 
 ## Check bytes from another source
 
@@ -165,7 +151,7 @@ ethotype fetch --definitions "$property" > model.ndjson
 ethotype fetch --raw "$property" > property.cbor
 ```
 
-Each property links a Lean expression and one [model](../src/ethotype/models.py), the definitions that the expression uses. A wallet downloads a model that it doesn't have. For the exit example the model is [ExitModel](../src/ethotype/lean/ExitModel.lean). The 48-hour deadline lives in [the expression](../examples/wallet-rules/RightToExit.lean). `show` renders it in Lean. `fetch --definitions` checks all five blocks and emits the shared export of 694 declarations (1,298,108 bytes).
+Each property links a Lean expression and one [model](../src/models.rs), the definitions that the expression uses. A wallet downloads a model that it doesn't have. For the exit example the model is [ExitModel](../lean/ExitModel.lean). The 48-hour deadline lives in [the expression](../examples/wallet-rules/RightToExit.lean). `show` renders it in Lean. `fetch --definitions` checks all five blocks and emits the shared export of 694 declarations (1,298,108 bytes).
 
 ```mermaid
 flowchart TD
@@ -187,7 +173,7 @@ The compact `proof-v2` format requires rebuilding and reannouncing earlier proof
 
 ## Run the whole exchange locally
 
-Use a reviewed checkout on Linux with Python 3.11+, Lean 4.36.0, Kubo (`ipfs`) and Foundry (`forge` and `anvil`). Run `(cd tests/contracts && forge build)` once to cache Solidity 0.8.33 for offline compilation. Tested with Kubo 0.43.1 and Foundry 1.9.0.
+Use a reviewed checkout on Linux with [the program built](../README.md#work-on-ethotype), Python 3.11+, Kubo (`ipfs`) and Foundry (`forge` and `anvil`). Run `(cd tests/contracts && forge build)` once to cache Solidity 0.8.33 for offline compilation. Tested with Kubo 0.43.1 and Foundry 1.9.0.
 
 The test starts a fresh Anvil chain and three temporary Kubo nodes with separate identities, homes and blockstores. They connect only over loopback with a fresh private swarm key. No public bootstrap peers or existing IPFS repositories are used.
 
@@ -207,12 +193,10 @@ These measurements exclude discovery and network overhead. In the 48-hour run th
 
 The test also checks that ImmediateExit returns UNKNOWN before publication. It prints addresses, runtime hashes and Bitswap payload sizes, then removes the temporary chain and nodes.
 
-To inspect the wallet separately, install it from a trusted copy of the same revision **before** starting the publishers. The [installer](../tests/integration/install_wallet.py) copies the checker, model and tooling without producer proofs, contract fixtures or compiled modules.
+The wallet runs its own copy of the program, in a folder with nothing else in it. The test fails if that copy changes. To check that a wallet with another version understands what this one publishes, name its program.
 
 ```sh
-wallet=$(mktemp -d)/wallet
-python3 tests/integration/install_wallet.py "$wallet"
-./tools/examples ipfs --wallet-dir "$wallet"
+ETHOTYPE_WALLET=/path/to/another/ethotype ./tools/examples ipfs
 ```
 
 ## Add a new implementation
@@ -243,6 +227,6 @@ The [private harness](../tests/integration/local.py) starts ordinary Kubo nodes.
 
 **PASS (0)** proves the selected property in its model. **FAIL (1)** proves its negation. **UNKNOWN (2)** means the check could not establish either result. Missing, invalid or unavailable evidence must never count as approval.
 
-The wallet trusts its installed Lean toolchain, [proof checker](../src/ethotype/lean/Verify.lean), the rule with its model and the Ethereum RPC endpoint. The checker requires an exact match to the expected property encoding and checks the installed toolchain file and model sources against recorded hashes. The kernel checks the proof against the exact statement the wallet builds from the runtime and policy. No downloaded Lean source runs. Providers can withhold evidence or delay discovery. A block number alone does not establish finality or authenticate chain data.
+The wallet trusts its installed Lean toolchain, [proof checker](../lean/Verify.lean), the rule with its model and the Ethereum RPC endpoint. The checker requires an exact match to the expected property encoding and checks the installed toolchain file and model sources against recorded hashes. The kernel checks the proof against the exact statement the wallet builds from the runtime and policy. No downloaded Lean source runs. Providers can withhold evidence or delay discovery. A block number alone does not establish finality or authenticate chain data.
 
 The [right-to-exit example](https://github.com/johba37/proof-carrying-contracts/blob/main/docs/exit.md#what-counts-as-a-switch-in-this-demo) checks the ability to change a pointer, assumes the user can act as owner, and does not establish how a real wallet routes calls through that pointer.
