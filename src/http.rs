@@ -159,6 +159,14 @@ fn agent() -> Result<&'static Agent> {
         .map_err(Clone::clone)
 }
 
+/// rustls marks ring as deprecated because it has no post-quantum key exchange, and the alternative needs
+/// CMake. That key exchange protects recorded traffic from being read in the future. Ethotype asks for
+/// public data. Nobody can change it on the way with either library.
+#[expect(deprecated)]
+fn provider() -> Arc<rustls::crypto::CryptoProvider> {
+    Arc::new(rustls::crypto::ring::default_provider())
+}
+
 /// Trust Mozilla's authorities, and those in the file extra for networks that have their own.
 fn build(extra: Option<&Path>, proxy: Option<Proxy>) -> Result<Agent> {
     let mut roots = RootCertStore { roots: webpki_roots::TLS_SERVER_ROOTS.to_vec() };
@@ -167,7 +175,7 @@ fn build(extra: Option<&Path>, proxy: Option<Proxy>) -> Result<Agent> {
         let (added, _) = roots.add_parsable_certificates(CertificateDer::pem_slice_iter(&data).flatten());
         need!(added > 0, "{} contains no certificate", path.display());
     }
-    let config = ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+    let config = ClientConfig::builder_with_provider(provider())
         .with_safe_default_protocol_versions()
         .map_err(|err| invalid!("{err}"))?
         .with_root_certificates(roots)
@@ -417,7 +425,7 @@ mod tests {
         }
         let chain = CertificateDer::pem_file_iter(file("cert.pem")).unwrap().map(|cert| cert.unwrap()).collect();
         let key = PrivateKeyDer::from_pem_file(file("key.pem")).unwrap();
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = provider();
         let config = ServerConfig::builder_with_provider(provider).with_safe_default_protocol_versions().unwrap();
         let config = Arc::new(config.with_no_client_auth().with_single_cert(chain, key).unwrap());
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
