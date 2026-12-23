@@ -50,7 +50,7 @@ def _delv(query, server=None):
 
 
 def _builtin(query, server=None):
-    """The same without delv. It cannot prove that a domain is unsigned, so it never returns such an answer."""
+    """The same in Python. It cannot prove that a domain is unsigned, so it never returns such an answer."""
     lines = dnssec.lookup(query, server or dnssec.system_resolver())
     if lines and lines[0] == "; fully validated":
         return lines
@@ -62,17 +62,21 @@ def _builtin(query, server=None):
     return None
 
 
+def _ask(query, server=None):
+    """Either check may accept an answer. macOS brings a delv that cannot verify anything."""
+    return (_delv(query, server) if shutil.which("delv") else None) or _builtin(query, server)
+
+
 def dnslink(host, browse):
     query = "_dnslink." + host + "."
     server = os.environ.get("ETHOTYPE_DNS_SERVER")
-    ask = _delv if shutil.which("delv") else _builtin
-    lines = ask(query, str(ip_address(server)) if server else None)
+    lines = _ask(query, str(ip_address(server)) if server else None)
     # Many routers and Ubuntu's default resolver drop signatures. A public resolver only carries
     # the signed answer, but it sees the name. Never ask it in private mode or against a choice.
     if lines is None and not server and not ipfs.use_kubo():
         print(f"Your DNS resolver did not return a verifiable answer. Asking {PUBLIC_DNS} and "
               "checking the signature here.", file=sys.stderr)
-        lines = ask(query, PUBLIC_DNS)
+        lines = _ask(query, PUBLIC_DNS)
     if lines is None:
         raise ValueError(f"No validated DNS response for {query} Set ETHOTYPE_DNS_SERVER to a "
                          "DNSSEC-capable resolver IP or use a reviewed catalog CID.")

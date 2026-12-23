@@ -9,6 +9,7 @@ from pathlib import Path
 import random
 import struct
 import time
+import tempfile
 import unittest
 from unittest.mock import patch
 
@@ -229,6 +230,22 @@ class Fallback(unittest.TestCase):
                 return domains.resolve("example.org", None, browse=browse), servers
             except ValueError as err:
                 return str(err), servers
+
+    def test_a_delv_that_cannot_verify_does_not_end_the_lookup(self):
+        # What /usr/bin/delv does on every Mac.
+        text = f'_dnslink.pcc.example.org. TXT "dnslink=/ipfs/{self.KEY}"'
+        with tempfile.TemporaryDirectory() as folder:
+            delv = Path(folder) / "delv"
+            delv.write_text("#!/bin/sh\necho ';; none:29: no crypto support'\n"
+                            "echo 'delv: No trusted keys were loaded' >&2\nexit 1\n")
+            delv.chmod(0o755)
+            with patch.dict(os.environ, PATH=f"{folder}{os.pathsep}{os.defpath}", ETHOTYPE_DNS_SERVER="192.0.2.1"), \
+                    patch.object(dnssec, "lookup", return_value=["; fully validated", text]) as lookup:
+                self.assertEqual(domains.resolve("example.org", None), self.KEY)
+                lookup.assert_called_once_with("_dnslink.pcc.example.org.", "192.0.2.1")
+                lookup.return_value = ["; unsigned answer", text]
+                with self.assertRaisesRegex(ValueError, "may be forged"):
+                    domains.resolve("example.org", None, browse=True)
 
     def test_servers_and_verdicts(self):
         text = f'_dnslink.pcc.example.org. TXT "dnslink=/ipfs/{self.KEY}"'

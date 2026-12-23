@@ -1,4 +1,4 @@
-"""Validate one TXT record from the DNS root down, for systems without BIND's delv.
+"""Validate one TXT record from the DNS root down, for systems without a working BIND delv.
 
 Only a positive answer with an unbroken chain of signatures counts. Anything else, including an
 algorithm or a layout this file does not know, is refused. The resolver is never trusted.
@@ -16,6 +16,7 @@ TXT, DS, RRSIG, DNSKEY = 16, 43, 46, 48
 ROOT = ((20326, 8, 2, bytes.fromhex("e06d44b80b8f1d39a95c0b0d7c65d08458e880409bbc683457104237c7f8ec8d")),
         (38696, 8, 2, bytes.fromhex("683d2d0acb8c9b712a1948b27f741219298d0a450d612c483af444a4c0fb2b16")))
 TIMEOUT = 12
+CONNECT = 3  # Many routers never answer over TCP. Move on to the next resolver.
 MAX_KEYS = 32
 Signature = namedtuple("Signature", "covers algorithm labels ttl expires starts tag signer value head")
 Curve = namedtuple("Curve", "p b n gx gy size hash")
@@ -226,7 +227,7 @@ def _asker(server, deadline):
             _need(seconds > 0, "Timed out")
             return seconds
 
-        with socket.create_connection((server, 53), timeout=left()) as conn:
+        with socket.create_connection((server, 53), timeout=min(left(), CONNECT)) as conn:
             conn.sendall(struct.pack(">H", len(query)) + query)
             data = b""
             while len(data) < 2 or len(data) < 2 + int.from_bytes(data[:2], "big"):
