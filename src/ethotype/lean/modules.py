@@ -1,5 +1,6 @@
 """Stage the installed Lean modules in a new private working directory."""
 import fcntl
+import functools
 from hashlib import sha256
 import os
 from pathlib import Path
@@ -27,23 +28,32 @@ def compile_into(out, env):
                        stdout=sys.stderr, check=True)
 
 
+@functools.cache
+def refuse(reason):
+    """Say it once, however many proofs a command checks."""
+    print(f"Lean models are not cached, which slows down every check. {reason}", file=sys.stderr, flush=True)
+
+
 def private_cache():
     if os.environ.get("ETHOTYPE_NO_CACHE") == "1":
         return None
-    home = Path.home()
-    base = home / ".cache"
-    root = base / "ethotype-lean"
     try:
+        home = Path.home()
+        base = home / ".cache"
+        root = base / "ethotype-lean"
         for directory in (home, base, root):
             if directory != home:
                 directory.mkdir(mode=0o700, exist_ok=True)
             st = directory.lstat()
-            if (directory.is_symlink() or not directory.is_dir() or st.st_uid != os.getuid()
-                    or st.st_mode & (0o077 if directory == root else 0o022)):
-                return None
+            if directory.is_symlink() or not directory.is_dir():
+                return refuse(f"{directory} is not a plain directory.")
+            if st.st_uid != os.getuid():
+                return refuse(f"{directory} belongs to another user.")
+            if st.st_mode & (0o077 if directory == root else 0o022):
+                return refuse(f"{directory} is open to other users (mode {st.st_mode & 0o777:o}).")
         return root
-    except OSError:
-        return None
+    except (OSError, RuntimeError) as err:
+        return refuse(str(err))
 
 
 def stage(work, env):
@@ -80,8 +90,9 @@ def stage(work, env):
                 if sha256(data).hexdigest() != digest:
                     raise OSError("Damaged module file")
                 (work / name).write_bytes(data)
-    except (OSError, UnicodeError):
+    except (OSError, UnicodeError) as err:
         # A missing or unreadable cache must never prevent offline use.
+        refuse(str(err))
         compile_into(work, env)
 
 

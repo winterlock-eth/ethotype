@@ -58,7 +58,8 @@ def version():
 
 def download(url, digest):
     cache = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "ethotype-build"
-    cache.mkdir(parents=True, exist_ok=True)
+    cache.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    cache.mkdir(exist_ok=True)
     file = cache / digest
     if not file.exists():
         print(f"Downloading {url}", flush=True)

@@ -26,7 +26,10 @@ def directory(name):
 
 def write(root, filename, data):
     """One atomic file per item. Concurrent commands never see a partial one."""
-    root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    # The mode applies to the last folder only. ~/.cache must not be open to others
+    # either, or lean/modules.py refuses to keep anything in it.
+    for folder in (root.parent.parent, root.parent, root):
+        folder.mkdir(mode=0o700, parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=root) as work:
         staged = Path(work) / "record"
         staged.write_bytes(data)

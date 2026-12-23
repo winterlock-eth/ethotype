@@ -4,11 +4,13 @@ from io import StringIO
 import json
 import os
 from pathlib import Path
+import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
+import zlib
 
-from ethotype import catalog, cli, display, identity, ipfs, verifier
+from ethotype import cache, catalog, cli, display, identity, ipfs, verifier
 from ethotype.lean import modules
 
 TERM = b"predicate-v1\nc Demo.Code\nc True\nl 0 1\n"
@@ -103,3 +105,26 @@ class Usability(unittest.TestCase):
             self.assertEqual(compiler.call_count, 2)
         with patch.dict(os.environ, ETHOTYPE_NO_CACHE="1"):
             self.assertIsNone(modules.private_cache())
+
+    def test_a_refused_model_cache_says_why(self):
+        base = self.home / ".cache"
+        self.addCleanup(os.umask, os.umask(0o002))
+        self.addCleanup(modules.refuse.cache_clear)
+        self.home.chmod(0o755)
+        with patch.dict(os.environ, HOME=str(self.home)), redirect_stderr(StringIO()) as err:
+            os.environ.pop("XDG_CACHE_HOME", None)
+            os.environ.pop("ETHOTYPE_NO_CACHE", None)
+            # Whichever command comes first, the folder it creates must be good enough for the models.
+            cache.write(cache.directory("blocks"), "x", b"")
+            self.assertEqual([p.stat().st_mode & 0o777 for p in (base, base / "ethotype")], [0o700] * 2)
+            self.assertEqual(modules.private_cache(), base / "ethotype-lean")
+            self.assertEqual(err.getvalue(), "")
+            base.chmod(0o775)
+            # The checker's own output is captured. The user must still see the reason, once.
+            claim = verifier.Claim((0,), TERM, zlib.compress(b"proof-v2 PASS 1 0\n"))
+            with patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0, b"PASS\n")):
+                for _ in range(2):
+                    self.assertEqual(verifier.verify(KEY, (b"\0",), ((),), (claim,)), (0,))
+            self.assertEqual(err.getvalue().count("\n"), 1)
+            self.assertIn(f"{base} is open to other users (mode 775)", err.getvalue())
+            self.assertEqual(base.stat().st_mode & 0o777, 0o775)

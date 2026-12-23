@@ -6,6 +6,7 @@ import subprocess
 import tempfile
 import zlib
 
+from ethotype.lean.modules import private_cache
 from ethotype.lean.runtime import MAX_RUNTIME
 from . import composition, identity, inputs, models, predicate
 
@@ -117,6 +118,7 @@ def verify(prop, codes, rows, claims):
         for row in rows:
             if len(row) != len(scalars) or any(type(n) is not int or not 0 <= n < 2**256 for n in row):
                 return unknown
+        private_cache()  # Tells the user if it is refused. The output of the checker stays hidden.
         with tempfile.TemporaryDirectory() as tmp:
             work = Path(tmp)
             if len(claims) == 1:

@@ -25,7 +25,8 @@ def checked_repo(path, expected):
 
 def prepare(producer=False):
     cache = Path.home() / ".cache/ethotype-evm"
-    cache.mkdir(parents=True, mode=0o700, exist_ok=True)
+    cache.parent.mkdir(mode=0o700, exist_ok=True)
+    cache.mkdir(mode=0o700, exist_ok=True)
     checkout = cache / REVISION
     owner = checkout / PROJECT
     env = dict(os.environ, GIT_TERMINAL_PROMPT="0")
