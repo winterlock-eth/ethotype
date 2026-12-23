@@ -1,0 +1,159 @@
+# Publish a Lean security property
+
+[Try a local proof before publishing](local-proofs.md) · [Inspect and type-check Lean files](lean-env.md)
+
+An organization can publish a rule from its own repository. An account developer imports the rule by CID, then supplies a proof about a specific runtime. The wallet verifies both against the installed Lean model.
+
+```mermaid
+flowchart LR
+    L["Local Lean file"] --> B["ethotype build"]
+    B --> C["ethotype publish"]
+    C --> I["Catalog on IPFS"]
+    I --> P["Property CID"]
+    P --> D["Developer proves it"]
+    P --> W["Wallet checks it"]
+    D -->|proof via IPFS| W
+    R["Runtime from Ethereum"] --> W
+```
+
+The [example project](../examples/wallet-rules/) publishes a 48-hour exit rule and a separate restriction on outsider writes. The [StrictExit proof](../examples/strict-exit/Proof.lean) works with the exit rule.
+
+## Create and review a project offline
+
+[Install Ethotype](install.md), then start in a new directory.
+
+```sh
+mkdir wallet-rules
+cd wallet-rules
+ethotype init
+```
+
+This creates two files. The catalog label goes in `ethotype.toml`.
+
+```toml
+[properties]
+size-limit = "SizeLimit.lean"
+```
+
+For a bytecode-only rule, the public definition matches the filename and has type `Demo.Code → Prop`.
+
+```lean
+import Bytecode
+
+def SizeLimit (code : Demo.Code) : Prop := code.size < 512
+```
+
+Run the following only on trusted local sources. Compiling Lean can execute code.
+
+```sh
+reviewed=$(ethotype build)
+ethotype list
+ethotype show size-limit
+ethotype id size-limit
+```
+
+The build prints the catalog CID on stdout and the rules and sizes on stderr. It inlines local helpers, exports the predicate as a compact Lean expression, and checks its type and dependencies with the installed kernel. It rejects unfinished terms and unauthorized axioms. Review what the predicate actually says. Lean can also type-check a rule that always returns true.
+
+Keep one file per property in the project directory. Put any helper definitions in that file. Import [Bytecode](../src/ethotype/lean/Bytecode.lean) for byte-level rules or [ExitModel](../src/ethotype/lean/ExitModel.lean) for the exit interpreter. The exported predicate determines the model. A reference to an `Exit.*` constant or projection selects the exit environment. Other rules use the smaller bytecode environment. A proof must work in the same environment as its rule. The current portable format supports closed predicates over that environment and a bounded subset of Lean expressions. Arbitrary external packages and new inductive types are outside this first version.
+
+## Publish the reviewed build
+
+Use a [running Kubo node](catalogs.md#publish-from-a-shared-node). In the author project, run
+
+```sh
+catalog=$(ethotype publish --expect "$reviewed" --domain example.org)
+ethotype list "$catalog"
+```
+
+Replace the example domain with yours or omit `--domain`. The CLI prints the DNSLink or ENS record for the owner to set. It pins the catalog, roots, predicate tables and each required model once. It checks every predicate before pinning. Changing the source files requires another build. `--expect` refuses publication if the catalog CID differs from the one you reviewed.
+
+Commit the Lean sources and `ethotype.toml`. The local `.ethotype-build.json` is disposable. Source files, filenames and the build cache stay local. The published expressions reveal the logic of the rules.
+
+## Prove and verify
+
+A developer can inspect that predicate from the catalog CID alone. `fetch --predicate` writes its expression table. `fetch --definitions` writes the shared model export. The installed Lean environment supplies the standard library.
+
+```sh
+ethotype show "$catalog/size-limit"
+ethotype fetch --predicate "$catalog/size-limit" > size-limit.expr
+ethotype fetch --definitions "$catalog/size-limit" > model.ndjson
+```
+
+For a runtime shorter than 512 bytes, the developer's local `Proof.lean` can be this small.
+
+```lean
+import Target
+
+theorem certificate : Target.property Target.runtime := by
+  change Target.runtime.size < 512
+  decide
+```
+
+```sh
+# Developer
+proof=$(ethotype publish proof "$catalog/size-limit" runtime.hex --lean Proof.lean)
+
+# Wallet, with ETH_RPC_URL
+ethotype check "$catalog/size-limit" "$address" --proof "$proof"
+```
+
+To publish many proofs under one stable name, set up a [proof index](ipfs.md#proof-indexes). Readers can then omit `--proof`.
+
+The developer can also prove the negation with `¬ Target.property Target.runtime`. The wallet reconstructs the exact target from the selected predicate and Ethereum bytecode. It kernel-checks the downloaded data without compiling the author's or developer's source. A valid refutation yields FAIL. Unavailable or rejected evidence yields UNKNOWN.
+
+## Add deployment or wallet inputs
+
+Declare up to eight distinct sources. For each scalar source, append a `Nat` argument to the Lean definition after `Demo.Code`, in the same order. Scalar values are unsigned 256-bit integers. The [owner example](../examples/owner-check/) includes the full project and a reusable developer proof.
+
+```toml
+[properties]
+owner-check = { file = "OwnerCheck.lean", inputs = ["storage:0", "wallet:owner"] }
+```
+
+| Source | Supplied by |
+| --- | --- |
+| `storage:0` | RPC storage word at the selected contract and block. Use a decimal slot index. |
+| `wallet:owner` | Wallet via `--input owner=VALUE`. Use a public value in decimal or 0x hex. |
+| `address` | The deployed address being checked |
+| `chainid` | The chain ID reported by the configured RPC |
+
+The property CID commits to the source list and its order. Concrete values stay out of IPFS discovery and publication. Only wallet inputs can be combined with `--runtime`. Chain inputs require a deployed address. Supply each wallet label once. For catalog checks supply the union of the required wallet labels.
+
+The developer defines `evaluate` with the same extra arguments and a Boolean result. The certificate proves the equivalence for all input values. The proof is reusable for every deployment with that exact runtime. The wallet verifies the proof on each check and kernel-checks the result for its actual inputs. The CLI currently performs both steps locally, without a verification cache.
+
+## Compose proofs
+
+The wallet's property defines what to read. A developer can prove that property by combining claims about the target and any declared code inputs.
+
+```toml
+[properties]
+owner-only = { file = "OwnerOnly.lean", inputs = ["code:1", "storage:0", "wallet:owner"] }
+```
+
+```sh
+ethotype publish proof "$owner_only" Proxy.hex --lean Link.lean --using "0:$delegates" "1:$guarded"
+```
+
+The number before each property selects a contract. **0** means the target. **1** means the first code input, **2** the second, and so on. These are positions in the input list, independent of storage slot numbers. The order of the arguments after `--using` gives the Lean names `Target.p0`, `Target.p1`, etc. Several claims can use the same contract.
+
+Declare all code inputs first. Each uses one of eight available sources and supplies two Lean `Nat` arguments, the byte length and the big-endian bytes. The wallet reads each pointer and runtime at the same block hash.
+
+| Source | Where the wallet looks |
+| --- | --- |
+| `code:7` | Read slot 7 on the target, then fetch the code at that address. |
+| `code:7/2` | Read slot 2 on the contract found through slot 7. Declare `code:7` first. |
+| `storage:2` | Read a scalar word from the original target. |
+
+A premise on subject 1 with its own `code:2` input needs the path `code:7/2` in the example above. Ethotype derives that mapping automatically. A delegate call using the original target's storage needs a path from the target.
+
+Write the [link theorem](../examples/composition/Link.lean) with one `Demo.Code` argument per code input, then the premise proofs in order, then any scalar arguments. With scalar arguments, prove equivalence to `evaluate` for every value. Without them, [prove the conclusion directly](../examples/graph/Safe.lean). A link can use 1–8 premises. Each can itself be proved by composition. The leaves supply positive proofs. Scalar inputs belong to the final property. See the [complete graph example](../examples/graph/) and [limits](assumptions.md).
+
+## Test on a private network
+
+From the full checkout, run `python3 -B -u tests/integration/author_flow.py` with the [local demo dependencies](ipfs.md#run-the-whole-exchange-locally). It builds with IPFS disabled, uses three independent Kubo stores, verifies a deployed controller, and deliberately advertises the same proof against a stricter property.
+
+## Identity
+
+Each authored root is a DAG-CBOR map linking the selected model and a raw `predicate-v1` expression table. The label belongs to the catalog. Changing the label preserves the property CID and changes the catalog CID. To publish just one rule, run `ethotype publish property size-limit`. It returns the same CID as `ethotype id size-limit`. Two rules that produce different expression tables have different CIDs, even if they are mathematically equivalent.
+
+For a real example, see [RightToExit.lean](../examples/wallet-rules/RightToExit.lean). The time limit is part of the predicate. The wallet applies every predicate to the deployed bytes in exactly the same way. See [the assumptions shared by all rules](assumptions.md).

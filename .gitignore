@@ -1,0 +1,13 @@
+/dist/
+.ethotype-build.json
+/examples/strict-exit/cache/
+/examples/strict-exit/out/
+*.ilean
+*.ir
+*.olean
+*.olean.*
+__pycache__/
+/tests/contracts/cache/
+/tests/contracts/out/
+*.trace
+/.venv/

@@ -1,0 +1,3 @@
+[properties.sole-signer]
+file = "SoleSigner.lean"
+inputs = ["storage:0", "storage:1", "wallet:signer"]

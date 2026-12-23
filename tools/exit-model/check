@@ -1,0 +1,45 @@
+#!/usr/bin/env bash
+# Build the QED tooling and Lean model in a temporary directory.
+set -euo pipefail
+
+case "${1:-}" in
+    ""|--write) ;;
+    *) echo "usage: QED_ROOT=/path/to/qed tools/exit-model/check [--write]" >&2; exit 2 ;;
+esac
+tools=$(cd "$(dirname "$0")" && pwd)
+root=$(cd "$tools/../.." && pwd)
+qed=$(cd "${QED_ROOT:?Set QED_ROOT to a local stubbi/qed checkout}" && pwd)
+pin=b3356f9b69e5daa40ec388363d363b7d4ddf98d0
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+cd "$work"
+export PATH="$HOME/.elan/bin:$PATH"
+export ELAN_TOOLCHAIN="$(cat "$root/src/ethotype/lean/lean-toolchain")"
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$work/target}"
+
+# Use the pinned Git object, independently of the QED working tree.
+git -C "$qed" archive --prefix=qed/ "$pin" Cargo.toml crates deploy/lean | tar -xf -
+cp "$tools"/Cargo.{toml,lock} .
+cp -R "$tools/src" .
+CARGO_PROFILE_DEV_DEBUG=0 cargo +1.100.1 build --locked
+sh "$work/qed/deploy/lean/build.sh" "$ELAN_TOOLCHAIN" "$work/exporter"
+
+cp "$root"/src/ethotype/lean/{Bytecode,ExitModel}.lean .
+export LEAN_PATH="$work"
+for module in Bytecode ExitModel; do
+    lean -j1 -s 65536 -o "$module.olean" "$work/$module.lean"
+done
+
+# Give each model its own traversal, independent of the other's declaration order.
+check_model() {
+    local model=$1 module=$2 declaration=$3
+    shift 3
+    printf 'import %s\ndef exported := %s\n' "$module" "$declaration" > Root.lean
+    lean -j1 -s 65536 -o Root.olean "$work/Root.lean"
+    exporter/bin/qed-export --describe-out Root.jsonl Root >Root.ndjson
+    python3 -I "$tools/normalize.py" "$CARGO_TARGET_DIR/debug/pcc-exit-model" \
+        "$root/src/ethotype/lean/$model" --model "$model" "$@"
+}
+
+check_model bytecode Bytecode Demo.Code.boundary "$@"
+check_model exit ExitModel Exit.Policy "$@"

@@ -1,0 +1,43 @@
+# What Ethotype fixes in code
+
+The rule author chooses a predicate. The developer proves a fixed claim or proves a function that computes the answer for changing inputs. The wallet supplies the runtime bytes and any declared observations. [Right to exit](../examples/wallet-rules/RightToExit.lean) and [no outsider writes](../examples/wallet-rules/NoOutsiderWrites.lean) use the same commands and verifier.
+
+## What the proof covers
+
+| Fixed choice | Consequence |
+| --- | --- |
+| [Predicate arguments](../src/ethotype/inputs.py) | Each predicate takes `Demo.Code` followed by `Nat` arguments from up to eight sources. Each leading `code:SLOT` or nested `code:SLOT/SLOT` supplies its runtime’s byte length and bytes as two natural numbers. The property CID fixes the input order and sources. The remaining arguments are unsigned 256-bit values from contract storage, the deployed address, the chain ID or named local inputs. |
+| [Runtime input](../src/ethotype/ethereum.py) accepts 1–24,576 bytes | A deployed check uses `eth_getBlockByNumber` to select the latest block hash. Both `eth_getCode` and `eth_getStorageAt` must accept that hash with `requireCanonical`. The wallet trusts the selected RPC. There is no independent state proof or finality check. File checks trust the caller to identify the bytes and allow only local wallet arguments. |
+| [Installed models](../src/ethotype/models.py) pin Lean 4.36.0 and two reviewed environments | The checker selects Bytecode for plain byte predicates and ExitModel for references to `Exit.*`. It kernel-checks both the predicate and proof in the selected environment. The [exports](../tools/exit-model/README.md) cover the model roots. Other standard library references depend on the pinned Lean installation. |
+| [Exit interpreter](../src/ethotype/lean/ExitModel.lean) models five storage slots, 23 opcodes and 64 execution steps per call | These assumptions apply to rules using `Exit.run`. Unsupported execution returns `none`. A predicate must say how to handle that result. A byte-length rule never runs the interpreter. |
+
+The [Lean Account demo](../examples/lean-account/) checks the implementation address and signer configuration. The [composition demo](../examples/composition/) also reads the implementation's code. Both rely on the same RPC. The property author must specify the correct pointer slot, storage context and execution semantics. Ethotype does not simulate a factory.
+
+[Composition](../src/ethotype/composition.py) uses the Bytecode model. Only the wallet's chosen property can authorize code reads. Each pointer must be a nonzero 20-byte address distinct from its immediate parent, without packed high bits. A batch supports at most 100 targets at one block with identical ordered runtimes.
+
+The [offline verifier](../src/ethotype/verifier.py) checks an acyclic graph of up to 32 claims with up to eight premises each. Each premise is a positive claim with no scalar inputs. Only the final claim may use scalar observations. The [resolver](../src/ethotype/resolver.py) bounds each graph search to four offers per lookup, 256 candidate expansions and four complete kernel replays. If the wallet finds no valid proof within the budget, it returns UNKNOWN. A failed premise alone cannot refute the final rule.
+
+## What the tools assume
+
+| Area | Fixed choices |
+| --- | --- |
+| [Authoring](../src/ethotype/project.py) | `ethotype.toml`, one local Lean file per rule, a definition matching its filename, helpers inlined. The [proof exporter](../src/ethotype/lean/Prove.lean) requires a theorem named `certificate`. It proves the property or its negation for fixed claims. For additional arguments it proves an [equivalence for all values](../examples/owner-check/Proof.lean). |
+| [Evidence](../src/ethotype/lean/Predicate.lean) | `predicate-v1` and `proof-v2` tables, up to 256 KiB and 16,384 rows each. The kernel checks terms with only `propext`, `Classical.choice` and `Quot.sound` allowed as axioms. The checker has time and memory limits. |
+| [IPFS](../src/ethotype/ipfs.py) | [HTTPS gateways](ipfs.md#reading-through-https) or Kubo, CIDv1 with SHA-256, DAG-CBOR and raw blocks, zlib compression. Discovery uses the property CID and runtime SHA-256, and [proof indexes](ipfs.md#proof-indexes) selected by CID or secondary IPNS name (1–32, default Winterlock snapshot). A known proof CID skips the top-level lookup. A missed proof yields UNKNOWN. |
+| [Catalogs](../src/ethotype/catalog.py) | At most 32 KiB of canonical JSON with nonempty labels up to 63 characters. Local TOML allows 256 KiB. A whole-catalog check requires every rule and runs once per distinct CID. |
+| [Domains](../src/ethotype/domains.py) | Lowercase ASCII names, DNSLink at `_dnslink.pcc.<domain>` with DNSSEC for adoption and checking, or onchain ENS contenthash at `pcc.<name>.eth` through a fixed Ethereum mainnet Universal Resolver. |
+
+## Cost of large runtimes
+
+The [boundary test](../tests/lean/test-runtime) proves a claim over a 24 KiB input and rejects a one-byte change. Evidence binds the exact byte length and SHA-256 digest. A proof row `r` refers to the integer reconstructed from the verifier's own bytes. Predicates cannot use this reference.
+
+| Same boundary test | Raw | zlib |
+| --- | ---: | ---: |
+| Previous repeated decimal runtime | 119,068 B | 57,323 B |
+| Digest and local runtime reference | 765 B | 388 B |
+
+This fixture deliberately mentions the whole runtime in its proof. Larger proofs dominated by other terms see smaller savings. The 256 KiB decompressed evidence limit still applies.
+
+## Demo choices
+
+The [integration fixture](../tests/integration/e2e.py) selects three controllers and two deadlines, 0 and 48 hours. Other deadlines go in the author's Lean file. The [local payments demo](https://github.com/johba37/proof-carrying-contracts/blob/main/docs/payments.md) keeps its 512-byte reader, two signing rules and certificates. Neither fixture selects proofs for the IPFS checker.

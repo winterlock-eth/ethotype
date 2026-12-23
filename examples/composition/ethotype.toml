@@ -1,0 +1,4 @@
+[properties]
+delegates = "Delegates.lean"
+guarded = "Guarded.lean"
+owner-only = { file = "OwnerOnly.lean", inputs = ["code:1", "storage:0", "wallet:owner"] }

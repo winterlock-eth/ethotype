@@ -1,0 +1,4 @@
+[properties]
+outsider-safe = "OutsiderSafe.lean"
+owner-paid = "OwnerPaid.lean"
+candidates = { file = "Candidates.lean", inputs = ["code:1", "code:2", "storage:0", "wallet:owner"] }

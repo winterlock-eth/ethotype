@@ -1,0 +1,7 @@
+#!/bin/sh
+set -eu
+if [ "$#" -lt 2 ]; then
+    echo "Usage: lean/author Name.lean output.expr [inputs...]" >&2
+    exit 2
+fi
+exec "${ETHOTYPE_PYTHON:-python3}" -IB "$(dirname "$0")/export" --author "$@"

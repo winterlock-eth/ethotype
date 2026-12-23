@@ -1,0 +1,52 @@
+#!/bin/sh
+# Exercise the read-only inspector and trusted local Lean command without IPFS.
+set -eu
+root=$(CDPATH='' cd -- "$(dirname -- "$0")/../.." && pwd)
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+cd "$work"
+export LEAN_PATH="$work/ignored"
+mkdir ignored
+printf 'invalid' > ignored/Bytecode.olean
+printf 'invalid' > ignored/ExitModel.olean
+cat > Review.lean <<'LEAN'
+import ExitModel
+#print Exit.ExitWithin
+#check Demo.Code.read
+example : (Demo.Code.mk 1 0).size = 1 := rfl
+LEAN
+"$root/src/ethotype/__main__.py" env lean Review.lean > review
+grep -q 'def Exit.ExitWithin' review
+grep -q 'Demo.Code.read' review
+[ ! -e Bytecode.olean ]
+[ ! -e ExitModel.olean ]
+[ ! -e Review.olean ]
+printf 'import Bytecode\n#check UnknownDeclaration\n' > Broken.lean
+if "$root/src/ethotype/__main__.py" env lean Broken.lean > diagnostic 2>&1; then exit 1; fi
+grep -q 'UnknownDeclaration' diagnostic
+
+python3 -IB - "$root" <<'PY'
+from pathlib import Path
+import sys
+sys.path.insert(0, sys.argv[1] + "/src")
+from ethotype import lean_env
+
+rule = (Path(sys.argv[1]) / "examples/quickstart/RightToExit.expr").read_bytes()
+rendered = lean_env.inspect_definition(rule, "Exit.ExitWithin")
+assert "Exit.Policy code 172800#256" in rendered
+assert "def Exit.ExitWithin" in rendered and "∀ (s : Exit.State)" in rendered
+base = b"predicate-v1\nc Demo.Code\nc True\nl 0 1\n"
+assert "def Demo.Code.read" in lean_env.inspect_definition(base, "Demo.Code.read")
+for term, name, reason in [
+    (base, "Exit.ExitWithin", "not a definition"),
+    (rule, "Exit.Policy\n#eval IO.println 1", "Expected a model definition"),
+    (b"predicate-v1\nc True\n", "Demo.Code.read", "could not check"),
+]:
+    try:
+        lean_env.inspect_definition(term, name)
+    except ValueError as exc:
+        assert reason in str(exc), exc
+    else:
+        raise AssertionError(name)
+PY
+echo 'Lean environment and definition checks passed'

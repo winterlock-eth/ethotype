@@ -1,0 +1,51 @@
+#!/bin/sh
+# Exercise the exact EIP-170 limit, including one leading zero and CRLF.
+set -eu
+root=$(CDPATH= cd -- "$(dirname -- "$0")/../../src/ethotype/lean" && pwd)
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+cd "$work"
+python3 -I - <<'PY'
+from pathlib import Path
+runtime = b"00" + b"FF" * 24574 + b"7f"
+Path("runtime.hex").write_bytes(b"0x" + runtime + b"\r\n")
+Path("changed.hex").write_bytes(runtime[:-2] + b"7e")
+Path("oversize.hex").write_bytes(runtime + b"00")
+PY
+cat > Boundary.lean <<'LEAN'
+import Bytecode
+def Boundary (code : Demo.Code) : Prop :=
+  code.size = 24576 ∧ code.read 0 2 = 255 ∧ code.read 24575 1 = 127 ∧ code = code
+LEAN
+cat > Proof.lean <<'LEAN'
+import Target
+theorem certificate : Target.property Target.runtime :=
+  ⟨rfl, rfl, rfl, Eq.refl Target.runtime⟩
+LEAN
+"$root/author" Boundary.lean property.expr
+"$root/export" property.expr runtime.hex Proof.lean proof.pcc
+# An explicit runtime in the proof body must survive the expression table.
+python3 -I - <<'PY'
+from pathlib import Path
+import zlib
+from hashlib import sha256
+raw = Path("proof.pcc").read_bytes()
+print(f"Runtime boundary proof {len(raw)} bytes, {len(zlib.compress(raw))} compressed")
+header, *rows = raw.splitlines()
+tag, verdict, size, digest = header.split()
+assert (tag, verdict, size) == (b"proof-v2", b"PASS", b"24576")
+runtime = bytes.fromhex(Path("runtime.hex").read_text().strip()[2:])
+assert digest == sha256(runtime).hexdigest().encode()
+assert rows.count(b"r") == 1 and len(raw) < 2048
+PY
+[ "$("$root/check" verify property.expr runtime.hex proof.pcc)" = PASS ]
+for input in changed oversize; do
+    status=0
+    "$root/check" verify property.expr "$input.hex" proof.pcc 2>diagnostic || status=$?
+    [ "$status" = 2 ]
+    case "$input" in
+      changed) grep -q 'invalid proof header' diagnostic ;;
+      oversize) grep -q 'expected 1–24576 bytes' diagnostic ;;
+    esac
+done
+echo 'Runtime boundary checks passed'

@@ -1,0 +1,2 @@
+[properties]
+safe-implementation = { file = "SafeImplementation.lean", inputs = ["chainid", "storage:0", "wallet:implementation"] }

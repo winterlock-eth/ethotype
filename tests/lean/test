@@ -1,0 +1,98 @@
+#!/bin/sh
+# Exercise a wallet without the producer, compiler inputs or local proof fixtures.
+set -eu
+cd "$(dirname "$0")"
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+python3 -I ../integration/install_wallet.py "$work/wallet"
+cd "$work"
+wallet=./wallet/ethotype/lean/check
+expect() {
+    want=$1
+    shift
+    status=0
+    out=$("$wallet" verify "$@" 2>diagnostic) || status=$?
+    case "$want:$status:$out" in
+        PASS:0:PASS|FAIL:1:FAIL) ;;
+        UNKNOWN:2:) grep -q 'uncaught exception:' diagnostic || { cat diagnostic >&2; exit 1; } ;;
+        *) cat diagnostic >&2; echo "Expected $want, got $status '$out': $*" >&2; exit 1 ;;
+    esac
+}
+echo 00 > one.hex
+echo 0000 > two.hex
+one=$(python3 -I -c 'from hashlib import sha256; print(sha256(bytes(1)).hexdigest())')
+two=$(python3 -I -c 'from hashlib import sha256; print(sha256(bytes(2)).hexdigest())')
+
+# fun code : Demo.Code => code.size = 1
+cat > one.expr <<'ROWS'
+predicate-v1
+c Demo.Code
+c Eq 1
+c Nat
+a 1 2
+c Demo.Code.size
+b 0
+a 4 5
+a 3 6
+n 1
+a 7 8
+l 0 9
+ROWS
+# Eq.refl (1 : Nat)
+cat > positive.pcc <<ROWS
+proof-v2 PASS 1 $one
+c Eq.refl 1
+c Nat
+a 0 1
+n 1
+a 2 3
+ROWS
+# A one-shot stream catches accidental reopens between selection and checking.
+expect PASS /dev/stdin one.hex positive.pcc < one.expr
+expect UNKNOWN one.expr two.hex positive.pcc
+sed "1s/PASS 1 $one/PASS 2 $two/" positive.pcc > forged
+expect UNKNOWN one.expr two.hex forged
+grep -q 'kernel rejected proof' diagnostic
+sed '1s/PASS/FAIL/' positive.pcc > forged
+expect UNKNOWN one.expr one.hex forged
+
+# The same runtime with a different property, fun _ => False.
+printf 'predicate-v1\nc Demo.Code\nc False\nl 0 1\n' > false.expr
+printf 'proof-v2 FAIL 1 %s\nc False\nb 0\nl 0 1\n' "$one" > negative.pcc
+expect FAIL false.expr one.hex negative.pcc
+expect UNKNOWN false.expr one.hex positive.pcc
+grep -q 'kernel rejected proof' diagnostic
+printf 'proof-v2 PASS 1 %s\na 0 0\n' "$one" > forged
+expect UNKNOWN false.expr one.hex forged
+grep -q 'invalid expression table' diagnostic
+
+# Kernel type checking alone would accept sorryAx False false.
+cat > forged <<ROWS
+proof-v2 PASS 1 $one
+c sorryAx 0
+c False
+a 0 1
+c Bool.false
+a 2 3
+ROWS
+expect UNKNOWN false.expr one.hex forged
+grep -q 'forbidden axiom sorryAx' diagnostic
+
+# A table of type Prop is not a predicate over runtime bytecode.
+printf 'predicate-v1\nc True\n' > bad.expr
+expect UNKNOWN bad.expr one.hex positive.pcc
+grep -q 'kernel rejected predicate' diagnostic
+# This would type-check if the verifier silently imported ExitModel for a
+# bytecode-only predicate. Even discarded proof arguments must be in scope.
+printf 'predicate-v1\nc Demo.Code\nc True\nl 0 1\n' > base.expr
+printf 'proof-v2 PASS 1 %s\ns 1\nc True.intro\nl 0 1\nc Exit.State\na 2 3\n' "$one" > extra.pcc
+expect UNKNOWN base.expr one.hex extra.pcc
+grep -q 'kernel rejected proof' diagnostic
+# A discarded runtime reference must also be rejected in a predicate.
+sed '3a r' base.expr > bad.expr
+expect UNKNOWN bad.expr one.hex positive.pcc
+grep -q 'invalid predicate table' diagnostic
+sed '1c proof-v1 PASS 1 0' positive.pcc > old.pcc
+expect UNKNOWN one.expr one.hex old.pcc
+grep -q 'invalid proof header' diagnostic
+echo 'Portable checks passed'

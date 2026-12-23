@@ -1,0 +1,49 @@
+#!/bin/sh
+# A rule author and a separate developer share only the predicate table.
+set -eu
+cd "$(dirname "$0")"
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+python3 -I ../integration/install_wallet.py "$work/developer"
+cp ../../src/ethotype/lean/export ../../src/ethotype/lean/PccPack.lean ../../src/ethotype/lean/Prove.lean "$work/developer/ethotype/lean/"
+cat > "$work/OneByte.lean" <<'LEAN'
+import ExitModel
+def expectedSize (n : Nat) : Prop := n = 1
+def OneByte (code : Demo.Code) : Prop := expectedSize code.size
+LEAN
+../../src/ethotype/lean/author "$work/OneByte.lean" "$work/property.expr"
+cd "$work"
+run_export() {
+    ./developer/ethotype/lean/export property.expr runtime.hex Proof.lean evidence.pcc
+}
+echo 00 > runtime.hex
+cat > Proof.lean <<'LEAN'
+import Target
+theorem certificate : Target.property Target.runtime := by rfl
+LEAN
+result=$(run_export)
+[ "$result" = PASS ]
+[ -s evidence.pcc ]
+if run_export; then exit 1; fi  # Never overwrite existing output.
+mv evidence.pcc positive.pcc
+
+echo 0000 > runtime.hex
+cat > Proof.lean <<'LEAN'
+import Target
+theorem certificate : ¬ Target.property Target.runtime := by
+  unfold Target.property Target.runtime
+  decide
+LEAN
+result=$(run_export)
+[ "$result" = FAIL ]
+[ -s evidence.pcc ]
+mv evidence.pcc negative.pcc
+
+printf 'import Target\ntheorem certificate : True := True.intro\n' > Proof.lean
+if run_export; then exit 1; fi
+[ ! -e evidence.pcc ]
+printf 'import Target\ntheorem certificate : Target.property Target.runtime := by sorry\n' > Proof.lean
+if run_export 2>diagnostic; then exit 1; fi
+grep -q 'sorry is forbidden' diagnostic
+[ ! -e evidence.pcc ]
+echo 'Developer export checks passed'

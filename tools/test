@@ -1,0 +1,79 @@
+#!/usr/bin/env -S python3 -IB
+"""Run the test suites side by side, within this machine's memory and cores.
+
+  tools/test            unit tests, Lean checker tests and contract fixtures
+  tools/test --flows    also private IPFS and Anvil runs (needs Kubo and Foundry)
+  tools/test NAME ...   only suites whose name contains NAME
+"""
+from concurrent.futures import ThreadPoolExecutor, as_completed
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import time
+
+ROOT = Path(__file__).resolve().parents[1]
+CLI = ROOT / "src/ethotype/__main__.py"
+PATH = os.pathsep.join([os.environ["PATH"], str(Path.home() / ".elan/bin"), str(Path.home() / ".foundry/bin")])
+FLOWS = ("ipfs", "inputs", "composition", "graph", "external", "recovery")
+
+
+def suites(flows):
+    for path in sorted((ROOT / "tests").glob("test_*.py")):
+        yield path.stem, [sys.executable, "-B", "-m", "unittest", f"tests.{path.stem}"], ROOT
+    for path in sorted((ROOT / "tests/lean").glob("test*")):
+        yield f"lean/{path.name}", [path], ROOT
+    yield "contracts/Exit.lean", [CLI, "env", "lean", "Exit.lean"], ROOT / "tests/contracts"
+    if shutil.which("forge", path=PATH):
+        yield "contracts/forge", ["forge", "test", "--offline"], ROOT / "tests/contracts"
+        yield "strict-exit/forge", ["forge", "test", "--offline"], ROOT / "examples/strict-exit"
+    else:
+        print("SKIPPED Solidity tests. Install Foundry to run them.", flush=True)
+    yield "quickstart", [ROOT / "tools/examples", "quickstart"], ROOT
+    for name in FLOWS if flows else ():
+        yield f"flow/{name}", [ROOT / "tools/examples", name], ROOT
+
+
+def workers():
+    # One Lean process may use 3 GB. Leave half of the cores to everything else.
+    free = os.sysconf("SC_AVPHYS_PAGES") * os.sysconf("SC_PAGE_SIZE")
+    try:
+        lines = Path("/proc/meminfo").read_text().splitlines()
+        free = next(int(line.split()[1]) * 1024 for line in lines if line.startswith("MemAvailable"))
+    except (OSError, StopIteration):
+        pass
+    return max(1, min(6, os.cpu_count() // 2, free // (3 << 30)))
+
+
+def run(name, command, cwd):
+    env = dict(os.environ, PATH=PATH, PYTHONPATH=f"{ROOT / 'src'}{os.pathsep}{ROOT / 'tests'}{os.pathsep}{ROOT / 'tests/integration'}", PYTHONDONTWRITEBYTECODE="1")
+    started = time.monotonic()
+    try:
+        done = subprocess.run(command, cwd=cwd, env=env, stdin=subprocess.DEVNULL,
+                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=900)
+        return name, done.returncode, time.monotonic() - started, done.stdout.decode(errors="replace")
+    except subprocess.TimeoutExpired as err:
+        return name, "timeout", time.monotonic() - started, (err.stdout or b"").decode(errors="replace")
+
+
+def main():
+    names = [arg for arg in sys.argv[1:] if not arg.startswith("-")]
+    if set(sys.argv[1:]) - set(names) - {"--flows"}:
+        sys.exit(__doc__)
+    chosen = [s for s in suites("--flows" in sys.argv or any("flow" in n for n in names))
+              if not names or any(n in s[0] for n in names)]
+    failed = []
+    with ThreadPoolExecutor(workers()) as pool:
+        for job in as_completed([pool.submit(run, *suite) for suite in chosen]):
+            name, status, seconds, output = job.result()
+            print(f"{'ok    ' if status == 0 else 'FAILED'} {name}  {seconds:.0f}s", flush=True)
+            if status != 0:
+                failed.append(name)
+                print(output[-4000:], flush=True)
+    print(f"{len(chosen) - len(failed)} of {len(chosen)} suites passed")
+    return bool(failed) or not chosen
+
+
+if __name__ == "__main__":
+    sys.exit(main())

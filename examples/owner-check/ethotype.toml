@@ -1,0 +1,2 @@
+[properties]
+owner-check = { file = "OwnerCheck.lean", inputs = ["storage:0", "wallet:owner"] }

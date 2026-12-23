@@ -1,0 +1,46 @@
+#!/bin/sh
+set -eu
+root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+PATH="$PATH:$HOME/.elan/bin:$HOME/.foundry/bin"
+export ELAN_TOOLCHAIN="$(cat "$root/src/ethotype/lean/lean-toolchain")"
+
+usage() {
+    cat <<'HELP'
+Usage: ./tools/examples COMMAND [OPTIONS]
+
+Offline
+  quickstart                      Check two exit proofs with Lean
+
+Private IPFS and Anvil
+  ipfs [--hours 0|48] [--wallet-dir DIR]
+  recovery [--out DIR]            Check CREATE2 accounts before and after deployment (uv)
+  composition                     Compose proxy and implementation proofs
+  graph                           Check nested proofs with shared dependencies
+  inputs                          Reuse one proof across owner changes
+  lean-account DIR                Check a proxy from a trusted Lean Account checkout
+  external [--negative-tests] [--wallet-dir DIR]
+
+Public IPFS and Anvil
+  lifecycle [--out DIR]           Verify deployment and withdrawal, then exercise both (uv)
+HELP
+}
+
+case "${1:-}" in
+    ''|-h|--help) usage; exit 0 ;;
+    lifecycle)
+        shift
+        exec uv run --no-project --script "$root/experiments/evm-lift/check.py" "$@" ;;
+    recovery)
+        shift
+        exec uv run --no-project --script "$root/tests/integration/recovery_flow.py" "$@" ;;
+    quickstart) script=quickstart.py ;;
+    ipfs) script=e2e.py ;;
+    inputs) script=inputs_flow.py ;;
+    composition) script=composition_flow.py ;;
+    graph) script=graph_flow.py ;;
+    lean-account) script=lean_account.py ;;
+    external) script=external.py ;;
+    *) usage >&2; exit 2 ;;
+esac
+shift
+exec python3 -EsBu "$root/tests/integration/$script" "$@"
