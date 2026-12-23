@@ -104,6 +104,9 @@ def cast(*args):
 
 
 def ens(host, rpc):
+    if not shutil.which("cast"):
+        raise ValueError("Names ending in .eth need the cast command from Foundry. Install it from "
+                         "https://getfoundry.sh, or use a DNS name or a reviewed catalog CID.")
     url = os.environ.get("ENS_RPC_URL") or os.environ.get("ETH_RPC_URL")
     if not url or rpc("eth_chainId", [], url) != "0x1":
         raise ValueError("Set ENS_RPC_URL to a trusted Ethereum mainnet RPC endpoint")

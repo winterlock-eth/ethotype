@@ -219,7 +219,10 @@ def trial():
             ok = done.returncode == status and expected in done.stdout
             print(f"{'ok    ' if ok else 'FAILED'} {' '.join(command)}  {time.monotonic() - started:.0f}s", flush=True)
             if not ok:
-                sys.exit(f"Expected status {status} and {expected!r}, got {done.returncode}\n{done.stdout[-4000:]}")
+                message = f"Expected status {status} and {expected!r}, got {done.returncode}\n{done.stdout[-3000:]}"
+                if os.environ.get("GITHUB_ACTIONS"):
+                    print(f"::error title={command[0]}::{message.replace('%', '%25').replace(chr(10), '%0A')}", flush=True)
+                sys.exit(message)
 
         server = registry(0)
         Thread(target=server.serve_forever, daemon=True).start()

@@ -39,12 +39,12 @@ def suites(flows):
 
 def workers():
     # One Lean process may use 3 GB. Leave half of the cores to everything else.
-    free = os.sysconf("SC_AVPHYS_PAGES") * os.sysconf("SC_PAGE_SIZE")
     try:
         lines = Path("/proc/meminfo").read_text().splitlines()
         free = next(int(line.split()[1]) * 1024 for line in lines if line.startswith("MemAvailable"))
     except (OSError, StopIteration):
-        pass
+        # macOS does not say how much is available. Count on half of the memory.
+        free = os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE") // 2
     return max(1, min(6, os.cpu_count() // 2, free // (3 << 30)))
 
 
@@ -73,6 +73,9 @@ def main():
             if status != 0:
                 failed.append(name)
                 print(output[-4000:], flush=True)
+                if os.environ.get("GITHUB_ACTIONS"):
+                    # Show the end on the summary page of the run, also to readers without an account.
+                    print(f"::error title={name}::{output[-3000:].replace('%', '%25').replace(chr(10), '%0A')}", flush=True)
     print(f"{len(chosen) - len(failed)} of {len(chosen)} suites passed")
     return bool(failed) or not chosen
 

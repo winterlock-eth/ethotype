@@ -3,6 +3,7 @@ from contextlib import chdir, redirect_stderr, redirect_stdout
 from io import BytesIO, StringIO
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -156,6 +157,12 @@ class Catalog(unittest.TestCase):
             with self.assertRaises(ValueError):
                 domains.name(domain)
 
+    @patch.dict(os.environ, PATH="/nowhere")
+    def test_ens_without_foundry_says_what_to_do(self):
+        with self.assertRaisesRegex(ValueError, "https://getfoundry.sh"):
+            domains.resolve("example.eth", Mock())
+
+    @unittest.skipUnless(shutil.which("cast", path=PATH), "Foundry unavailable")
     @patch.dict(os.environ, PATH=PATH, ENS_RPC_URL="http://localhost")
     def test_ens(self):
         # Exercise the actual cast ABI codec, using fixture replies for both RPC calls.
