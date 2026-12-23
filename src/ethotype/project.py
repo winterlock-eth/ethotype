@@ -10,10 +10,11 @@ import tempfile
 import tomllib
 import zlib
 
-from . import catalog, inputs as arguments, ipfs, library, models, property_dag
+from . import cache, catalog, inputs as arguments, ipfs, library, models, property_dag
 from .display import progress
 
 BUILD = Path(".ethotype-build.json")
+_built = set()  # Digests of what this process compiled.
 
 
 class Outdated(ValueError):
@@ -115,6 +116,24 @@ def snapshot(terms):
     return ipfs.cid(described(terms).raw())
 
 
+def _remember(raw):
+    """Note privately that this user compiled these rules here. A project from somewhere else
+    could bring a build file that doesn't match its own sources."""
+    digest = sha256(raw).hexdigest()
+    _built.add(digest)
+    try:
+        if root := cache.directory("builds"):
+            cache.write(root, digest, b"")
+    except (OSError, RuntimeError):
+        pass  # Then the next command compiles again.
+
+
+def _compiled_here(raw):
+    digest = sha256(raw).hexdigest()
+    root = cache.directory("builds")
+    return digest in _built or root is not None and (root / digest).is_file()
+
+
 def build(quiet=False):
     property_dag.check_installation()
     sources = inputs()
@@ -151,13 +170,15 @@ def build(quiet=False):
     if own:
         artifact["model"] = {"block": b64encode(block).decode(),
                              "labels": [name for name, term in terms.items() if isinstance(term, models.Rule)]}
+    raw = catalog.canonical(artifact)
     with tempfile.NamedTemporaryFile(dir=".", delete=False) as tmp:
-        tmp.write(catalog.canonical(artifact))
+        tmp.write(raw)
     staged = Path(tmp.name)
     try:
         staged.replace(BUILD)
     finally:
         staged.unlink(missing_ok=True)
+    _remember(raw)
     return key
 
 
@@ -168,7 +189,10 @@ def read():
     sources = inputs()
     if BUILD.stat().st_size > len(sources) * (2 * property_dag.MAX_EXPR + 1024) + 2 * ipfs.MAX_BLOCK:
         raise ValueError("Oversized build artifact")
-    obj = json.loads(BUILD.read_bytes())
+    raw = BUILD.read_bytes()
+    if not _compiled_here(raw):
+        raise Outdated("The rules in this directory were compiled somewhere else. Run ethotype build if you trust them")
+    obj = json.loads(raw)
     if not isinstance(obj, dict) or obj.get("inputs") != sources:
         raise Outdated("Project changed. Run ethotype build again")
     data = obj.get("terms")
