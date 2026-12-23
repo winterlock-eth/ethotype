@@ -10,20 +10,19 @@ You need [Node.js](https://nodejs.org/) 18 or later, on Linux or macOS.
 
 ```sh
 npm install -g ethotype
-ethotype setup
 ```
 
-`setup` downloads the pinned version of Lean once. That is about 600 MB, and 1.2 GB on disk. [More about installation](https://github.com/winterlock-eth/ethotype/blob/main/docs/install.md)
+The first check also installs the pinned version of Lean, once. That is a download of about 600 MB, and 1.2 GB on disk. [More about installation](https://github.com/winterlock-eth/ethotype/blob/main/docs/install.md)
 
 ## Check a contract
 
 ```sh
 ethotype list winterlock.app
 ethotype show winterlock.app/right-to-exit
-ethotype check winterlock.app/right-to-exit --runtime wallet.hex
+ethotype check winterlock.app/right-to-exit wallet.hex
 ```
 
-To check a deployed contract on Ethereum, give its address instead of `--runtime`. Set `ETH_RPC_URL` to use your own node or another chain. Add `--json` for scripts.
+`wallet.hex` holds the runtime bytecode of the contract. For a contract on Ethereum, give its address instead. Set `ETH_RPC_URL` to use your own node or another chain. Add `--json` for scripts.
 
 | Verdict | Meaning | Exit code |
 |---|---|---|
@@ -38,12 +37,10 @@ A PASS covers that rule, for those bytes, in the rule's own model of the EVM. [W
 Write a rule and prove it offline, in an empty directory. Nothing is published.
 
 ```sh
-ethotype init
-ethotype build
-echo 0x00 > runtime.hex
-ethotype prove size-limit runtime.hex --init Proof.lean
-ethotype prove size-limit runtime.hex --lean Proof.lean
-ethotype check size-limit --runtime runtime.hex --proof runtime.pcc
+ethotype init                               # creates a first rule, shorter than 512 bytes
+echo 0x00 > contract.hex
+ethotype prove size-limit contract.hex      # writes a first proof and checks it
+ethotype check size-limit contract.hex      # PASS
 ```
 
 Then [write a proof for a real contract](docs/local-proofs.md), [define your own rule](docs/authoring.md) or [publish the certificate](docs/ipfs.md) so that every wallet can check it.

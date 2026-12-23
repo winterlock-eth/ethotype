@@ -4,13 +4,12 @@ With [Node.js](https://nodejs.org/) 18 or later, run
 
 ```sh
 npm install -g ethotype
-ethotype setup
 ethotype --version
 ```
 
-The npm package has no third-party npm dependencies and runs no install scripts. It brings its own Python, reduced to the modules Ethotype uses, inside the package folder. `ethotype setup` downloads the official Lean release, compares it with a checksum that is part of Ethotype, and unpacks the part that Ethotype needs in `~/.local/share/ethotype`. Then it compiles the models that every check uses and adds the manual page. This is a download of about 600 MB and takes 1.2 GB on disk, 2 GB while unpacking. It is safe to run `setup` again, and you should after an upgrade. No other command downloads Lean.
+The npm package has no third-party npm dependencies and runs no install scripts. It brings its own Python, reduced to the modules Ethotype uses, inside the package folder. The first command that needs Lean downloads its official release, compares it with a checksum that is part of Ethotype, and unpacks the part that Ethotype needs in `~/.local/share/ethotype`. Then it compiles the models that every check uses and adds the manual page. This is a download of about 600 MB and takes 1.2 GB on disk, 2 GB while unpacking. To do it at a time that suits you, for example before going offline or while building an image, run `ethotype setup`.
 
-If [Elan](https://github.com/leanprover/elan) already has this Lean version, Ethotype uses that and `setup` downloads nothing. Install it with `elan toolchain install leanprover/lean4:v4.36.0` if you want `import Lean` for your own tactics, Lake or an editor. Ethotype's own copy leaves those out.
+If [Elan](https://github.com/leanprover/elan) already has this Lean version, Ethotype uses that and downloads nothing. Install it with `elan toolchain install leanprover/lean4:v4.36.0` if you want `import Lean` for your own tactics, Lake or an editor. Ethotype's own copy leaves those out.
 
 For the offline reference, run `man ethotype`. For a local proof from an empty directory, run `ethotype help tutorial`.
 
@@ -22,7 +21,6 @@ Install [uv](https://docs.astral.sh/uv/getting-started/installation/) and [Elan]
 
 ```sh
 uv tool install git+https://github.com/winterlock-eth/ethotype
-ethotype setup
 ```
 
 This needs Python 3.11 or later and has no Python dependencies. With Python 3.14, Elan is not needed. With an older Python, Elan installs the complete Lean, which takes 3 GB. `pipx install` works the same way.
@@ -47,7 +45,7 @@ Ethotype reads public catalogs, properties and certificates through HTTPS gatewa
 
 For a domain name such as `winterlock.app`, Ethotype asks DNS which rules the domain publishes. It asks your own resolver first. Many routers and Ubuntu's default setup drop the DNSSEC signatures it needs, so it then asks 1.1.1.1. The signature is always checked on your machine, by BIND's `delv` if you have a working one and otherwise by [a small validator](../src/ethotype/dnssec.py) that is part of Ethotype. The `delv` that comes with macOS cannot check signatures. The public resolver sees which domain you looked up. To avoid that, set `ETHOTYPE_DNS_SERVER` to a DNSSEC-capable resolver you prefer. Ethotype never asks 1.1.1.1 when that is set or when you read through Kubo. You can also use a [fixed catalog](catalogs.md#winterlock-snapshot).
 
-For a deployed address or a name such as `johba37.eth`, Ethotype asks a public Ethereum mainnet service and names it in the result. It tries four operators in a fixed order and uses the first that answers. That service sees which address you check, and a wrong answer from it can lead to a wrong verdict. Set `ETH_RPC_URL` to an endpoint you trust, or to one for another chain, and Ethotype uses only that. To check code from your build, supply `--runtime runtime.hex` for rules that need no chain state.
+For a deployed address or a name such as `johba37.eth`, Ethotype asks a public Ethereum mainnet service and names it in the result. It tries four operators in a fixed order and uses the first that answers. That service sees which address you check, and a wrong answer from it can lead to a wrong verdict. Set `ETH_RPC_URL` to an endpoint you trust, or to one for another chain, and Ethotype uses only that. To check code from your build, give a file with its runtime bytecode instead of an address. That works for rules that need no chain state.
 
 ## Publishing and private networks
 

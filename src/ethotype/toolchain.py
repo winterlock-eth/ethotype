@@ -1,6 +1,6 @@
-"""Find or install the pinned Lean. Never download anything during a check.
+"""Find the pinned Lean. The first command that needs it installs it.
 
-A complete toolchain from Elan is used where it exists. Otherwise setup unpacks the part of the
+A complete toolchain from Elan is used where it exists. Otherwise Ethotype unpacks the part of the
 official release that Ethotype needs into its own folder. Elan's folder is shared with other Lean
 projects, which would miss the rest.
 """
@@ -19,7 +19,7 @@ import urllib.request
 from . import manual
 from .display import progress
 from .identity import ROOT
-from .lean.modules import stage
+from .lean.modules import private_cache, stage
 
 PIN = (ROOT / "lean/lean-toolchain").read_text().strip()
 VERSION = PIN.rpartition(":v")[2]
@@ -83,7 +83,9 @@ def needed(name):
 def environment():
     """Run children with this interpreter and the pinned Lean, ahead of any other lean on PATH."""
     path = [*map(str, places()), os.environ.get("PATH", os.defpath), str(elan_home() / "bin"), str(Path.home() / ".foundry/bin")]
-    os.environ.update(PATH=os.pathsep.join(path), ELAN_TOOLCHAIN=PIN, ETHOTYPE_PYTHON=sys.executable)
+    # Without huge pages Lean starts faster. See lean/check.
+    os.environ.update(PATH=os.pathsep.join(path), ELAN_TOOLCHAIN=PIN, ETHOTYPE_PYTHON=sys.executable,
+                      MIMALLOC_ALLOW_THP="0")
 
 
 def installed():
@@ -99,7 +101,8 @@ def installed():
 
 def require():
     if not installed():
-        raise ValueError(f"Lean {VERSION} is not set up yet. Run ethotype setup once.")
+        _prepare()
+    private_cache()  # Says why if it can't be used. Most commands hide the output of Lean.
 
 
 def _archive():
@@ -128,9 +131,6 @@ def _download(url, dest, digest):
 
 def _install(name, digest):
     """Unpack the official release only after its checksum matches."""
-    # Closing the terminal must not leave gigabytes behind.
-    for ending in (signal.SIGHUP, signal.SIGTERM):
-        signal.signal(ending, lambda *_: sys.exit(2))
     dest = own()
     dest.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=dest.parent, prefix=".setup-") as temp:
@@ -149,21 +149,31 @@ def _install(name, digest):
                 raise
 
 
-def setup():
+def _prepare():
     if not pinned():
         archive, elan = _archive(), shutil.which("elan")
         if not archive and not elan:
             raise ValueError("Install Elan, the Lean version manager, from https://lean-lang.org/install/ "
-                             "and run ethotype setup again. The npm package of Ethotype does not need it.")
+                             "and run this command again. The npm package of Ethotype does not need it.")
         size = "takes 1.2 GB on disk, 2 GB while unpacking" if archive else "takes 3 GB on disk, 4 GB while unpacking"
-        progress(f"Installing Lean {VERSION}. This downloads about 600 MB once and {size}.")
+        progress(f"Ethotype checks proofs with Lean {VERSION}. Installing it once. This downloads about 600 MB and {size}.")
         if archive:
-            _install(*archive)
+            # Closing the terminal must not leave gigabytes behind.
+            endings = (signal.SIGHUP, signal.SIGTERM)
+            before = [signal.signal(ending, lambda *_: sys.exit(2)) for ending in endings]
+            try:
+                _install(*archive)
+            finally:
+                for ending, handler in zip(endings, before, strict=True):
+                    signal.signal(ending, handler)
         else:
             subprocess.run([elan, "run", "--install", PIN, "lean", "--version"], stdout=sys.stderr, check=True)
     subprocess.run([pinned() / "lean", "--version"], stdout=sys.stderr, check=True)
-    progress("Compiling the Lean models…")
     with tempfile.TemporaryDirectory() as work:
         stage(Path(work).resolve(), os.environ)
     progress(manual.install())
+
+
+def setup():
+    _prepare()
     print("Ethotype is ready. Try ethotype help tutorial.")

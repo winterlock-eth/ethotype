@@ -17,8 +17,8 @@ Run from the repository root. Ethotype retrieves the [published property and pro
 
 ```sh
 rule=bafyreid4tb5quskz6k42hsodn6loms2evh6zqxws3uwikwyo34dwthf42e
-ethotype check "$rule" --runtime tests/contracts/runtime/PhoneFirst.hex
-ethotype check "$rule" --runtime tests/contracts/runtime/Backdoor.hex
+ethotype check "$rule" tests/contracts/runtime/PhoneFirst.hex
+ethotype check "$rule" tests/contracts/runtime/Backdoor.hex
 ```
 
 The second command should exit with status 1 for a verified refutation. Unavailable evidence yields UNKNOWN (2). The demonstration uses [local runtime fixtures](../../tests/contracts/runtime/). For a deployed policy, supply the address in place of `--runtime FILE`.

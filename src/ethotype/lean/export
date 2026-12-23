@@ -88,8 +88,8 @@ def export(source, output, predicate=None, runtime=None, names=(), components=()
                 checker = ["validate", "predicate.expr", "runtime.hex"]
                 allowed = (0, 1)
         stage(work, env)
+        print(f"Compiling {(source or model[0]).name}…", file=sys.stderr, flush=True)
         if source is not None:
-            print(f"Compiling {source.name}…", file=sys.stderr, flush=True)
             module.write_bytes(source.read_bytes())
         lean = ["lean", "-j1", "-s", "65536"]
         for src in filter(None, [ROOT / "PccPack.lean", *sources, module]):
@@ -104,7 +104,6 @@ def export(source, output, predicate=None, runtime=None, names=(), components=()
                 subprocess.run(["leanexport", name, "--", *listed.split()], cwd=work, env=env, stdout=dest, check=True)
             return
         result = "evidence.pcc" if components else "result.pcc"
-        print("Exporting the Lean term…", file=sys.stderr, flush=True)
         definitions = ["--model", model[1]] if model else []
         done = subprocess.run([*lean, "--run", ROOT / "Prove.lean", *definitions, *producer, result],
                               cwd=work, env=env, stdout=subprocess.PIPE, check=True)
@@ -113,7 +112,6 @@ def export(source, output, predicate=None, runtime=None, names=(), components=()
         # Recheck with the unmodified wallet, without the producer module path.
         if not components:
             checker.append(result)
-        print("Rechecking the export with the verifier…", file=sys.stderr, flush=True)
         check = subprocess.run([ROOT / "check", *definitions, *checker],
                                cwd=work, stdout=subprocess.PIPE)
         if check.returncode not in allowed:

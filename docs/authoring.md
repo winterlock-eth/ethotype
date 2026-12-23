@@ -133,7 +133,7 @@ owner-check = { file = "OwnerCheck.lean", inputs = ["storage:0", "wallet:owner"]
 | `address` | The deployed address being checked |
 | `chainid` | The chain ID reported by the configured RPC |
 
-The property CID commits to the source list and its order. Concrete values stay out of IPFS discovery and publication. Only wallet inputs can be combined with `--runtime`. Chain inputs require a deployed address. Supply each wallet label once. For catalog checks supply the union of the required wallet labels.
+The property CID commits to the source list and its order. Concrete values stay out of IPFS discovery and publication. A check of a file can only take wallet inputs. Chain inputs require a deployed address. Supply each wallet label once. For catalog checks supply the union of the required wallet labels.
 
 The developer defines `evaluate` with the same extra arguments and a Boolean result. The certificate proves the equivalence for all input values. The proof is reusable for every deployment with that exact runtime. The wallet verifies the proof on each check and kernel-checks the result for its actual inputs. The CLI currently performs both steps locally, without a verification cache.
 

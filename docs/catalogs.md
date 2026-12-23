@@ -63,10 +63,11 @@ indexes = ["<INDEX_CID or IPNS name>"]
 [properties.right-to-exit]
 cid = "<PROPERTY_CID>"
 summary = "Can the owner leave within 48 hours without the vendor?"
+fail = "The owner may depend on the vendor, or the rule doesn't know this bytecode."
 details = "What the rule covers, what it assumes and what it leaves out."
 ```
 
-In an author project, write `file = "RightToExit.lean"` instead of `cid`. Phrase the summary as a question that PASS answers with yes. `ethotype list` and `ethotype show` print these texts with the name of the catalog they came from. They are the publisher's words. Nobody proves that they match the rule, so read the Lean definition before you rely on it. [johba37.eth.toml](../catalogs/johba37.eth.toml) is a complete example.
+In an author project, write `file = "RightToExit.lean"` instead of `cid`. Phrase the summary as a question that PASS answers with yes. A FAIL prints the text in `fail`. It must be true for every contract that breaks the rule, including bytecode that your definitions don't cover. `ethotype list` and `ethotype show` print these texts with the name of the catalog they came from. They are the publisher's words. Nobody proves that they match the rule, so read the Lean definition before you rely on it. [johba37.eth.toml](../catalogs/johba37.eth.toml) is a complete example.
 
 ## Use a short name
 

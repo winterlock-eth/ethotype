@@ -16,7 +16,7 @@ def version():
     pin = (base / "lean/lean-toolchain").read_text().strip()
     digest = sha256()
     for path in ("cli.py", "lean/modules.py", "verifier.py", "lean/check", "lean/Verify.lean",
-                 "lean/PccCodec.lean", "lean/Predicate.lean", "predicate.py", "inputs.py", *identity.SOURCES):
+                 "lean/PccCodec.lean", "lean/PccModel.lean", "lean/Predicate.lean", "models.py", "predicate.py", "inputs.py", *identity.SOURCES):
         digest.update(sha256((base / path).read_bytes()).digest())
     return f"Ethotype {__version__} (checker {digest.hexdigest()[:12]}, {pin})"
 
@@ -32,15 +32,36 @@ def overview(rule, ref, source=None, note=None):
     if names:
         lines.append("Arguments    runtime, " + ", ".join(names))
     deployed = paths or any(not name.startswith("wallet:") for name in scalars)
-    target = "ADDRESS" if deployed else "--runtime runtime.hex"
+    target = "ADDRESS" if deployed else "TARGET"
     flags = "".join(f" --input {name[7:]}=VALUE" for name in scalars if name.startswith("wallet:"))
     lines.append(f"Check        ethotype check {ref} {target}{flags}")
     if deployed:
         lines.append("             Ethotype asks a public Ethereum service, or yours if ETH_RPC_URL is set.")
     else:
-        lines.append("             Supply your own deployed bytecode as runtime.hex.")
-    lines.append("             Ethotype looks for proofs on IPFS. A saved property contains only the rule.")
+        lines.append("             TARGET is a contract address or a file with runtime bytecode.")
     return "\n".join(lines)
+
+
+def answer(record, ref, source=None, note=None):
+    """The verdict for people. Scripts get one line or JSON instead."""
+    note, verdict = note or {}, record["verdict"]
+    if verdict == "UNKNOWN":
+        text = record["reason"]
+    elif verdict == "PASS":
+        text = "Yes." if "summary" in note else "The rule holds."
+    else:
+        text = note.get("fail", "The rule does not hold.")
+    if "summary" in note:
+        print(f"\n{note['summary']}  ({source})")
+    print(f"\n{verdict}  {text}\n")
+    if verdict != "UNKNOWN":
+        print("This is proved for exactly this bytecode.")
+    rows = {"Rule": f"{ref}  {record['property']}" if ref != record["property"] else ref, "Target": record["target"],
+            **record["inputs"], "Block": record.get("block"), "Ethereum": record.get("rpc"), "Code": f"sha256 {record['runtime_sha256']}",
+            "Proof": record.get("proof")}
+    for name, value in rows.items():
+        if value is not None:
+            print(f"{name:<9}  {value}")
 
 
 def observations(prop, snapshot, row, names):

@@ -12,17 +12,18 @@ needs no update to check it.
 
 ```sh
 cd examples/own-model
-ethotype build
 ethotype show own-code-only --print Opcodes.length
-echo 60f400 > runtime.hex                             # PUSH1 f4, STOP. Here f4 is data.
-ethotype prove own-code-only runtime.hex --lean Proof.lean
-ethotype check own-code-only --runtime runtime.hex --proof runtime.pcc
-```
 
-Expect **PASS**. With `60006000600060006000600af4` in `runtime.hex`, put `¬` before
-`Target.property` in the proof and expect **FAIL**.
+echo 60f400 > data.hex                         # PUSH1 f4, STOP. Here f4 is data.
+ethotype prove own-code-only data.hex
+ethotype check own-code-only data.hex          # PASS
+
+echo 60006000600060006000600af4 > proxy.hex    # Here f4 is DELEGATECALL.
+ethotype prove own-code-only proxy.hex
+ethotype check own-code-only proxy.hex         # FAIL
+```
 
 The rule is strict. Compilers append data to the code, and the rule reads that data as
 instructions too, because a jump could lead there. So FAIL does not prove that a foreign
-call can happen. [This proof](Proof.lean) lets Lean compute the answer. That works for
+call can happen. The first proof that `prove` writes lets Lean compute the answer. That works for
 contracts up to roughly 4,000 instructions. Larger ones need a proof in steps.

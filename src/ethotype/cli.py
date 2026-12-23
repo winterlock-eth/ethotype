@@ -2,6 +2,8 @@
 from hashlib import sha256
 from http.client import HTTPException
 from pathlib import Path
+import re
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -48,8 +50,9 @@ def lean(mode, rule, code=b"", *, trusted_source=None, components=()):
                 command[3:3] = ["--model", own.absolute(), definitions[1]]
             proc = subprocess.run(command, capture_output=True, timeout=360)
             if proc.returncode or proc.stdout not in (b"PASS\n", b"FAIL\n", b"CHECKED\n"):
-                detail = proc.stderr.decode(errors="replace").strip()[-1000:]
-                raise ValueError(f"Local proof rejected. {detail}".rstrip())
+                # Lean prints the whole contract as one number.
+                detail = re.sub(r"\d{50,}", "…", proc.stderr.decode(errors="replace")).strip()[-1500:]
+                raise ValueError(f"Lean did not accept this proof.\n{detail}".rstrip())
             return evidence.read_bytes()
         raise ValueError("Expected inspect or prove")
 
@@ -153,12 +156,24 @@ def error_message(err):
     return str(err)
 
 
-def check(prop, target, proof_cid=None, wallet=None, *, local=None, json_output=False):
+def target_of(text):
+    """An address on the chain, or a file with runtime bytecode."""
+    if re.fullmatch("0x[0-9a-fA-F]{40}", text):
+        return text
+    if not Path(text).is_file():
+        raise ValueError(f"{text} is neither a contract address nor a file with runtime bytecode as hex")
+    return Path(text)
+
+
+def check(prop, target, proof_cid=None, wallet=None, *, local=None, json_output=False, ref=None):
     record = dict(property=prop, target=str(target))
-    progress("Reading runtime bytecode…" if isinstance(target, Path) else "Reading the deployment via Ethereum RPC…")
+    if not isinstance(target, Path):
+        progress("Reading the contract from Ethereum…")
+    people = sys.stdout.isatty() and not json_output
     try:
         snapshot = subject(target)
-        status, detail = verdict(prop, snapshot, wallet, proof_cid=proof_cid, local=local, record=record)
+        status, detail = verdict(prop, snapshot, wallet, proof_cid=proof_cid, local=local, record=record,
+                                 ref=ref, quiet=people)
     except ERRORS as err:
         if not json_output:
             raise
@@ -166,12 +181,9 @@ def check(prop, target, proof_cid=None, wallet=None, *, local=None, json_output=
         status = 2
     if json_output:
         print(canonical(record).decode())
+    elif people:
+        display.answer(record, ref or prop, *library.about(prop))
     else:
-        if sys.stdout.isatty():
-            print(f"Target       {target}")
-            print(f"Property     {prop}")
-            for name, value in record["inputs"].items():
-                print(f"{name:<12} {value}")
         print(detail)
     return status
 
@@ -184,34 +196,43 @@ def validate_labels(names, wallet, used=None):
         raise ValueError("Unexpected wallet input. Check ethotype show for the required names")
 
 
-def verdict(prop, snapshot, wallet, *, proof_cid=None, used=None, local=None, record=None):
+def verdict(prop, snapshot, wallet, *, proof_cid=None, used=None, local=None, record=None, ref=None, quiet=False):
     rule = local if local is not None else property_dag.fetch(prop)
     source, note = library.about(prop)
-    if "summary" in note:
-        progress(f"{note['summary']}  (in the words of {source})")
     names = inputs.names(rule)
     validate_labels(names, wallet, used)
-    return verdicts(prop, rule, [snapshot], wallet, proof_cid, record)[0]
+    if "summary" in note and not quiet:
+        progress(f"{note['summary']}  ({source})")
+    result = verdicts(prop, rule, [snapshot], wallet, proof_cid, record, ref)[0]
+    if result[0] == 1 and "fail" in note and not quiet:
+        progress(note["fail"])
+    return result
 
 
-def verdicts(prop, rule, snapshots, wallet, proof_cid, record=None):
+def candidates(prop, rule, codes, proof_cid, ref):
+    """Unverified evidence. Proofs in this directory come first, then published ones."""
+    if proof_cid is None and len(codes) == 1:
+        for path, block in proving.saved(ref or prop, codes[0]):
+            progress(f"Checking {path} with Lean…")
+            yield from resolver.resolve(prop, rule, codes, block)
+    if not isinstance(proof_cid, bytes):
+        progress("Fetching this proof from IPFS…" if proof_cid else "Looking for a published proof…")
+    for claims in resolver.resolve(prop, rule, codes, proof_cid):
+        progress("Checking the proof with Lean…")
+        yield claims
+
+
+def verdicts(prop, rule, snapshots, wallet, proof_cid, record=None, ref=None):
     codes, addresses, rows = resolver.observe(snapshots, inputs.names(rule), wallet)
     first = snapshots[0]
     if record is not None:
         record.update(display.observations(prop, first, rows[0], inputs.names(rule)))
-    if isinstance(proof_cid, bytes):
-        if len(codes) != 1:
-            raise ValueError("Local proof files support one runtime. Linked proofs need IPFS discovery")
-        progress("Using the supplied local proof…")
-    elif proof_cid:
-        progress("Fetching the specified proof from IPFS…")
-    else:
-        progress("Searching IPFS for evidence for this property and bytecode…")
+    if isinstance(proof_cid, bytes) and len(codes) != 1:
+        raise ValueError("Local proof files support one runtime. Linked proofs need IPFS discovery")
     attempted = False
-    toolchain.require()
-    for claims in resolver.resolve(prop, rule, codes, proof_cid):
+    for claims in candidates(prop, rule, codes, proof_cid, ref):
         attempted = True
-        progress("Checking the evidence with Lean…")
+        toolchain.require()
         statuses = verifier.verify(prop, codes, rows, claims)
         if 2 in statuses:
             continue
@@ -229,25 +250,31 @@ def verdicts(prop, rule, snapshots, wallet, proof_cid, record=None):
             results.append((status, f"{('PASS', 'FAIL')[status]} {details}{suffix}"))
         return results
     if proof_cid:
-        reason = "The supplied evidence did not verify for this property and runtime. Check the property CID and deployed bytes."
+        reason = "The supplied proof is not valid for this contract and rule."
     elif attempted:
-        reason = "Lean could not verify the evidence returned by providers."
+        reason = "No valid proof found for this contract and rule. Lean refused the ones that exist."
     else:
-        reason = "No usable evidence in the selected indexes. Set ETHOTYPE_INDEXES or supply --proof CID_OR_FILE."
+        reason = "No published proof found for this contract and rule."
+        if ref and "/" not in ref and catalog.SLUG.fullmatch(ref):
+            target = (record or {}).get("target", "0x")
+            file = "FILE" if target.startswith("0x") else shlex.quote(target)
+            reason += f" To prove it yourself, run ethotype prove {ref} {file}"
     if record is not None:
         record.update(verdict="UNKNOWN", reason=reason)
-    return [(2, f"UNKNOWN {first.provenance} no valid proof found. {reason}")] * len(rows)
+    return [(2, f"UNKNOWN {first.provenance} {reason}")] * len(rows)
 
 
 ERRORS = (OSError, HTTPException, zlib.error, ValueError, RuntimeError, subprocess.SubprocessError)
 
 
-def local_terms():
+def local_terms(build=False):
     saved = bundle.read()
     if saved is not None:
         library.remember_copy(Path.cwd())
         return saved
-    return project.read() if project.authored() else None
+    if not project.authored():
+        return None
+    return project.current(toolchain.require) if build else project.read()
 
 
 def listing(source, browse=False):
@@ -257,8 +284,9 @@ def listing(source, browse=False):
 
 
 def resolve(ref, browse=False):
+    """A property CID, and the rule itself if this directory has it. Compiles the author's own rules if needed."""
     if catalog.SLUG.fullmatch(ref) and not ipfs.valid(ref) and not ipfs.valid(ref, ipfs.DAG):
-        terms = local_terms()
+        terms = local_terms(build=True)
         if terms is not None:
             if ref not in terms:
                 raise ValueError(f"No property named {ref} in ethotype.toml.{suggestion(ref, terms)} Try ethotype list")
@@ -273,12 +301,11 @@ def read_rule(key, local):
         return local
     if not ipfs.valid(key, ipfs.DAG):
         raise ValueError("Expected a property CID. Try ethotype list CATALOG_CID to select a property")
-    progress("Reading the property from IPFS…")
     return property_dag.fetch(key)
 
 
 def check_all(source, target, wallet=None):
-    terms = local_terms() if source is None else None
+    terms = local_terms(build=True) if source is None else None
     entries = (project.described(terms) if terms is not None else listing(source)).entries
     snapshot = subject(target)
     used = set()
@@ -287,7 +314,7 @@ def check_all(source, target, wallet=None):
         if prop not in results:
             try:
                 options = {"local": terms[label]} if terms is not None else {}
-                results[prop] = verdict(prop, snapshot, wallet, used=used, **options)
+                results[prop] = verdict(prop, snapshot, wallet, used=used, ref=label, **options)
             except ERRORS as err:
                 results[prop] = 2, f"UNKNOWN {snapshot.provenance} {err}"
         _, detail = results[prop]
@@ -330,7 +357,7 @@ def publish_catalog(source, rules, domain, expected=None):
 
 def render(key, rule, definition=None):
     toolchain.require()
-    progress("Checking the property and rendering Lean…")
+    progress("Checking the rule with Lean…")
     expr = lean_env.inspect_definition(rule, definition) if definition is not None else lean("inspect", rule)
     model = property_dag.model_cid(models.select(rule))
     return f"{expr}\n\nProperty     {key}\nDefinitions  {model}"
@@ -437,23 +464,18 @@ def main():
         if not catalog.FILE.is_file():
             raise ValueError("No ethotype.toml here. Run ethotype init in a new directory or enter your project.")
         toolchain.require()
-        progress("Building and checking the local Lean project…")
         key = project.build()
         print(f"Catalog {key}" if sys.stdout.isatty() else key)
     elif args.cmd == "env":
         toolchain.require()
-        progress("Loading installed Lean models…")
         return lean_env.run([args.tool, args.source])
     elif args.cmd == "prepare":
         prepare(args, parser)
     elif args.cmd == "evaluate":
         return evaluate(args, parser)
     elif args.cmd == "prove":
-        if args.init is not None and args.out is not None:
-            parser.error("--out requires --lean. Use --init FILE.lean for a new template.")
         key, local = resolve(args.property)
-        proving.prove(key, read_rule(key, local), args.runtime, lean, source=args.lean,
-                      init=args.init, out=args.out, ref=args.property)
+        proving.prove(key, read_rule(key, local), args.runtime, lean, source=args.lean, out=args.out, ref=args.property)
     elif args.cmd == "id":
         key, _ = resolve(args.name)
         if not ipfs.valid(key, ipfs.DAG):
@@ -520,29 +542,28 @@ def main():
             parser.error(str(err))
         whole = args.local or args.catalog is not None
         if len(args.inputs) != int(not whole) + int(args.runtime is None):
-            parser.error("Choose one property or catalog and one address or --runtime FILE")
-        target = args.runtime or args.inputs[-1]
+            parser.error("Expected a rule and a target, which is an address or a file with runtime bytecode")
         ref = None if whole else args.inputs[0]
         if args.catalog is not None and not ipfs.valid(args.catalog):
             parser.error("Expected a catalog CID")
         catalog_check = whole or ("." in ref and "/" not in ref)
-        if args.also and (catalog_check or args.runtime):
+        target = str(args.runtime or args.inputs[-1])
+        if args.also and (catalog_check or not target.startswith("0x")):
             parser.error("--also requires one property and deployed addresses")
         if args.json and (catalog_check or args.also):
             parser.error("--json currently supports one property and one target")
         if catalog_check:
             if args.proof is not None:
                 parser.error("--proof requires a single property")
-            return check_all(args.catalog if whole else ref, target, wallet)
+            return check_all(args.catalog if whole else ref, target_of(target), wallet)
         proof = proof_source(parser, args.proof)
-        if args.runtime is not None and not args.runtime.is_file():
-            raise ValueError(f"Runtime file {args.runtime} does not exist. Supply deployed bytecode as hex")
+        target = target_of(target)
         prop, local = resolve(ref)
         if not ipfs.valid(prop, ipfs.DAG):
             raise ValueError("Expected a property CID. Use --catalog for a catalog CID")
         if args.also:
             return check_batch(prop, [target, *args.also], proof, wallet, local)
-        return check(prop, target, proof, wallet, local=local, json_output=args.json)
+        return check(prop, target, proof, wallet, local=local, json_output=args.json, ref=ref)
     return 0
 
 

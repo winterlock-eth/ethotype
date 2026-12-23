@@ -1,10 +1,12 @@
 """Compile trusted developer sources into the same checked proof blocks used on IPFS."""
 from hashlib import sha256
+from pathlib import Path
 import shlex
+import tempfile
 import zlib
 
 from ethotype.lean.runtime import read_runtime
-from . import composition, content, identity, inputs, property_dag
+from . import composition, content, identity, inputs, ipfs, property_dag
 from .display import progress
 
 
@@ -32,14 +34,16 @@ def compile_proof(rule, path, trusted_source, lean, using=None):
     return code, zlib.compress(raw, level=6)
 
 
-def _starter(scalars):
+def _starter(scalars, holds=True):
     if not scalars:
-        return """import Target
+        return f"""import Target
 
--- Try computation first. For a refutation, put ¬ before Target.property.
-theorem certificate : Target.property Target.runtime := by
+-- Lean computes the answer. Replace the last line if a rule needs more than that.
+-- To prove that the rule does not hold, put ¬ before Target.property.
+-- As long as you leave this file as it is, ethotype prove tries both.
+theorem certificate : {'' if holds else '¬ '}Target.property Target.runtime := by
   unfold Target.property Target.runtime
-  decide
+  decide +kernel
 """
     args = " ".join(f"x{i}" for i in range(len(scalars)))
     return f"""import Target
@@ -55,18 +59,50 @@ theorem certificate ({args} : Nat) :
 """
 
 
-def prove(prop, rule, path, lean, *, source=None, init=None, out=None, ref=None):
-    """Write a starter or a local proof block, without publishing anything."""
-    if (source is None) == (init is None) or (init is not None and out is not None):
-        raise ValueError("Choose --init Proof.lean or --lean Proof.lean [--out FILE]")
-    if init is not None and init.suffix != ".lean":
-        raise ValueError("--init requires a new .lean file")
-    destination = init or out or path.with_suffix(".pcc")
+def _label(ref):
+    """A short name for files that belong to this rule."""
+    name = ref.rsplit("/", 1)[-1]
+    return name if content.SLUG.fullmatch(name) and not content.valid(name, content.DAG) else name[-8:]
+
+
+def _ours(path):
+    """Whether this file is a proof from an earlier run, which a new one may replace."""
+    if path.is_symlink() or not path.is_file():
+        return False
+    try:
+        return composition.unpack(path.read_bytes()).startswith(b"proof-v2 ")
+    except (ValueError, zlib.error):
+        return False
+
+
+def saved(ref, code):
+    """Proofs in this directory for exactly this runtime. The checker decides whether they are valid."""
+    label, found = _label(ref), []
+    for path in sorted(Path(".").glob("*.pcc")):
+        name = path.name.split(".")
+        if len(name) > 2 and name[-2] != label or path.is_symlink() or not path.is_file():
+            continue
+        try:
+            if path.stat().st_size > ipfs.MAX_BLOCK:
+                continue
+            block = path.read_bytes()
+            header = composition.unpack(block)[:200].split(b"\n")[0].split(b" ")
+        except (OSError, ValueError, zlib.error):
+            continue
+        if header[2:4] == [str(len(code)).encode(), sha256(code).hexdigest().encode()]:
+            found.append((len(name) < 3, path, block))
+    return [(path, block) for _, path, block in sorted(found)[:4]]
+
+
+def prove(prop, rule, path, lean, *, source=None, out=None, ref=None):
+    """Compile a proof into a local file. Without a source, start with one that lets Lean compute the answer."""
+    ref = ref or prop
+    label = _label(ref)
+    destination = out or Path(f"{path.stem}.{label}.pcc")
     if not destination.parent.is_dir():
         raise ValueError(f"Expected an existing output directory at {destination.parent}")
-    if destination.exists() or destination.is_symlink():
-        hint = "Choose a new .lean file" if init is not None else "Choose another path with --out FILE"
-        raise ValueError(f"Refusing to overwrite {destination}. {hint}")
+    if (destination.exists() or destination.is_symlink()) and (out or not _ours(destination)):
+        raise ValueError(f"Refusing to overwrite {destination}. Choose another path with --out FILE")
     if not path.is_file():
         raise ValueError(f"Expected runtime hex in a regular file at {path}")
     if identity.property_id(rule) != prop:
@@ -74,25 +110,40 @@ def prove(prop, rule, path, lean, *, source=None, init=None, out=None, ref=None)
     paths, scalars = inputs.split(inputs.names(rule))
     if paths:
         raise ValueError("Code inputs require ethotype publish proof with --using INDEX:PROPERTY ...")
-    # Preserve a built or fetched name for offline use. Pin remote references
-    # to the CID that was just checked even if a domain changes later.
-    selected = ref if ref and "/" not in ref else prop
-    if init is not None:
-        read_runtime(path)
-        with destination.open("x", encoding="utf-8") as file:
-            file.write(_starter(scalars))
-        print(f"Created {destination}. Review the starter before compiling trusted Lean code.")
-        print(shlex.join(["ethotype", "prove", selected, str(path), "--lean", str(init)]))
-        return
-
-    progress("Compiling trusted Lean source and checking the certificate locally…")
-    code, block = compile_proof(rule, path, source, lean)
-    with destination.open("xb") as file:
+    read_runtime(path)
+    untouched = False
+    if source is None:
+        source = Path("".join(part.capitalize() for part in label.split("-")) + ".proof.lean")
+        if not source.exists():
+            with source.open("x", encoding="utf-8") as file:
+                file.write(_starter(scalars))
+            progress(f"Created {source}, a first proof that lets Lean compute the answer.")
+        untouched = not scalars and source.read_bytes() == _starter(scalars).encode()
+    if not source.is_file():
+        raise ValueError(f"Expected a Lean proof in a regular file at {source}")
+    progress(f"Compiling and checking {source}…")
+    try:
+        code, block = compile_proof(rule, path, source, lean)
+    except ValueError as err:
+        try:
+            if not untouched:
+                raise err
+            with tempfile.TemporaryDirectory() as work:
+                opposite = Path(work) / source.name
+                opposite.write_text(_starter(scalars, holds=False), encoding="utf-8")
+                code, block = compile_proof(rule, path, opposite, lean)
+        except ValueError:
+            raise ValueError(f"{err}\n\nThis proof is not enough. Edit {source} and run the same command again.") from None
+    with tempfile.NamedTemporaryFile(dir=destination.parent, delete=False) as file:
         file.write(block)
+    Path(file.name).chmod(0o644)
+    Path(file.name).replace(destination)
     print(f"CHECKED {destination} proof={content.cid(block)} property={prop} "
           f"runtime_sha256={sha256(code).hexdigest()}")
     wallet = [s.removeprefix("wallet:") for s in scalars if s.startswith("wallet:")]
-    target = ["--runtime", str(path)] if len(wallet) == len(scalars) else ["ADDRESS"]
-    flags = [arg for label in wallet for arg in ("--input", f"{label}=VALUE")]
-    print("Run this command to get the verdict.")
-    print(shlex.join(["ethotype", "check", selected, *target, "--proof", str(destination), *flags]))
+    target = str(path) if len(wallet) == len(scalars) else "ADDRESS"
+    flags = [arg for name in wallet for arg in ("--input", f"{name}=VALUE")]
+    # A check finds this proof by itself in the current directory.
+    flags += [] if destination.parent.resolve() == Path.cwd() else ["--proof", str(destination)]
+    print("Get the verdict with")
+    print(shlex.join(["ethotype", "check", ref, target, *flags]))

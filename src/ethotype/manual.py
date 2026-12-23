@@ -135,7 +135,7 @@ def render():
             'ethotype publish proof size-limit runtime.hex --lean Proof.lean')
     lines.extend((".PP", "Replace example.org with a domain you control. Install the printed DNS or ENS "
                   "record separately. Give readers the index name and catalog CID."))
-    literal('export ETHOTYPE_INDEXES="$index"\nethotype check "$catalog/size-limit" --runtime runtime.hex')
+    literal('export ETHOTYPE_INDEXES="$index"\nethotype check "$catalog/size-limit" runtime.hex')
     lines.extend((".SH SEE ALSO", ".BR man (1)"))
     return "\n".join(lines) + "\n"
 

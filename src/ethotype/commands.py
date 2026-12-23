@@ -11,27 +11,26 @@ PURPOSE = "Publish security properties and check smart contract bytecode with Le
 PROPERTY = "DOMAIN/NAME, CATALOG_CID/NAME, a property CID or a local name"
 EXITS = "PASS 0 means proved. FAIL 1 means refuted. UNKNOWN 2 means no verdict. Usage errors exit 64."
 PUBLISHER = "Publishing uses your own IPFS node. Start it and set IPFS_PATH to its repository."
-TUTORIAL = """Try a local proof offline
+TUTORIAL = """Write a rule and prove it
 
-Start in a new directory with the pinned Lean toolchain installed.
-The starter asks whether the runtime is shorter than 512 bytes.
-Here the entire runtime is one EVM STOP instruction.
+This works offline once Lean is installed. Nothing is published.
+The starter rule asks whether a contract is shorter than 512 bytes.
+Here the whole contract is one STOP instruction.
 
   mkdir first-proof
   cd first-proof
   ethotype init
-  cat SizeLimit.lean
-  ethotype build
-  ethotype show size-limit
-  echo 0x00 > runtime.hex
-  ethotype prove size-limit runtime.hex --init Proof.lean
-  cat Proof.lean
-  ethotype prove size-limit runtime.hex --lean Proof.lean
-  ethotype check size-limit --runtime runtime.hex --proof runtime.pcc
+  echo 0x00 > stop.hex
+  ethotype prove size-limit stop.hex
+  ethotype check size-limit stop.hex
 
-Review Lean files before compiling them. Lean can run code.
-Expect CHECKED for the certificate and PASS for the runtime.
-The files stay in this directory. Nothing is published.
+Expect CHECKED for the proof and PASS for the contract.
+
+prove compiles the rule in SizeLimit.lean and creates a first proof,
+SizeLimit.proof.lean. That one lets Lean compute the answer. Rules that
+need more get a better proof from you. Edit the file and run prove again.
+
+Lean can run code while it compiles. Use only files that you trust.
 
 To share the rule and evidence on IPFS, see ethotype help publish."""
 
@@ -57,7 +56,7 @@ class Parser(argparse.ArgumentParser):
 def introduction(topics):
     lines = ["Ethotype  ·  Proof-carrying contracts", PURPOSE, "",
              "Usage  ethotype COMMAND [OPTIONS]",
-             "New here? Run ethotype setup once, then ethotype help tutorial.", ""]
+             "New here? Try ethotype list winterlock.app or ethotype help tutorial.", ""]
     for name, parser in topics.items():
         if " " not in name:
             lines.append(f"  {name:<10} {parser.summary}")
@@ -80,9 +79,9 @@ def make_parser():
         topics[name] = parser
         return parser
 
-    add("setup", "Install Lean and the manual page",
-        "Run once after installing Ethotype. Download the pinned Lean toolchain (about 600 MB), compile the "
-        "models used by every check and add the manual page. Safe to run again.",
+    add("setup", "Install Lean now instead of at the first check",
+        "The first command that needs Lean does this by itself. Download the pinned Lean toolchain (about 600 MB), "
+        "compile the models used by every check and add the manual page. Safe to run again.",
         "ethotype setup")
 
     listing = add("list", "Find catalogs, fetched copies and local names",
@@ -126,17 +125,15 @@ def make_parser():
     kind.add_argument("--predicate", action="store_true", help="Portable expression table")
 
     check = add("check", "Verify a property against contract bytecode",
-                "Check a deployment on Ethereum mainnet or supply runtime hex. Set ETH_RPC_URL to use your own "
-                "RPC endpoint or another chain. Proofs are found through the catalog. Set ETHOTYPE_INDEXES to "
-                "search your own list of index CIDs or IPNS names first. "
-                "Use a built or fetched rule with local files to "
-                "check offline. State-dependent rules require a deployment. " + EXITS,
-                "ethotype check size-limit --runtime runtime.hex --proof runtime.pcc\n"
-                "ethotype check winterlock.app/right-to-exit --runtime wallet.hex --json\n"
+                "Check a contract on Ethereum mainnet or a file with its runtime bytecode. Proofs in this directory "
+                "are tried first, then those that the catalog's proof indexes list. Set ETHOTYPE_INDEXES to "
+                "search your own list of index CIDs or IPNS names before them. Set ETH_RPC_URL to use your own "
+                "RPC endpoint or another chain. Rules that read storage need an address. " + EXITS,
+                "ethotype check size-limit runtime.hex\n"
+                "ethotype check winterlock.app/right-to-exit wallet.hex --json\n"
                 "rule=winterlock.app/safe-implementation\n"
                 'ethotype check "$rule" "$address" --input implementation="$expected"',
-                usage=["PROPERTY ADDRESS [OPTIONS] [--json]",
-                       "PROPERTY --runtime FILE [OPTIONS] [--json]",
+                usage=["PROPERTY TARGET [OPTIONS] [--json]",
                        "PROPERTY ADDRESS --also ADDRESS [OPTIONS]",
                        "CATALOG TARGET [--input NAME=VALUE]..."])
     targets = check.add_mutually_exclusive_group()
@@ -144,10 +141,10 @@ def make_parser():
     targets.add_argument("--catalog", metavar="CID", help="Check every rule in a fixed catalog")
     check.add_argument("inputs", nargs="*", help=argparse.SUPPRESS)
     check.description += ("\n\nPROPERTY is DOMAIN/NAME, CATALOG_CID/NAME, a CID or a local name."
-                          "\nTARGET is a 0x address or --runtime FILE. OPTIONS are --input and"
+                          "\nTARGET is an address or a runtime file. OPTIONS are --input and"
                           "\n--proof. CATALOG is DOMAIN, --local or --catalog CID.")
-    check.add_argument("--runtime", type=Path, metavar="FILE", help="Deployed runtime hex, 1 to 24576 bytes")
-    check.add_argument("--proof", metavar="CID_OR_FILE", help="One property only. Use a proof CID or local .pcc file")
+    check.add_argument("--runtime", type=Path, help=argparse.SUPPRESS)  # The way to name a file in 0.1.0.
+    check.add_argument("--proof", metavar="CID_OR_FILE", help="Use only this proof, for one property")
     check.add_argument("--json", action="store_true", help="Write one JSON verdict to stdout for one property and one target")
     check.add_argument("--input", action="append", default=[], metavar="NAME=VALUE",
                        help="Public input in decimal or 0x hex. Repeat for distinct names")
@@ -160,7 +157,7 @@ def make_parser():
                "its CID. Keep this CID in trusted wallet configuration for ethotype evaluate.",
                "ethotype prepare sole-signer account.hex --proof account.pcc --out guard.json")
     prep.add_argument("property", metavar="PROPERTY", help=PROPERTY)
-    prep.add_argument("runtime", type=Path, metavar="RUNTIME", help="File containing deployed runtime hex")
+    prep.add_argument("runtime", type=Path, metavar="RUNTIME", help="File with deployed runtime hex")
     prep.add_argument("--proof", metavar="CID_OR_FILE", help="Proof CID or file. Default searches proof indexes")
     prep.add_argument("--out", type=Path, required=True, metavar="FILE", help="New predicate file")
 
@@ -171,13 +168,13 @@ def make_parser():
                    'ethotype evaluate rule.json code.hex --expect "$pin" --input storage:0=42',
                    usage=["FILE RUNTIME --expect CID --input SOURCE=VALUE ..."])
     evaluate.add_argument("file", type=Path, metavar="FILE", help="Prepared JSON predicate")
-    evaluate.add_argument("runtime", type=Path, metavar="RUNTIME", help="File containing deployed runtime hex")
+    evaluate.add_argument("runtime", type=Path, metavar="RUNTIME", help="File with deployed runtime hex")
     evaluate.add_argument("--expect", required=True, metavar="CID", help="Trusted prepared predicate CID")
     evaluate.add_argument("--input", action="append", required=True, metavar="SOURCE=VALUE",
                           help="Repeat for each input in the file, using decimal or hex")
 
     init = add("init", "Create a local project or a proof index",
-               "In a new directory, create ethotype.toml and SizeLimit.lean. Edit the rule, then run ethotype build. "
+               "In a new directory, create ethotype.toml and SizeLimit.lean. Edit the rule, then run ethotype prove. "
                "With --index instead, generate a secondary key on your own IPFS node, set in IPFS_PATH, and publish "
                "an empty IPNS index. Save its name for future updates and share it with readers.",
                'ethotype init\nindex=$(ethotype init --index)\nexport ETHOTYPE_PUBLISH_INDEX="$index"\nexport ETHOTYPE_INDEXES="$index"')
@@ -185,24 +182,24 @@ def make_parser():
 
     add("build", "Compile local rules and compute their CIDs",
         "Read ethotype.toml and compile its trusted Lean sources offline. Each exported definition "
-        "must match its filename. Write .ethotype-build.json and print the catalog CID. "
+        "must match its filename. Write .ethotype-build.json and print the catalog CID. Other commands "
+        "do this by themselves if a rule changed. Run it to review the rules before you publish them. "
         "Nothing is published. Only compile code you trust.",
         "ethotype init\nethotype build\nethotype list\nethotype id size-limit")
 
-    prove = add("prove", "Create and check a local proof or refutation",
-                "Use a published, built or fetched rule and runtime hex. Review the starter before "
-                "compiling it. Lean can run code. CHECKED means the certificate is valid. "
-                "Run ethotype check to get the verdict. Nothing is published. See ethotype help tutorial.",
-                "ethotype prove size-limit runtime.hex --init Proof.lean\n"
-                "ethotype prove size-limit runtime.hex --lean Proof.lean\n"
-                "ethotype check size-limit --runtime runtime.hex --proof runtime.pcc",
-                usage=["PROPERTY RUNTIME --init FILE.lean", "PROPERTY RUNTIME --lean FILE.lean [--out FILE]"])
+    prove = add("prove", "Prove or refute a rule for your contract",
+                "Compile a Lean proof and keep it in this directory, where ethotype check finds it. "
+                "For the rule size-limit the proof is SizeLimit.proof.lean. If there is none, create one that lets "
+                "Lean compute the answer. Edit it if a rule needs more. CHECKED means the proof is valid, also if "
+                "it refutes the rule. Nothing is published. Lean can run code. Use only files that you trust.",
+                "ethotype prove size-limit runtime.hex\n"
+                "ethotype check size-limit runtime.hex\n"
+                "ethotype prove winterlock.app/right-to-exit wallet.hex --lean Exit.lean",
+                usage=["PROPERTY RUNTIME [--lean FILE.lean] [--out FILE]"])
     prove.add_argument("property", metavar="PROPERTY", help=PROPERTY)
-    prove.add_argument("runtime", type=Path, metavar="RUNTIME", help="File containing deployed runtime hex")
-    action = prove.add_mutually_exclusive_group(required=True)
-    action.add_argument("--init", type=Path, metavar="FILE.lean", help="Create a proof template")
-    action.add_argument("--lean", type=Path, metavar="FILE.lean", help="Compile a trusted proof or refutation")
-    prove.add_argument("--out", type=Path, metavar="FILE", help="New proof file (default replaces the runtime extension with .pcc)")
+    prove.add_argument("runtime", type=Path, metavar="RUNTIME", help="File with deployed runtime hex")
+    prove.add_argument("--lean", type=Path, metavar="FILE.lean", help="Compile this proof instead")
+    prove.add_argument("--out", type=Path, metavar="FILE", help="New proof file (default RUNTIME.NAME.pcc here)")
 
     env = add("env", "Run Lean with the models",
               "Run one trusted local Lean file offline with the pinned toolchain and "
@@ -259,7 +256,7 @@ def make_parser():
                 "from ethotype init --index. For a local certificate use ethotype prove. " + PUBLISHER,
                 "ethotype publish proof size-limit runtime.hex --lean Proof.lean", parent=kinds)
     proof.add_argument("property", metavar="PROPERTY", help=PROPERTY)
-    proof.add_argument("runtime", type=Path, metavar="RUNTIME", help="File containing deployed runtime hex")
+    proof.add_argument("runtime", type=Path, metavar="RUNTIME", help="File with deployed runtime hex")
     proof.add_argument("--lean", metavar="FILE.lean", type=Path, required=True, help="Trusted Lean source")
     proof.add_argument("--using", nargs="+", metavar="INDEX:PROPERTY", help="Premises in theorem order. "
                        "0 selects the target and 1 to 8 select declared code inputs")

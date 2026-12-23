@@ -242,16 +242,16 @@ def trial():
             "[importlib.import_module('.'.join(f.relative_to(root).with_suffix('').parts)) "
             "for f in root.glob('ethotype/*.py') if f.stem != '__main__']; 'a'.encode('idna'); print('all loaded')",
             str(home / "npm/lib/node_modules/ethotype/lib"))
-        run(0, "Ethotype is ready", "ethotype", "setup")
+        # The first check installs Lean by itself.
         for name, status, verdict in (("ImmediateExit", 0, "PASS"), ("VendorVeto", 1, "FAIL"), ("Backdoor", 2, "UNKNOWN")):
             run(status, f"\n{verdict} ", "ethotype", "check", "winterlock.app/right-to-exit",
-                "--runtime", str(ROOT / f"tests/contracts/runtime/{name}.hex"))
-        (home / "work/runtime.hex").write_text("0x00")
+                str(ROOT / f"tests/contracts/runtime/{name}.hex"))
+        run(0, "Ethotype is ready", "ethotype", "setup")
         run(0, "Created ethotype.toml", "ethotype", "init")
-        run(0, "size-limit bafy", "ethotype", "build")
-        run(0, "Created Proof.lean", "ethotype", "prove", "size-limit", "runtime.hex", "--init", "Proof.lean")
-        run(0, "CHECKED", "ethotype", "prove", "size-limit", "runtime.hex", "--lean", "Proof.lean")
-        run(0, "\nPASS ", "ethotype", "check", "size-limit", "--runtime", "runtime.hex", "--proof", "runtime.pcc")
+        for name, code, status, verdict in (("short", "0x00", 0, "PASS"), ("long", "5b" * 600, 1, "FAIL")):
+            (home / f"work/{name}.hex").write_text(code)
+            run(0, "CHECKED", "ethotype", "prove", "size-limit", f"{name}.hex")
+            run(status, f"\n{verdict} ", "ethotype", "check", "size-limit", f"{name}.hex")
 
 
 def tested():

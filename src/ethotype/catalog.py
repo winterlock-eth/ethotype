@@ -16,7 +16,9 @@ LIMIT = 32768
 LOCAL_LIMIT = 256 * 1024  # Also allow tracked domains and comments in local TOML.
 FILE = Path("ethotype.toml")
 FORMAT = "pcc-catalog-v1"
-TEXT = {"summary": 160, "details": 1200}  # What the publisher says about a rule, in characters.
+# What the publisher says about a rule, in characters. The summary is a question that PASS answers with yes.
+# FAIL proves the opposite of the rule, and "fail" says what that means. It must be true each time.
+TEXT = {"summary": 160, "fail": 160, "details": 1200}
 MAX_INDEXES = 4
 
 
@@ -46,7 +48,7 @@ def validate(entries):
 @dataclass(frozen=True)
 class Catalog:
     entries: dict  # Name to property CID.
-    notes: dict = field(default_factory=dict)  # Name to the publisher's summary and details. Nobody verifies them.
+    notes: dict = field(default_factory=dict)  # Name to the publisher's texts. Nobody verifies them.
     indexes: tuple = ()  # Proof indexes. Hints as well, because Lean checks every proof.
 
     def __post_init__(self):
@@ -55,7 +57,7 @@ class Catalog:
             raise ValueError("Descriptions must belong to a rule in the catalog")
         for label, note in self.notes.items():
             if not isinstance(note, dict) or not note or not note.keys() <= TEXT.keys():
-                raise ValueError(f"Describe {label} with summary and details")
+                raise ValueError(f"Describe {label} with summary, fail and details")
             for name, text in note.items():
                 # Line breaks and terminal control characters could imitate other output.
                 if not isinstance(text, str) or not text.isprintable() or not 1 <= len(text) <= TEXT[name]:
@@ -168,7 +170,7 @@ def parse(text):
     for label, value in table(text).items():
         if isinstance(value, dict):
             if "cid" not in value or not value.keys() <= {"cid", "source", *TEXT}:
-                raise ValueError(f"Expected cid, and optionally source, summary and details for {label}")
+                raise ValueError(f"Expected cid, and optionally source, summary, fail and details for {label}")
             if "source" in value:
                 if not isinstance(value["source"], str):
                     raise ValueError(f"Expected a domain as the source of {label}")

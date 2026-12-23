@@ -59,7 +59,7 @@ def exercise(wallet, publisher, project, negatives):
         block = rpc(url, "eth_blockNumber")
         missing = cli(client, verifier, "check", prop, address, status=2)
         print(missing)
-        if not missing.startswith(f"UNKNOWN block={block} no valid proof"):
+        if not missing.startswith(f"UNKNOWN block={block} No "):
             raise RuntimeError("Expected no evidence for the new contract")
 
         print(f"$ ethotype publish proof {prop} StrictExit.hex --lean Proof.lean")

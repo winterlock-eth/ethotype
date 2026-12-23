@@ -74,8 +74,7 @@ class Bundle(unittest.TestCase):
                 self.assertEqual(run("id", "right-to-exit").strip(), EXIT_KEY)
                 statement = Path("statement.txt").read_text()
                 self.assertEqual(run("show", "right-to-exit"), statement)
-                self.assertIn("Supply your own", statement)
-                self.assertIn("contains only the rule", statement)
+                self.assertIn("TARGET is a contract address or a file", statement)
                 for action in ("add", "update"):
                     with self.assertRaisesRegex(ValueError, "separate directory"):
                         run(action, ref, "--expect", EXIT_KEY)

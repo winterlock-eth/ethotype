@@ -1,5 +1,6 @@
 """Regression cases for browsing, saving and checking from a fresh directory."""
 from contextlib import chdir, redirect_stderr, redirect_stdout
+from hashlib import sha256
 from io import StringIO
 import json
 import os
@@ -10,11 +11,16 @@ import unittest
 from unittest.mock import patch
 import zlib
 
-from ethotype import cache, catalog, cli, display, identity, ipfs, verifier
+from ethotype import cache, catalog, cli, display, identity, ipfs, proving, verifier
 from ethotype.lean import modules
 
 TERM = b"predicate-v1\nc Demo.Code\nc True\nl 0 1\n"
 KEY = identity.property_id(TERM)
+
+
+class Terminal(StringIO):
+    def isatty(self):
+        return True
 
 
 class Usability(unittest.TestCase):
@@ -24,8 +30,8 @@ class Usability(unittest.TestCase):
         self.enterContext(redirect_stderr(StringIO()))
         self.enterContext(patch.object(ipfs, "_run", side_effect=AssertionError("unexpected IPFS access")))
 
-    def invoke(self, *args):
-        output = StringIO()
+    def invoke(self, *args, output=None):
+        output = output or StringIO()
         with patch("sys.argv", ["ethotype", *args]), redirect_stdout(output):
             status = cli.main()
         return status, output.getvalue()
@@ -42,8 +48,9 @@ class Usability(unittest.TestCase):
                 self.invoke("outdated")
             with self.assertRaisesRegex(ValueError, "ethotype add"):
                 self.invoke("update", "example.org/missing", "--expect", KEY)
-            with self.assertRaisesRegex(ValueError, "Runtime file"):
-                self.invoke("check", "example.org/missing", "--runtime", "absent.hex")
+            for target in ("absent.hex", "0x1234", "."):
+                with self.assertRaisesRegex(ValueError, "neither a contract address nor a file"):
+                    self.invoke("check", "example.org/missing", target)
 
     def test_local_proof_never_triggers_discovery(self):
         Path("one.hex").write_text("0x00")
@@ -82,6 +89,61 @@ class Usability(unittest.TestCase):
         question = display.overview(TERM, "winterlock.app/right-to-exit")
         self.assertNotIn("48 hours", question)
         self.assertIn("ethotype check winterlock.app/right-to-exit", question)
+
+    def test_people_read_an_answer_and_scripts_one_line(self):
+        Path("one.hex").write_text("0x00")
+        Path("proof.pcc").write_bytes(b"example")
+        note = {"summary": "Is it short?", "fail": "It is too long."}
+        for status, text in ((0, "PASS  Yes."), (1, "FAIL  It is too long."),
+                             (2, "UNKNOWN  The supplied proof is not valid for this contract and rule.")):
+            for terminal in (True, False):
+                with self.subTest(status=status, terminal=terminal), patch.object(cli, "local_terms", return_value={"rule": TERM}), \
+                        patch.object(cli.library, "about", return_value=("example.org", note)), \
+                        patch.object(verifier, "verify", return_value=(status,)), \
+                        redirect_stderr(StringIO()) as err:
+                    rc, out = self.invoke("check", "rule", "one.hex", "--proof", "proof.pcc",
+                                          output=Terminal() if terminal else None)
+                self.assertEqual(rc, status)
+                if terminal:
+                    self.assertIn("Is it short?  (example.org)", out)
+                    self.assertIn(f"\n{text}\n", out)
+                    self.assertIn("one.hex", out)
+                    self.assertNotIn("Is it short?", err.getvalue())
+                else:
+                    self.assertEqual(out.count("\n"), 1)
+                    self.assertTrue(out.startswith(text.split()[0] + " source=runtime"), out)
+                    self.assertIn("Is it short?", err.getvalue())
+                    self.assertEqual("It is too long." in err.getvalue(), status == 1)
+
+    def test_a_proof_in_this_directory_comes_first(self):
+        Path("one.hex").write_text("0x00")
+        def proof(code):
+            return zlib.compress(f"proof-v2 PASS {len(code)} {sha256(code).hexdigest()}\nc True\n".encode())
+        fits, other = proof(b"\0"), proof(b"\1")
+        for name, block in {"a.rule.pcc": fits, "b.rule.pcc": other, "c.sibling.pcc": fits, "d.rule.pcc": b"junk",
+                            "one.pcc": fits, "e.rule.txt": fits}.items():
+            Path(name).write_bytes(block)
+        Path("link.rule.pcc").symlink_to("a.rule.pcc")
+        self.assertEqual([str(path) for path, _ in proving.saved("example.org/rule", b"\0")], ["a.rule.pcc", "one.pcc"])
+        with patch.object(cli, "local_terms", return_value={"rule": TERM}), patch.object(cli.toolchain, "require"), \
+                patch.object(cli.resolver, "_offers", side_effect=AssertionError("unexpected discovery")), \
+                patch.object(verifier, "verify", return_value=(0,)) as verify:
+            self.assertEqual(self.invoke("check", "rule", "one.hex")[0], 0)
+            verify.assert_called_once_with(KEY, (b"\0",), ((),), (verifier.Claim((0,), TERM, fits),))
+        # An invalid one decides nothing. Published proofs are still tried, and a missing one is no FAIL.
+        with patch.object(cli, "local_terms", return_value={"rule": TERM}), patch.object(cli.toolchain, "require"), \
+                patch.object(cli.resolver, "_offers", return_value=iter(())) as offers, \
+                patch.object(verifier, "verify", return_value=(2,)) as verify:
+            rc, out = self.invoke("check", "rule", "one.hex")
+            self.assertEqual((rc, verify.call_count, offers.call_count), (2, 2, 1))
+            self.assertIn("Lean refused", out)
+            for path in Path(".").glob("*.pcc"):
+                path.unlink()
+            offers.return_value = iter(())
+            rc, out = self.invoke("check", "rule", "one.hex")
+            self.assertEqual(rc, 2)
+            self.assertIn("No published proof found for this contract and rule. To prove it yourself, "
+                          "run ethotype prove rule one.hex", out)
 
     def test_only_installed_modules_are_reused(self):
         cache = self.home / "cache"

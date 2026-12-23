@@ -269,7 +269,7 @@ class Catalog(unittest.TestCase):
                 self.assertEqual(cli.check_all(DOMAIN, "0x00"), other)
                 deployed.assert_called_once()
                 self.assertEqual(verify.call_count, 2)
-                verify.assert_called_with(NEXT, deployed.return_value, None, used=set())
+                verify.assert_called_with(NEXT, deployed.return_value, None, used=set(), ref="b")
 
     def test_publish_retains_and_omits_sources(self):
         with patch.object(ipfs, "put", side_effect=ipfs.cid) as put, redirect_stderr(StringIO()), \
@@ -290,7 +290,7 @@ class Catalog(unittest.TestCase):
         proof = ipfs.cid(b"proof")
         with patch.object(cli, "check", return_value=0) as check, \
                 patch.object(cli, "check_all", return_value=0) as check_all:
-            for args in [(CID,), (CID, address, "--runtime", str(path)),
+            for args in [(CID,), (CID, address, str(path)), (CID, address, "--runtime", str(path)),
                          ("--local", address, "--proof", proof), (DOMAIN, address, "--proof", proof),
                          ("--catalog", SNAPSHOT, "--runtime", str(path), "--proof", proof),
                          (CID, address, "--proof", CID), ("--catalog", CID, address)]:
@@ -299,9 +299,9 @@ class Catalog(unittest.TestCase):
                 self.assertEqual(exc.exception.code, 64)
             check.assert_not_called()
             check_all.assert_not_called()
-            for opts, target in [((address,), address), (("--runtime", str(path)), path)]:
+            for opts, target in [((address,), address), ((str(path),), path), (("--runtime", str(path)), path)]:
                 self.assertEqual(run(CID, *opts, "--proof", proof), 0)
-                check.assert_called_with(CID, target, proof, {}, local=None, json_output=False)
+                check.assert_called_with(CID, target, proof, {}, local=None, json_output=False, ref=CID)
                 for args, source in [(("--local",), None), ((DOMAIN,), DOMAIN),
                                      (("--catalog", SNAPSHOT), SNAPSHOT)]:
                     self.assertEqual(run(*args, *opts), 0)

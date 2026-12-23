@@ -86,8 +86,8 @@ Run `./tools/examples graph` to see the same six claims checked in a [separate i
 A companion app can obtain the runtime independently and supply a hex file, optionally prefixed with `0x`. The portable verifier accepts 1–24,576 bytes and preserves leading zeroes.
 
 ```sh
-ethotype check "$property" --runtime runtime.hex
-ethotype check "$property" --runtime runtime.hex --proof "$proof_cid"
+ethotype check "$property" runtime.hex
+ethotype check "$property" runtime.hex --proof "$proof_cid"
 ```
 
 With a property CID these checks need only IPFS and the installed verifier. A result marked `source=runtime` applies to the supplied bytes. The caller must establish which contract or deployment those bytes belong to. A rule using the exit interpreter still assumes its EVM semantics.
@@ -120,7 +120,7 @@ ethotype publish proof "$property" runtime.hex --lean Proof.lean
 
 # Reader, using the public name or a fixed snapshot CID
 export ETHOTYPE_INDEXES="$index"
-ethotype check "$property" --runtime runtime.hex
+ethotype check "$property" runtime.hex
 ```
 
 Better, name the index in your [catalog](catalogs.md#describe-the-rules-and-point-to-the-proofs). Whoever checks a rule through the catalog then needs no setting. Ethotype searches the indexes in `ETHOTYPE_INDEXES` first, up to 32 sources separated by commas, then those of the catalog in use. Without the setting it also searches the [Winterlock snapshot](#mirror-the-winterlock-examples) and the indexes of every catalog it has read. This includes the indexes for any premises of a linked proof. Pinning a proof alone does not advertise it to all readers. A check with no verified answer returns UNKNOWN.

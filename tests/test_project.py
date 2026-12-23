@@ -75,7 +75,7 @@ class Project(unittest.TestCase):
             progress = StringIO()
 
             def render(mode, rule):
-                self.assertIn("rendering Lean", progress.getvalue())
+                self.assertIn("with Lean", progress.getvalue())
                 self.assertIn("ethotype check size-limit", out.getvalue())
                 return "fun _ => True"
 

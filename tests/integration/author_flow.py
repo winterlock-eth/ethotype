@@ -55,7 +55,7 @@ def run_flow():
 
         ref, prop = publish(512)
         missing = lab.wallet("check", ref, addr, status=2)
-        assert missing.startswith(f"UNKNOWN block={block} no valid proof")
+        assert missing.startswith(f"UNKNOWN block={block} No ")
         print("Before publication:", missing)
 
         source = Path(lab.developer["HOME"]) / "Proof.lean"
@@ -89,7 +89,7 @@ def run_flow():
         with patch.dict(os.environ, lab.client, clear=True):
             assert proof in ipfs.discover(other, digest)
         refused = lab.wallet("check", other_ref, addr, status=2)
-        assert refused.startswith(f"UNKNOWN block={block} no valid proof")
+        assert refused.startswith(f"UNKNOWN block={block} No ")
         print("Replayed against code.size < 1:", refused)
 
 

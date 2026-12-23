@@ -11,8 +11,15 @@ import tomllib
 import zlib
 
 from . import catalog, inputs as arguments, ipfs, library, models, property_dag
+from .display import progress
 
 BUILD = Path(".ethotype-build.json")
+
+
+class Outdated(ValueError):
+    """There is no build of the current sources."""
+
+
 STARTER = """import Bytecode
 
 -- Example only. Replace this with the condition your application needs.
@@ -31,7 +38,8 @@ def init():
     for path, text in files.items():
         with path.open("x", encoding="utf-8") as f:
             f.write(text)
-    print("Created ethotype.toml and SizeLimit.lean. Edit the rule, then run ethotype build.")
+    print("Created ethotype.toml and SizeLimit.lean, a first rule called size-limit. Edit it as you like.\n"
+          "Then prove it for a contract with ethotype prove size-limit RUNTIME.hex")
 
 
 def _source(filename, purpose):
@@ -62,7 +70,7 @@ def inputs():
     for label, spec in entries.items():
         if isinstance(spec, dict):
             if "file" not in spec or not spec.keys() <= {"file", "inputs", *catalog.TEXT}:
-                raise ValueError(f"{label} needs file, and optionally inputs, summary and details")
+                raise ValueError(f"{label} needs file, and optionally inputs, summary, fail and details")
             filename, names = spec["file"], spec.get("inputs", [])
             arguments.header(names)
         else:
@@ -74,16 +82,18 @@ def inputs():
     return files
 
 
-def _export(*args):
-    return subprocess.run([sys.executable, "-IB", property_dag.ROOT / "lean/export", *args], stdout=sys.stderr, timeout=360)
+def _export(source, quiet, *args):
+    """Compile trusted code. In quiet mode, show the output only if it fails."""
+    result = subprocess.run([sys.executable, "-IB", property_dag.ROOT / "lean/export", *args], timeout=360,
+                            stdout=subprocess.PIPE if quiet else sys.stderr, stderr=subprocess.STDOUT if quiet else None)
+    if result.returncode:
+        raise ValueError(f"Rejected {source}\n{(result.stdout or b'').decode(errors='replace').strip()}".rstrip())
 
 
-def _define(own, work):
+def _define(own, work, quiet):
     """Compile the author's model into one block."""
-    print(f"Exporting the definitions in {own}…", file=sys.stderr, flush=True)
     target = work / "definitions.ndjson"
-    if _export("--define", own.absolute(), target).returncode:
-        raise ValueError(f"Rejected {own}")
+    _export(own, quiet, "--define", own.absolute(), target)
     block = zlib.compress(target.read_bytes(), level=9)
     if len(block) > ipfs.MAX_BLOCK:
         raise ValueError(f"The definitions in {own} exceed 1 MiB compressed")
@@ -105,7 +115,7 @@ def snapshot(terms):
     return ipfs.cid(described(terms).raw())
 
 
-def build():
+def build(quiet=False):
     property_dag.check_installation()
     sources = inputs()
     if BUILD.is_symlink():
@@ -117,14 +127,13 @@ def build():
     terms, own = {}, model()
     with tempfile.TemporaryDirectory() as work:
         work = Path(work).resolve()
-        block = _define(own, work) if own else None
+        block = _define(own, work, quiet) if own else None
         extra = ["--model", own.absolute(), work / "definitions.ndjson"] if own else []
         for i, (name, (filename, _, *names)) in enumerate(sorted(sources.items())):
             if own and name == own.name:
                 continue
             target = work / f"{i}.expr"
-            if _export(*extra, "--author", Path(filename).absolute(), target, *names).returncode:
-                raise ValueError(f"Rejected {filename}")
+            _export(filename, quiet, *extra, "--author", Path(filename).absolute(), target, *names)
             data = target.read_bytes()
             if Path(f"{target}.model").exists():
                 data = models.pin(data, (block,))
@@ -132,7 +141,8 @@ def build():
                 raise ValueError("Unexpected predicate input declarations")
             raw = property_dag.predicate(data)
             terms[name] = data
-            print(f"{name} {ipfs.cid(raw, ipfs.DAG)} ({len(raw)} + {len(data)} bytes)", file=sys.stderr)
+            if not quiet:
+                print(f"{name} {ipfs.cid(raw, ipfs.DAG)} ({len(raw)} + {len(data)} bytes)", file=sys.stderr)
     if inputs() != sources:
         raise ValueError("Project changed while building. Run ethotype build again")
     key = snapshot(terms)
@@ -154,13 +164,13 @@ def build():
 def read():
     property_dag.check_installation()
     if not BUILD.is_file() or BUILD.is_symlink():
-        raise ValueError("Run ethotype build in the trusted author project first")
+        raise Outdated("The rules in this directory are not compiled yet. Run ethotype build if you trust them")
     sources = inputs()
     if BUILD.stat().st_size > len(sources) * (2 * property_dag.MAX_EXPR + 1024) + 2 * ipfs.MAX_BLOCK:
         raise ValueError("Oversized build artifact")
     obj = json.loads(BUILD.read_bytes())
     if not isinstance(obj, dict) or obj.get("inputs") != sources:
-        raise ValueError("Project changed. Run ethotype build again")
+        raise Outdated("Project changed. Run ethotype build again")
     data = obj.get("terms")
     own = model()
     if (not isinstance(data, dict) or data.keys() != sources.keys() - ({own.name} if own else set())
@@ -174,8 +184,19 @@ def read():
         if arguments.names(term) != tuple(sources[name][2:]):
             raise ValueError("Inconsistent predicate inputs. Run ethotype build again")
     if obj.get("catalog") != snapshot(terms):
-        raise ValueError("Project changed. Run ethotype build again")
+        raise Outdated("Project changed. Run ethotype build again")
     return terms
+
+
+def current(require):
+    """The rules as they are now. Compiles them if they changed, like any build tool does."""
+    try:
+        return read()
+    except Outdated:
+        require()
+        progress("Building the rules in ethotype.toml…")
+        build(quiet=True)
+        return read()
 
 
 def authored():

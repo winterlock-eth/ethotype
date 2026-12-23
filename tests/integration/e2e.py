@@ -66,7 +66,7 @@ def exercise(wallet_dir, hours):
         missing = cli(dict(lab.community, ETH_RPC_URL=lab.url), PUBLISHER, "check", prop,
                       lab.addresses["ImmediateExit"], status=2)
         print(f"Before publication: {missing}", flush=True)
-        if not missing.startswith(f"UNKNOWN block={block} no valid proof"):
+        if not missing.startswith(f"UNKNOWN block={block} No "):
             raise RuntimeError("expected missing evidence for the known runtime")
 
         published = {}
@@ -91,7 +91,7 @@ def exercise(wallet_dir, hours):
             if name in published:
                 digest = runtime_digest(lab.build / f"{name}.hex")
                 expect_proof(result, ("PASS", "FAIL")[status], block, published[name], digest, url=lab.url)
-            elif not result.startswith(f"UNKNOWN block={block} no valid proof"):
+            elif not result.startswith(f"UNKNOWN block={block} No "):
                 raise RuntimeError(f"unexpected verdict for {name}: {result}")
             print(f"{name}: {received(lab.client) - before} new Bitswap bytes")
         if not received(lab.client):

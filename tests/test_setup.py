@@ -50,7 +50,7 @@ class Setup(unittest.TestCase):
             (self.bin / name).chmod(0o755)
 
     def run_cli(self, *args, archive=("", "", ""), **env):
-        command = [sys.executable, "-ISB", "-c", PATCHED, identity.ROOT.parent, json.dumps(archive)] if args == ("setup",) else [CLI]
+        command = [sys.executable, "-ISB", "-c", PATCHED, identity.ROOT.parent, json.dumps(archive)]
         return subprocess.run([*command, *args], cwd=self.home, env=self.env | env, capture_output=True, text=True, timeout=60)
 
     UNUSED = ("bin/lake", "bin/clang", "lib/libLLVM.so.23.1", "lib/lean/libLean.a", "lib/lean/Init/Core.ilean",
@@ -126,12 +126,20 @@ class Setup(unittest.TestCase):
         result = self.run_cli("setup")
         self.assertEqual((result.returncode, result.stdout), (2, ""))
         self.assertIn("https://lean-lang.org/install/", result.stderr)
-        # An Elan proxy would download a toolchain in the middle of a check. Stop before that.
-        self.standins()
+
+    def test_the_first_command_that_needs_lean_installs_it(self):
         self.assertEqual(self.run_cli("init").returncode, 0)
-        result = self.run_cli("build")
+        self.assertEqual(self.run_cli("list", "--all").returncode, 0)
+        result = self.run_cli("prove", "size-limit", "absent.hex")
         self.assertEqual(result.returncode, 2)
-        self.assertIn("Run ethotype setup", result.stderr)
+        self.assertIn("https://lean-lang.org/install/", result.stderr)
+        self.standins()
+        self.assertFalse(self.elan.exists())
+        first = self.run_cli("build")
+        self.assertIn("Installing it once", first.stderr)
+        self.assertTrue((self.elan / "bin/lean").exists())
+        self.assertTrue(self.page.exists())
+        self.assertNotIn("Installing it once", self.run_cli("build").stderr)
 
     def test_keeps_an_unrelated_manual(self):
         self.standins()
