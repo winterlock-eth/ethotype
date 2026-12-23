@@ -2,6 +2,14 @@ import Predicate
 import Lean.PrettyPrinter
 open Lean PCC
 
+-- Importing the model a second time would cost more than checking most proofs.
+-- `check` lets Lean import it once, before this module, and keeps the result here.
+initialize imported : IO.Ref (Option Environment) ← IO.mkRef none
+
+elab "keepImports%" : term => do
+  imported.set (← getEnv).importEnv?
+  return mkConst ``Unit.unit
+
 private def codeTerm (code : Demo.Code) :=
   mkApp2 (mkConst `Demo.Code.mk) (mkRawNatLit code.size) (mkRawNatLit code.bytes)
 
@@ -57,11 +65,10 @@ private def evaluateInputs (base : Kernel.Environment) (evaluator : Expr) (count
       return label
   throw <| IO.userError "evaluator did not reduce to a Boolean"
 
-private def verify (model : Name) (args : List String) : IO Unit := do
+private def verify (base : Kernel.Environment) (args : List String) : IO Unit := do
   let action :: predicate :: runtime :: digest :: path :: values := args
     | throw <| IO.userError "expected predicate, runtime, digest, proof and inputs"
   unless action == "verify" || action == "validate" || action == "prepare" do throw <| IO.userError "invalid operation"
-  let base := (← importModules #[{module := model}] {}).toKernelEnv
   let (rule, inputs) ← readPredicate base predicate
   if inputs.codes > 0 then throw <| IO.userError "code:SLOT requires link verification"
   let code ← readRuntime runtime
@@ -209,9 +216,8 @@ private def checkGraph (base : Kernel.Environment) (file : String → String) : 
       pure "PASS"
   IO.println (String.intercalate "\n" answers)
 
-private def verifyLink (dir : String) (validate : Bool) : IO Unit := do
+private def verifyLink (base : Kernel.Environment) (dir : String) (validate : Bool) : IO Unit := do
   let file := fun (name : String) => (System.FilePath.mk dir / name).toString
-  let base := (← importModules #[{module := `Bytecode}] {}).toKernelEnv
   if validate then validateLink base file else checkGraph base file
 
 -- Display only. Expand one application of a definition supplied by the
@@ -232,10 +238,8 @@ private def modelDefinition? (env : Environment) (name : Name) : Option Definiti
   let some (.defnInfo decl) := env.find? name | none
   return decl
 
-unsafe def inspectPredicate (model : Name) (path : String) (requested : Option Name) : IO Unit := do
-  -- Only initialize the installed model for pretty-printing, before reading any data.
-  enableInitializersExecution
-  let env ← importModules #[{module := model}] {} (loadExts := true)
+private def inspectPredicate (env : Environment) (model : Name) (path : String)
+    (requested : Option Name) : IO Unit := do
   let (predicate, _) ← readPredicate env.toKernelEnv path
   let rule := match predicate with
     | .lam _ type body info => Expr.lam `code type body info
@@ -256,17 +260,21 @@ unsafe def inspectPredicate (model : Name) (path : String) (requested : Option N
     throw <| IO.userError "unsafe or oversized display"
   IO.println text
 
-unsafe def main (args : List String) : IO Unit := do
-  initSearchPath (← findSysroot)
+def main (args : List String) : IO Unit := do
   let label :: rest := args | throw <| IO.userError "missing model"
   let model ← match label with
     | "Bytecode" => pure `Bytecode
     | "ExitModel" => pure `ExitModel
     | _ => throw <| IO.userError "unsupported model"
+  let some env ← imported.get | throw <| IO.userError "missing model environment"
+  -- `audit` relies on this. Only the verifier itself may add anything to the model.
+  unless env.header.moduleNames.toList.dropWhile (· != model) == model :: verifierModules do
+    throw <| IO.userError "unexpected modules beside the model"
+  let base := env.toKernelEnv
   match rest with
-  | ["inspect", path] => inspectPredicate model path none
-  | ["inspect", path, name] => inspectPredicate model path (some name.toName)
+  | ["inspect", path] => inspectPredicate env model path none
+  | ["inspect", path, name] => inspectPredicate env model path (some name.toName)
   | ["link-validate", dir] | ["link-check", dir] =>
     unless model == `Bytecode do throw <| IO.userError "link requires Bytecode model"
-    verifyLink dir (rest.head? == some "link-validate")
-  | _ => verify model rest
+    verifyLink base dir (rest.head? == some "link-validate")
+  | _ => verify base rest

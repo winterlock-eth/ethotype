@@ -88,6 +88,15 @@ printf 'predicate-v1\nc Demo.Code\nc True\nl 0 1\n' > base.expr
 printf 'proof-v2 PASS 1 %s\ns 1\nc True.intro\nl 0 1\nc Exit.State\na 2 3\n' "$one" > extra.pcc
 expect UNKNOWN base.expr one.hex extra.pcc
 grep -q 'kernel rejected proof' diagnostic
+# The verifier's own modules share its environment. They are not part of any model.
+for own in Demo.Code PCC.Inputs; do
+    [ "$own" = Demo.Code ] && want=PASS || want=UNKNOWN
+    printf 'proof-v2 PASS 1 %s\ns 1\nc True.intro\nl 0 1\nc %s\na 2 3\n' "$one" "$own" > extra.pcc
+    expect "$want" base.expr one.hex extra.pcc
+    printf 'predicate-v1\nc Demo.Code\ns 1\nc True\nl 1 2\nc %s\na 3 4\nl 0 5\n' "$own" > own.expr
+    expect "$want" own.expr one.hex extra.pcc
+    [ "$want" = PASS ] || grep -q 'constant PCC.Inputs belongs to the verifier' diagnostic
+done
 # A discarded runtime reference must also be rejected in a predicate.
 awk '{ print } NR == 3 { print "r" }' base.expr > bad.expr
 expect UNKNOWN bad.expr one.hex positive.pcc

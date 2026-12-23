@@ -42,7 +42,7 @@ def export(source, output, predicate=None, runtime=None, names=(), components=()
         elan = Path(os.environ.get("ELAN_HOME") or Path.home() / ".elan")
         data = Path(os.environ.get("XDG_DATA_HOME", ""))
         own = (data if data.is_absolute() else Path.home() / ".local/share") / "ethotype" / f"lean-{pin.rpartition(':v')[2]}/bin"
-        env = dict(os.environ, ELAN_TOOLCHAIN=pin, LEAN_PATH=str(work),
+        env = dict(os.environ, ELAN_TOOLCHAIN=pin, LEAN_PATH=str(work), MIMALLOC_ALLOW_THP="0",
                    PATH=f"{elan / 'toolchains' / pin.replace('/', '--').replace(':', '---') / 'bin'}:{own}:{os.environ['PATH']}:{elan / 'bin'}")
         sources = []
         if predicate is None:

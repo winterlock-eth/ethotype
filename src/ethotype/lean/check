@@ -11,6 +11,9 @@ elan="${ELAN_HOME:-$HOME/.elan}"
 case "${XDG_DATA_HOME:-}" in /*) data=$XDG_DATA_HOME ;; *) data="$HOME/.local/share" ;; esac
 PATH="$elan/toolchains/$(printf %s "$ELAN_TOOLCHAIN" | sed 's|/|--|;s|:|---|')/bin:$data/ethotype/lean-${ELAN_TOOLCHAIN##*:v}/bin:$PATH:$elan/bin"
 export PATH
+# Lean asks Linux for huge pages. Once memory is fragmented, the kernel spends
+# seconds of every start looking for them.
+export MIMALLOC_ALLOW_THP=0
 action=${1:-}
 case "$action" in
     link-check|link-validate) [ "$#" -eq 2 ] || exit 2 ;;
@@ -43,8 +46,11 @@ if [ "$action" != link-check ] && [ "$action" != link-validate ]; then
 fi
 export LEAN_PATH="$scratch"
 "${ETHOTYPE_PYTHON:-python3}" -IB "$root/modules.py" "$scratch" || exit 2
+# Importing takes longest, so Lean imports the model once, for the compiled verifier
+# and for the kernel. The model must come first. -t0 is the default of importModules.
+printf 'import %s\nimport Verify\nexample := keepImports%%\n' "$model" > "$scratch/Check.lean" || exit 2
 # macOS cannot limit address space. Lean's own -M limit applies everywhere.
-result=$(ulimit -t 35 && { [ "$(uname)" = Darwin ] || ulimit -v 6291456; } && lean -M 3072 -j1 -s 65536 --run "$root/Verify.lean" "$model" "$@") || exit 2
+result=$(ulimit -t 35 && { [ "$(uname)" = Darwin ] || ulimit -v 6291456; } && lean -t0 -M 3072 -j1 -s 65536 --run "$scratch/Check.lean" "$model" "$@") || exit 2
 case "$action:$result" in
     prepare:PROGRAM\ ?*) printf '%s\n' "$result" ;;
     inspect:?*) printf '%s\n' "$result" ;;

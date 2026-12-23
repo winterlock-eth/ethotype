@@ -41,7 +41,7 @@ def run(args) -> int:
     with tempfile.TemporaryDirectory() as tmp:
         work = Path(tmp).resolve()
         env = dict(os.environ, ELAN_TOOLCHAIN=(ROOT / "lean/lean-toolchain").read_text().strip(),
-                   LEAN_PATH=str(work))
+                   LEAN_PATH=str(work), MIMALLOC_ALLOW_THP="0")
         lean = ["lean", "-j1", "-s", "65536"]
         stage(work, env)
         return subprocess.run([*lean, source.resolve()], env=env).returncode

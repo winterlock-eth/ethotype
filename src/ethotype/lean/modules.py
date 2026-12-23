@@ -10,7 +10,7 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parent
 SOURCES = (ROOT / "Bytecode.lean", ROOT / "ExitModel.lean", ROOT / "PccCodec.lean",
-           ROOT / "Predicate.lean")
+           ROOT / "Predicate.lean", ROOT / "Verify.lean")
 FILES = tuple(src.stem + ".olean" for src in SOURCES)
 
 
@@ -24,7 +24,7 @@ def key():
 def compile_into(out, env):
     for src, name in zip(SOURCES, FILES, strict=True):
         subprocess.run(["lean", "-j1", "-s", "65536", "-o", out / name, src],
-                       cwd=src.parent, env=dict(env, LEAN_PATH=str(out)),
+                       cwd=src.parent, env=dict(env, LEAN_PATH=str(out), MIMALLOC_ALLOW_THP="0"),
                        stdout=sys.stderr, check=True)
 
 

@@ -44,10 +44,17 @@ def decode (rows : List String) (runtime : Option Nat := none)
     terms := terms.push term
   return terms
 
+-- The verifier runs in the environment that also holds the model. Its own
+-- modules are not part of any model, so no rule or proof may refer to them.
+def verifierModules : List Name := [`PccCodec, `Predicate, `Verify]
+
 -- Inspect the entire dependency closure, including helper theorem bodies.
 partial def audit (env : Kernel.Environment) (n : Name) : StateT NameSet IO Unit := do
   if (← get).contains n then return
   modify (·.insert n)
+  if let some i := env.const2ModIdx[n]? then
+    if env.header.moduleNames[i.toNat]?.any verifierModules.contains then
+      throw <| IO.userError s!"constant {n} belongs to the verifier"
   let some ci := env.find? n | throw <| IO.userError s!"missing constant {n}"
   if ci.isUnsafe || ci.isPartial then throw <| IO.userError s!"unsafe constant {n}"
   if ci matches .axiomInfo .. then
