@@ -102,7 +102,7 @@ def render():
     paragraph("ETHOTYPE_PUBLISH_INDEX", "Optional secondary IPNS name from ethotype init --index. Each proof "
               "updates this collection. Without it, publish proof creates a one-entry snapshot. "
               "The node's own IPNS name and mutable files stay untouched.")
-    paragraph("ETHOTYPE_DNS_SERVER", "Resolver IP for delv, used instead of any other. By default the system resolver "
+    paragraph("ETHOTYPE_DNS_SERVER", "Resolver IP, used instead of any other. By default the system resolver "
               "comes first, then 1.1.1.1 if the answer has no verifiable DNSSEC data. Signatures are checked "
               "locally. Reading through Kubo turns off 1.1.1.1. A fixed catalog CID bypasses DNS.")
     paragraph("ETH_RPC_URL", "HTTP or HTTPS Ethereum RPC endpoint for deployments.")
@@ -120,7 +120,7 @@ def render():
     paragraph("~/.cache/ethotype-lean", "Compiled installed modules. Proofs and verdicts are checked on each run.")
     lines.extend((".SH EXAMPLES", ".SS Offline proof"))
     literal(commands.TUTORIAL.split("\n\n", 1)[1])
-    lines.extend((".SS Online inspection", "With delv installed, try"))
+    lines.extend((".SS Online inspection", "Try"))
     literal("ethotype list winterlock.app\nethotype show winterlock.app/right-to-exit\n"
             "ethotype fetch winterlock.app/right-to-exit\ncd right-to-exit\nethotype show right-to-exit")
     lines.extend((".SS Publish the tutorial project",
@@ -132,7 +132,7 @@ def render():
     lines.extend((".PP", "Replace example.org with a domain you control. Install the printed DNS or ENS "
                   "record separately. Give readers the index name and catalog CID."))
     literal('export ETHOTYPE_INDEXES="$index"\nethotype check "$catalog/size-limit" --runtime runtime.hex')
-    lines.extend((".SH SEE ALSO", ".BR delv (1),", ".BR man (1)"))
+    lines.extend((".SH SEE ALSO", ".BR man (1)"))
     return "\n".join(lines) + "\n"
 
 

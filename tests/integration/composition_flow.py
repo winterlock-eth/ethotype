@@ -11,7 +11,7 @@ import tomllib
 import zlib
 from unittest.mock import patch
 
-from chain import anvil, rpc
+from chain import anvil, receipt_of, rpc
 from flow import PUBLISHER, expect_proof, cli, received, size
 from install_wallet import REPO, ROOT, install, validate
 from local import run, swarm
@@ -35,11 +35,7 @@ def digest(code):
 
 def transact(url, sender, **kwargs):
     tx = {"from": sender, "gas": "0x50000", **kwargs}
-    key = rpc(url, "eth_sendTransaction", tx)
-    receipt = rpc(url, "eth_getTransactionReceipt", key)
-    if not receipt or receipt["status"] != "0x1":
-        raise RuntimeError(f"Anvil transaction failed: {key}")
-    return receipt
+    return receipt_of(url, rpc(url, "eth_sendTransaction", tx))
 
 
 def deploy(url, sender, code, init="", value=0):

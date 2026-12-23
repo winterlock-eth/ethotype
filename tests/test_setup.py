@@ -1,10 +1,15 @@
 """Set up in a disposable home without touching the user's Elan state or manual pages."""
+from hashlib import sha256
+from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+import json
 import os
 from pathlib import Path
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
+from threading import Thread
 import unittest
 
 from ethotype import identity
@@ -15,8 +20,18 @@ STANDIN = {
     "elan": '#!/bin/sh\nset -eu\n[ "$1 $2 $4 $5" = "run --install lean --version" ]\n'
             'bin="$ELAN_HOME/toolchains/$(echo "$3" | sed "s|/|--|;s|:|---|")/bin"\n'
             'mkdir -p "$bin"\ncp "$ELAN_HOME/bin/lean" "$bin/lean"\n',
-    "lean": '#!/bin/sh\nwhile [ "$1" != -o ]; do shift; done\necho compiled > "$2"\n',
+    "lean": '#!/bin/sh\n[ "$1" = --version ] && exit\nwhile [ "$1" != -o ]; do shift; done\necho compiled > "$2"\n',
 }
+# The real command, with other archives than the official ones. No test downloads 600 MB.
+PATCHED = """
+import json, os, sys
+sys.path.insert(0, sys.argv.pop(1))
+from ethotype import cli, toolchain
+toolchain.RELEASE, name, digest = json.loads(sys.argv.pop(1))
+toolchain.ARCHIVES = {(os.uname().sysname, os.uname().machine): (name, digest)} if name else {}
+sys.argv[0] = "ethotype"
+sys.exit(cli.run())
+"""
 
 
 class Setup(unittest.TestCase):
@@ -33,8 +48,47 @@ class Setup(unittest.TestCase):
             (self.bin / name).write_text(script)
             (self.bin / name).chmod(0o755)
 
-    def run_cli(self, *args, **env):
-        return subprocess.run([CLI, *args], cwd=self.home, env=self.env | env, capture_output=True, text=True, timeout=60)
+    def run_cli(self, *args, archive=("", "", ""), **env):
+        command = [sys.executable, "-ISB", "-c", PATCHED, identity.ROOT.parent, json.dumps(archive)] if args == ("setup",) else [CLI]
+        return subprocess.run([*command, *args], cwd=self.home, env=self.env | env, capture_output=True, text=True, timeout=60)
+
+    def release(self):
+        """A small Lean release on a local server. Returns its address, name and checksum."""
+        served = self.home / "served"
+        (served / "lean-x/bin").mkdir(parents=True)
+        (served / "lean-x/bin/lean").write_text(STANDIN["lean"])
+        (served / "lean-x/bin/lean").chmod(0o755)
+        with tarfile.open(served / "lean.tar.zst", "w:zst") as tar:
+            tar.add(served / "lean-x", "lean-x")
+
+        class Quiet(SimpleHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), lambda *args: Quiet(*args, directory=str(served)))
+        Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        digest = sha256((served / "lean.tar.zst").read_bytes()).hexdigest()
+        return f"http://127.0.0.1:{server.server_port}/", "lean.tar.zst", digest
+
+    @unittest.skipIf(sys.version_info < (3, 14), "this Python cannot unpack the official archive")
+    def test_installs_the_checked_release_without_elan(self):
+        address, name, digest = self.release()
+        toolchains = self.bin.parent / "toolchains"
+        for wrong in ((address, name, "0" * 64), (address, "missing", digest)):
+            result = self.run_cli("setup", archive=wrong)
+            self.assertEqual((result.returncode, result.stdout), (2, ""), result.stderr)
+            self.assertEqual([p.name for p in self.bin.parent.iterdir()], ["bin"])
+        self.assertIn("404", result.stderr)
+        # An existing Elan is not asked. It would not compare the checksum.
+        (self.bin / "elan").write_text("#!/bin/sh\nexit 9\n")
+        (self.bin / "elan").chmod(0o755)
+        for _ in range(2):
+            result = self.run_cli("setup", archive=(address, name, digest))
+            self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual([p.name for p in toolchains.iterdir()], [PIN.replace("/", "--").replace(":", "---")])
+        self.assertEqual(sorted(p.name for p in self.bin.parent.iterdir()), ["bin", "toolchains"])
 
     def test_installs_and_can_run_again(self):
         self.standins()
@@ -80,6 +134,19 @@ class Setup(unittest.TestCase):
             output = subprocess.check_output([sys.executable, "-ISB", "-c", script, identity.ROOT.parent],
                                              env=self.env | env, text=True)
             self.assertEqual(output.strip(), host)
+
+    def test_a_damaged_installation_is_never_a_verdict(self):
+        copy = self.home / "copy/ethotype"
+        shutil.copytree(identity.ROOT, copy, ignore=shutil.ignore_patterns("__pycache__"))
+        for damaged in ("dnssec.py", "lean/lean-toolchain", "cli.py"):
+            (copy / damaged).rename(self.home / "away")
+            result = subprocess.run([copy / "__main__.py", "--version"], env=self.env, capture_output=True, text=True, timeout=60)
+            self.assertEqual((result.returncode, result.stdout), (2, ""), damaged)
+            self.assertIn("ERROR Ethotype could not finish", result.stderr)
+            (self.home / "away").rename(copy / damaged)
+        with open("/dev/full", "w") if os.path.exists("/dev/full") else open(os.devnull, "w") as full:
+            result = subprocess.run([copy / "__main__.py", "help"], env=self.env, stdout=full, stderr=subprocess.PIPE, timeout=60)
+            self.assertEqual(result.returncode, 2 if full.name == "/dev/full" else 0, result.stderr)
 
     def test_another_lean_on_path_never_runs(self):
         self.standins()

@@ -5,7 +5,7 @@ from pathlib import Path
 import re
 import tempfile
 
-from chain import anvil, rpc
+from chain import anvil, receipt_of, rpc
 from flow import expect_proof, cli, publish_example, received, runtime_digest, size
 from install_wallet import install, validate
 from local import HOME, PATH, run, swarm
@@ -38,10 +38,7 @@ def send(url, data, to=None):
     if to:
         tx["to"] = to
     key = rpc(url, "eth_sendTransaction", tx)
-    receipt = rpc(url, "eth_getTransactionReceipt", key)
-    if not receipt or receipt["status"] != "0x1":
-        raise RuntimeError(f"Lean Account transaction failed: {key}")
-    return receipt["contractAddress"]
+    return receipt_of(url, key)["contractAddress"]
 
 
 def cast(*args):

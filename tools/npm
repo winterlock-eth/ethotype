@@ -1,0 +1,280 @@
+#!/usr/bin/env -S python3 -IB
+"""Build, try and publish the npm packages. Only the last command publishes anything.
+
+  tools/npm build            all platforms, into dist/npm
+  tools/npm build linux-x64  selected platforms
+  tools/npm trial            install them into an empty home on this machine and check a contract
+  tools/npm serve PORT       offer dist/npm as a registry on this machine
+  tools/npm publish          upload dist/npm to npm, after npm login. Safe to repeat if it stops halfway
+
+One package carries the launcher and the Python sources. One package per platform carries a
+Python runtime. They share the name ethotype and differ in version, for example
+0.1.0 and 0.1.0-linux-x64, so that one name on npm is enough.
+"""
+from base64 import b64encode
+from hashlib import sha1, sha256, sha512
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import os
+from pathlib import Path
+import platform
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+from threading import Thread
+import time
+import urllib.request
+
+ROOT = Path(__file__).resolve().parents[1]
+OUT = ROOT / "dist/npm"
+PYTHON, BUILD = "3.14.11", "20261215"
+SERIES = "python3.14"
+STANDALONE = "https://github.com/astral-sh/python-build-standalone"
+# npm platform: vendor triple and SHA-256 of its Python archive.
+TARGETS = {
+    "linux-x64": ("x86_64-unknown-linux-gnu", "af8720bd1e0d71d84f3da6cbf0d8ac93fc1bc381e868f173c880a3f134bd0b19"),
+    "linux-arm64": ("aarch64-unknown-linux-gnu", "0d5e1d3b73331d78d11d2d8653f20fb6efb1ac2fac62845cd7fdd87dc2da2758"),
+    "darwin-x64": ("x86_64-apple-darwin", "9e108fdb39f20ebcd1e618c3ece8d34e9b98731429e5f81729c867e94604b191"),
+    "darwin-arm64": ("aarch64-apple-darwin", "31560ea435133f1f81691492e56a84471e618ce242a835eb87e24c79c57c993c"),
+}
+COMMON = {
+    "license": "AGPL-3.0-or-later",
+    "repository": {"type": "git", "url": "git+https://github.com/winterlock-eth/ethotype.git"},
+    "homepage": "https://github.com/winterlock-eth/ethotype#readme",
+}
+
+
+def version():
+    sys.path.insert(0, str(ROOT / "src"))
+    from ethotype import __version__
+    return __version__
+
+
+def download(url, digest):
+    cache = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "ethotype-build"
+    cache.mkdir(parents=True, exist_ok=True)
+    file = cache / digest
+    if not file.exists():
+        print(f"Downloading {url}", flush=True)
+        with tempfile.NamedTemporaryFile(dir=cache, delete=False) as stream:
+            with urllib.request.urlopen(url, timeout=60) as response:
+                shutil.copyfileobj(response, stream)
+        os.replace(stream.name, file)
+    if sha256(file.read_bytes()).hexdigest() != digest:
+        file.unlink()
+        raise SystemExit(f"Unexpected SHA-256 for {url}")
+    return file
+
+
+def unpack(archive, dest):
+    with tarfile.open(archive) as tar:
+        tar.extractall(dest, filter="data")
+
+
+def host_python(work):
+    """The bundled Python for this machine writes the bytecode for every platform."""
+    system = {"Linux": "linux", "Darwin": "darwin"}[platform.system()]
+    target = f"{system}-{'arm64' if platform.machine() in ('arm64', 'aarch64') else 'x64'}"
+    unpack(python_archive(target), work / "host")
+    return work / "host/python/bin" / SERIES
+
+
+def python_archive(target):
+    triple, digest = TARGETS[target]
+    return download(f"{STANDALONE}/releases/download/{BUILD}/cpython-{PYTHON}%2B{BUILD}-{triple}"
+                    "-install_only_stripped.tar.gz", digest)
+
+
+def compiled(python, folder):
+    # Installed files may be read-only, so ship the bytecode. It never looks at timestamps.
+    subprocess.run([python, "-IBm", "compileall", "-q", "--invalidation-mode", "unchecked-hash",
+                    "-s", folder, folder], check=True)
+
+
+def pack(folder, manifest):
+    (folder / "package.json").write_text(json.dumps(manifest | COMMON, indent=2) + "\n")
+    done = subprocess.run(["npm", "pack", "--json", "--ignore-scripts", "--pack-destination", OUT, folder],
+                          check=True, stdout=subprocess.PIPE, cwd=folder)
+    info = json.loads(done.stdout)[0]
+    print(f"{info['filename']}  {info['size'] / 1e6:.1f} MB, {info['unpackedSize'] / 1e6:.0f} MB installed, "
+          f"{info['entryCount']} files", flush=True)
+
+
+def library(source, dest, names):
+    """Copy the named modules and nothing else. Compiled ones carry the platform in their file name."""
+    dynamic = {file.name.partition(".")[0]: file for file in (source / "lib-dynload").iterdir()}
+    (dest / "lib-dynload").mkdir(parents=True)
+    for name in names:
+        path = Path(*name.split("."))
+        for file in (path.with_suffix(".py"), path / "__init__.py"):
+            if (source / file).is_file():
+                (dest / file).parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(source / file, dest / file)
+        if name in dynamic:
+            shutil.copy2(dynamic[name], dest / "lib-dynload")
+
+
+def runtime(target, work, python, release, names):
+    folder = work / target
+    unpack(python_archive(target), folder / "all")
+    source, dest = folder / "all/python", folder / "package"
+    library(source / "lib" / SERIES, dest / "python/lib" / SERIES, names)
+    (dest / "python/bin").mkdir()
+    # npm leaves out symbolic links. This is the real, self-contained program.
+    shutil.copy2(source / "bin" / SERIES, dest / "python/bin" / SERIES)
+    compiled(python, dest / "python/lib" / SERIES)
+    shutil.copytree(ROOT / "npm/licenses", dest / "licenses")
+    shutil.copy2(ROOT / "LICENSE", dest)
+    (dest / "README.md").write_text(
+        f"# Ethotype runtime for {target}\n\nInstalled automatically by "
+        "[ethotype](https://www.npmjs.com/package/ethotype). It contains "
+        f"[CPython {PYTHON}]({STANDALONE}/releases/tag/{BUILD}), reduced to the modules that Ethotype uses. "
+        "See `licenses`.\n")
+    system, _, cpu = target.partition("-")
+    manifest = {"name": "ethotype", "version": f"{release}-{target}",
+                "description": f"Python runtime for ethotype on {target}", "os": [system], "cpu": [cpu]}
+    pack(dest, manifest | ({"libc": ["glibc"]} if system == "linux" else {}))
+
+
+def command(work, python, release):
+    dest = work / "ethotype"
+    (dest / "bin").mkdir(parents=True)
+    shutil.copy2(ROOT / "npm/ethotype.cjs", dest / "bin/ethotype.cjs")
+    (dest / "bin/ethotype.cjs").chmod(0o755)
+    shutil.copytree(ROOT / "src/ethotype", dest / "lib/ethotype", ignore=shutil.ignore_patterns("__pycache__"))
+    compiled(python, dest / "lib/ethotype")
+    for name in ("README.md", "LICENSE"):
+        shutil.copy2(ROOT / name, dest)
+    pack(dest, {
+        "name": "ethotype", "version": release,
+        "description": "Check what a smart contract can do, from its bytecode, with a proof anyone can verify.",
+        "keywords": ["ethereum", "smart-contracts", "formal-verification", "lean", "wallet", "cli"],
+        "bin": {"ethotype": "bin/ethotype.cjs"}, "files": ["bin", "lib"], "engines": {"node": ">=18"},
+        "optionalDependencies": {f"ethotype-{t}": f"npm:ethotype@{release}-{t}" for t in TARGETS}})
+
+
+def build(targets):
+    release = version()
+    OUT.mkdir(parents=True, exist_ok=True)
+    for old in OUT.glob("*.tgz"):
+        old.unlink()
+    with tempfile.TemporaryDirectory() as temp:
+        work = Path(temp).resolve()
+        python = host_python(work)
+        names = subprocess.check_output([python, "-IB", ROOT / "npm/used.py", ROOT / "src"], text=True).split()
+        for target in targets:
+            runtime(target, work, python, release, names)
+        command(work, python, release)
+
+
+def registry(port):
+    versions, files = {}, {}
+    for file in sorted(OUT.glob("*.tgz")):
+        data = file.read_bytes()
+        with tarfile.open(file) as tar:
+            manifest = json.load(tar.extractfile("package/package.json"))
+        files[file.name] = data
+        versions[manifest["version"]] = manifest | {"dist": {
+            "tarball": f"BASE/ethotype/-/{file.name}", "shasum": sha1(data).hexdigest(),
+            "integrity": "sha512-" + b64encode(sha512(data).digest()).decode()}}
+    index = json.dumps({"name": "ethotype", "dist-tags": {"latest": version()}, "versions": versions})
+
+    class Registry(BaseHTTPRequestHandler):
+        def do_GET(self):
+            base = f"http://127.0.0.1:{self.server.server_port}"
+            data = (index.replace("BASE", base).encode() if self.path == "/ethotype"
+                    else files.get(self.path.rpartition("/")[2]))
+            self.send_response(200 if data else 404)
+            self.send_header("Content-Length", str(len(data or b"")))
+            self.end_headers()
+            self.wfile.write(data or b"")
+
+        def log_message(self, *args):
+            pass
+
+    return ThreadingHTTPServer(("127.0.0.1", port), Registry)
+
+
+def serve(port):
+    server = registry(port)
+    print(f"npm install -g ethotype --registry http://127.0.0.1:{port}", flush=True)
+    server.serve_forever()
+
+
+def trial():
+    """What a new user does, with nothing but Node.js and a network. Set ELAN_HOME to reuse a toolchain."""
+    with tempfile.TemporaryDirectory() as temp:
+        home = Path(temp).resolve() / "home"
+        (home / "work").mkdir(parents=True)
+        env = {k: v for k, v in os.environ.items() if k in ("PATH", "ELAN_HOME", "TERM", "LANG", "TMPDIR")}
+        env.update(HOME=str(home), npm_config_prefix=str(home / "npm"), npm_config_cache=str(home / "npm-cache"))
+        env["PATH"] = f"{home / 'npm/bin'}{os.pathsep}{env['PATH']}"
+
+        def run(status, expected, *command):
+            started = time.monotonic()
+            done = subprocess.run(command, env=env, cwd=home / "work", stdin=subprocess.DEVNULL, timeout=1200,
+                                  stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+            ok = done.returncode == status and expected in done.stdout
+            print(f"{'ok    ' if ok else 'FAILED'} {' '.join(command)}  {time.monotonic() - started:.0f}s", flush=True)
+            if not ok:
+                sys.exit(f"Expected status {status} and {expected!r}, got {done.returncode}\n{done.stdout[-4000:]}")
+
+        server = registry(0)
+        Thread(target=server.serve_forever, daemon=True).start()
+        run(0, "added", "npm", "install", "-g", "ethotype", "--no-audit", "--no-fund",
+            "--registry", f"http://127.0.0.1:{server.server_port}")
+        run(0, f"Ethotype {version()}", "ethotype", "--version")
+        run(0, "winterlock.app/right-to-exit", "ethotype", "list", "winterlock.app")
+        # Every module must load from the reduced library, also those that this walk does not touch.
+        [python] = home.glob("npm/lib/node_modules/ethotype/node_modules/*/python/bin/python3*")
+        run(0, "all loaded", str(python), "-IBc", "import importlib, sys; from pathlib import Path; "
+            "root = Path(sys.argv[1]); sys.path.insert(0, str(root)); "
+            "[importlib.import_module('.'.join(f.relative_to(root).with_suffix('').parts)) "
+            "for f in root.glob('ethotype/*.py') if f.stem != '__main__']; 'a'.encode('idna'); print('all loaded')",
+            str(home / "npm/lib/node_modules/ethotype/lib"))
+        run(0, "Ethotype is ready", "ethotype", "setup")
+        for name, status, verdict in (("ImmediateExit", 0, "PASS"), ("VendorVeto", 1, "FAIL"), ("Backdoor", 2, "UNKNOWN")):
+            run(status, f"\n{verdict} ", "ethotype", "check", "winterlock.app/right-to-exit",
+                "--runtime", str(ROOT / f"tests/contracts/runtime/{name}.hex"))
+        (home / "work/runtime.hex").write_text("0x00")
+        run(0, "Created ethotype.toml", "ethotype", "init")
+        run(0, "size-limit bafy", "ethotype", "build")
+        run(0, "Created Proof.lean", "ethotype", "prove", "size-limit", "runtime.hex", "--init", "Proof.lean")
+        run(0, "CHECKED", "ethotype", "prove", "size-limit", "runtime.hex", "--lean", "Proof.lean")
+        run(0, "\nPASS ", "ethotype", "check", "size-limit", "--runtime", "runtime.hex", "--proof", "runtime.pcc")
+
+
+def publish():
+    release = version()
+    if subprocess.check_output(["git", "status", "--porcelain"], cwd=ROOT):
+        sys.exit("Commit or remove local changes first, then build again.")
+    built = {file.name for file in OUT.glob("*.tgz")}
+    # The command comes last, so nobody can install it before its runtimes exist.
+    for suffix, tag in [*((f"-{target}", target) for target in TARGETS), ("", "latest")]:
+        file = f"ethotype-{release}{suffix}.tgz"
+        if file not in built:
+            sys.exit(f"{file} is missing. Run tools/npm build first.")
+    subprocess.run(["npm", "whoami"], check=True)
+    for suffix, tag in [*((f"-{target}", target) for target in TARGETS), ("", "latest")]:
+        spec = f"ethotype@{release}{suffix}"
+        if subprocess.run(["npm", "view", spec, "version"], capture_output=True, text=True).stdout.strip():
+            print(f"{spec} is already published", flush=True)
+            continue
+        subprocess.run(["npm", "publish", OUT / f"ethotype-{release}{suffix}.tgz", "--access", "public", "--tag", tag],
+                       check=True)
+
+
+if __name__ == "__main__":
+    match sys.argv[1:]:
+        case ["build", *targets] if set(targets) <= set(TARGETS):
+            build(targets or TARGETS)
+        case ["trial"]:
+            trial()
+        case ["publish"]:
+            publish()
+        case ["serve", port] if port.isdecimal():
+            serve(int(port))
+        case _:
+            sys.exit(__doc__)

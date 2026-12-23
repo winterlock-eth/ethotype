@@ -5,6 +5,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import traceback
 import zlib
 
 from . import catalog, domains, inputs, ipfs, models, project, property_dag, resolver, verifier
@@ -555,4 +556,9 @@ def run():
             print(canonical(dict(verdict="UNKNOWN", reason=str(err))).decode())
         else:
             print("UNKNOWN" if checking else "ERROR", err, file=sys.stdout if checking else sys.stderr)
+        return 2
+    except Exception:
+        # Python would exit with 1, which means FAIL. A bug is never a verdict.
+        traceback.print_exc()
+        print("ERROR This is a bug in Ethotype. Please report it.", file=sys.stderr)
         return 2

@@ -34,14 +34,18 @@ The files stay in this directory. Nothing is published.
 To share the rule and evidence on IPFS, see ethotype help publish."""
 
 
+# Python 3.14 would colour the help. Keep it the same everywhere.
+PLAIN = {"color": False} if sys.version_info >= (3, 14) else {}
+
+
 class Formatter(argparse.RawDescriptionHelpFormatter):
     def __init__(self, prog):
-        super().__init__(prog, width=70, max_help_position=23)
+        super().__init__(prog, width=70, max_help_position=23, **PLAIN)
 
 
 class Parser(argparse.ArgumentParser):
     def __init__(self, **kwargs):
-        super().__init__(allow_abbrev=False, formatter_class=Formatter, **kwargs)
+        super().__init__(allow_abbrev=False, formatter_class=Formatter, **(kwargs | PLAIN))
 
     def error(self, message):
         self.print_usage(sys.stderr)
@@ -75,7 +79,7 @@ def make_parser():
         return parser
 
     add("setup", "Install Lean and the manual page",
-        "Run once after installing Ethotype. Install the pinned Lean toolchain through Elan, compile the "
+        "Run once after installing Ethotype. Download the pinned Lean toolchain (about 600 MB), compile the "
         "models used by every check and add the manual page. Safe to run again.",
         "ethotype setup")
 

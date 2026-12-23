@@ -6,14 +6,14 @@ Pick a rule, such as "the owner can leave within 48 hours without the vendor". P
 
 ## Install
 
-You need Linux, [uv](https://docs.astral.sh/uv/getting-started/installation/) and [Elan](https://lean-lang.org/install/), the Lean version manager. Looking up rules by domain name also needs `delv`, from the package `bind9-dnsutils` on Ubuntu and Debian.
+You need [Node.js](https://nodejs.org/) 18 or later, on Linux or macOS.
 
 ```sh
-uv tool install git+https://github.com/winterlock-eth/ethotype
+npm install -g ethotype
 ethotype setup
 ```
 
-`setup` installs the pinned Lean toolchain once. [More about installation](docs/install.md)
+`setup` downloads the pinned Lean toolchain once. That is about 600 MB, and 3 GB on disk. [More about installation](https://github.com/winterlock-eth/ethotype/blob/main/docs/install.md)
 
 ## Check a contract
 
@@ -59,6 +59,8 @@ Then [write a proof for a real contract](docs/local-proofs.md), [define your own
 uv run ethotype --version
 tools/test            # unit, Lean and contract tests, in parallel
 tools/test --flows    # also private IPFS and Anvil runs
+tools/npm build       # the npm packages, into dist/npm
+tools/npm trial       # install them from there into an empty home and check a contract
 ```
 
 `src/ethotype/lean` holds the checker and its models. Published property IDs depend on those models, so a changed byte there makes the checker refuse to run.

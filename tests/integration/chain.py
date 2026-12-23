@@ -5,6 +5,7 @@ from pathlib import Path
 import re
 import shutil
 import tempfile
+import time
 from urllib.request import build_opener, ProxyHandler, Request
 
 from local import daemon, run, PATH, HOME
@@ -23,14 +24,22 @@ def rpc(url, method, *params):
     return reply["result"]
 
 
+def receipt_of(url, tx):
+    """Anvil may still be mining when it returns the hash."""
+    deadline = time.monotonic() + 20
+    while not (receipt := rpc(url, "eth_getTransactionReceipt", tx)) and time.monotonic() < deadline:
+        time.sleep(0.05)
+    if not receipt or receipt["status"] != "0x1":
+        raise RuntimeError(f"transaction {tx} failed: {receipt}")
+    return receipt
+
+
 def deploy(url, root, name, *args, source="Exit.sol"):
     artifact = json.loads((root / "out" / source / f"{name}.json").read_text())
     data = artifact["bytecode"]["object"] + "".join(a[2:].zfill(64) for a in args)
     owner = rpc(url, "eth_accounts")[0]
     tx = rpc(url, "eth_sendTransaction", {"from": owner, "data": data, "gas": "0x400000"})
-    receipt = rpc(url, "eth_getTransactionReceipt", tx)
-    if not receipt or receipt["status"] != "0x1":
-        raise RuntimeError(f"could not deploy {name}: {tx}")
+    receipt = receipt_of(url, tx)
     address = receipt["contractAddress"]
     code = rpc(url, "eth_getCode", address, receipt["blockNumber"])
     compiled = artifact["deployedBytecode"]["object"]

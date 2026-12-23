@@ -21,6 +21,8 @@ case "$action" in
 esac
 scratch=$(mktemp -d) || exit 2
 trap 'rm -f "$scratch"/*; rmdir "$scratch"' EXIT
+# A shell may skip the line above when it is interrupted.
+trap 'exit 2' HUP INT TERM
 predicate="$scratch/predicate.expr"
 if [ "$action" = link-check ] || [ "$action" = link-validate ]; then
     # Internal work directory assembled from verified IPFS blocks and local observations.

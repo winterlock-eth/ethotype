@@ -3,10 +3,11 @@ from base64 import b32encode, b32decode
 from ipaddress import ip_address
 import os
 import re
+import shutil
 import subprocess
 import sys
 
-from . import ipfs
+from . import dnssec, ipfs
 
 UNIVERSAL = "0xeEeEEEeE14D718C2B47D9923Deab1335E144EeEe"
 IPFS_NS = b"\xe3\x01"  # ERC-1577 IPFS multicodec
@@ -38,10 +39,7 @@ def _delv(query, server=None):
     try:
         proc = subprocess.run(["delv", *opts, "+nottl", "+noclass", "+nodnssec", "+trust",
                                "-q", query, "-t", "TXT"], capture_output=True, timeout=12)
-    except FileNotFoundError as err:
-        raise ValueError("Domain names need delv. Install bind9-dnsutils (Debian, Ubuntu) or bind-utils "
-                         "(Fedora), or use a reviewed catalog CID.") from err
-    except subprocess.TimeoutExpired:
+    except (FileNotFoundError, subprocess.TimeoutExpired):
         return None
     lines = proc.stdout.decode("ascii").splitlines()
     if lines and lines[0] == "; negative response, fully validated":
@@ -51,16 +49,30 @@ def _delv(query, server=None):
     return lines if valid else None
 
 
+def _builtin(query, server=None):
+    """The same without delv. It cannot prove that a domain is unsigned, so it never returns such an answer."""
+    lines = dnssec.lookup(query, server or dnssec.system_resolver())
+    if lines and lines[0] == "; fully validated":
+        return lines
+    if server and lines and lines[0] == "; no record":
+        raise ValueError(f"No catalog found at {query} Check the domain name.")
+    if server and lines:
+        raise ValueError(f"The answer for {query} is not signed and may be forged. Ask the publisher to enable "
+                         "DNSSEC, install BIND delv to browse unsigned domains, or use a reviewed catalog CID.")
+    return None
+
+
 def dnslink(host, browse):
     query = "_dnslink." + host + "."
     server = os.environ.get("ETHOTYPE_DNS_SERVER")
-    lines = _delv(query, str(ip_address(server)) if server else None)
+    ask = _delv if shutil.which("delv") else _builtin
+    lines = ask(query, str(ip_address(server)) if server else None)
     # Many routers and Ubuntu's default resolver drop signatures. A public resolver only carries
     # the signed answer, but it sees the name. Never ask it in private mode or against a choice.
     if lines is None and not server and not ipfs.use_kubo():
         print(f"Your DNS resolver did not return a verifiable answer. Asking {PUBLIC_DNS} and "
               "checking the signature here.", file=sys.stderr)
-        lines = _delv(query, PUBLIC_DNS)
+        lines = ask(query, PUBLIC_DNS)
     if lines is None:
         raise ValueError(f"No validated DNS response for {query} Set ETHOTYPE_DNS_SERVER to a "
                          "DNSSEC-capable resolver IP or use a reviewed catalog CID.")
