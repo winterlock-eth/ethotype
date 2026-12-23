@@ -72,6 +72,12 @@ class Commands(unittest.TestCase):
         self.assertEqual(result.returncode, 2)
         self.assertEqual(json.loads(result.stdout)["verdict"], "UNKNOWN")
 
+    def test_unknown_command_suggests_the_closest_one(self):
+        for word, hint in (("chek", " Did you mean check?"), ("frobnicate", "")):
+            result = self.run_cli(word, "x", "y")
+            self.assertEqual(result.returncode, 64)
+            self.assertIn(f"Unknown command {word}.{hint}\n", result.stderr)
+
     def test_missing_project_has_recovery_hint(self):
         result = self.run_cli("build")
         self.assertEqual((result.returncode, result.stdout), (2, ""))
