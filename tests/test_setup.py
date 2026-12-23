@@ -39,6 +39,7 @@ class Setup(unittest.TestCase):
         self.home = Path(self.enterContext(tempfile.TemporaryDirectory())) / "new home"
         self.bin = self.home / ".elan/bin"
         self.bin.mkdir(parents=True)
+        self.elan = self.bin.parent / "toolchains" / PIN.replace("/", "--").replace(":", "---")
         self.page = self.home / ".local/share/man/man1/ethotype.1"
         self.env = {"HOME": str(self.home), "ELAN_HOME": str(self.bin.parent),
                     "PATH": os.pathsep.join([str(Path(sys.executable).parent), os.defpath])}
@@ -52,12 +53,19 @@ class Setup(unittest.TestCase):
         command = [sys.executable, "-ISB", "-c", PATCHED, identity.ROOT.parent, json.dumps(archive)] if args == ("setup",) else [CLI]
         return subprocess.run([*command, *args], cwd=self.home, env=self.env | env, capture_output=True, text=True, timeout=60)
 
+    UNUSED = ("bin/lake", "bin/clang", "lib/libLLVM.so.23.1", "lib/lean/libLean.a", "lib/lean/Init/Core.ilean",
+              "lib/lean/Lake/Main.olean", "lib/lean/Lean/Server/Watchdog.olean", "lib/glibc/libc.so", "src/lean/Init.lean")
+
     def release(self):
         """A small Lean release on a local server. Returns its address, name and checksum."""
         served = self.home / "served"
         (served / "lean-x/bin").mkdir(parents=True)
         (served / "lean-x/bin/lean").write_text(STANDIN["lean"])
         (served / "lean-x/bin/lean").chmod(0o755)
+        for name in ("lib/lean/Init/Core.olean", "lib/lean/Lean/Environment.olean.private", "lib/lean/libleanshared.so",
+                     "LICENSE", *self.UNUSED):
+            (served / "lean-x" / name).parent.mkdir(parents=True, exist_ok=True)
+            (served / "lean-x" / name).write_text(name)
         with tarfile.open(served / "lean.tar.zst", "w:zst") as tar:
             tar.add(served / "lean-x", "lean-x")
 
@@ -75,11 +83,11 @@ class Setup(unittest.TestCase):
     @unittest.skipIf(sys.version_info < (3, 14), "this Python cannot unpack the official archive")
     def test_installs_the_checked_release_without_elan(self):
         address, name, digest = self.release()
-        toolchains = self.bin.parent / "toolchains"
+        folder = self.home / ".local/share/ethotype"
         for wrong in ((address, name, "0" * 64), (address, "missing", digest)):
             result = self.run_cli("setup", archive=wrong)
             self.assertEqual((result.returncode, result.stdout), (2, ""), result.stderr)
-            self.assertEqual([p.name for p in self.bin.parent.iterdir()], ["bin"])
+            self.assertEqual(list(folder.iterdir()), [])
         self.assertIn("404", result.stderr)
         # An existing Elan is not asked. It would not compare the checksum.
         (self.bin / "elan").write_text("#!/bin/sh\nexit 9\n")
@@ -87,15 +95,28 @@ class Setup(unittest.TestCase):
         for _ in range(2):
             result = self.run_cli("setup", archive=(address, name, digest))
             self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual([p.name for p in toolchains.iterdir()], [PIN.replace("/", "--").replace(":", "---")])
-        self.assertEqual(sorted(p.name for p in self.bin.parent.iterdir()), ["bin", "toolchains"])
+        # Elan's own folder stays as it was, because other projects need complete toolchains there.
+        self.assertEqual([p.name for p in self.bin.parent.iterdir()], ["bin"])
+        [lean] = folder.iterdir()
+        self.assertEqual(sorted(str(p.relative_to(lean)) for p in lean.rglob("*") if p.is_file()),
+                         ["LICENSE", "bin/lean", "lib/lean/Init/Core.olean", "lib/lean/Lean/Environment.olean.private",
+                          "lib/lean/libleanshared.so"])
+        # A check finds this copy without the rest of the command, and a complete one from Elan comes first.
+        rule = self.home / "rule.expr"
+        rule.write_text("predicate-v1\nc Demo.Code\nc True\nl 0 1\n")
+        for lean in (lean / "bin/lean", self.elan / "bin/lean"):
+            lean.parent.mkdir(parents=True, exist_ok=True)
+            lean.write_text(f'#!/bin/sh\ntouch "{self.home}/used-{lean.parts[-3]}"\n')
+            lean.chmod(0o755)
+            subprocess.run([identity.ROOT / "lean/check", "inspect", rule], env=self.env, capture_output=True)
+            self.assertTrue((self.home / f"used-{lean.parts[-3]}").exists())
 
     def test_installs_and_can_run_again(self):
         self.standins()
         first = self.run_cli("setup")
         self.assertEqual(first.returncode, 0, first.stderr)
         self.assertIn("ethotype help tutorial", first.stdout)
-        self.assertTrue((self.bin.parent / "toolchains" / PIN.replace("/", "--").replace(":", "---") / "bin/lean").exists())
+        self.assertTrue((self.elan / "bin/lean").exists())
         self.assertIn(".SH EXIT STATUS", self.page.read_text())
         before = self.page.stat().st_ino
         self.assertEqual(self.run_cli("setup").returncode, 0)

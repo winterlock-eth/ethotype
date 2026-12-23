@@ -8,7 +8,8 @@ ELAN_TOOLCHAIN=$(cat "$root/lean-toolchain") || exit 2
 export ELAN_TOOLCHAIN
 # Another lean on PATH must never produce a verdict.
 elan="${ELAN_HOME:-$HOME/.elan}"
-PATH="$elan/toolchains/$(printf %s "$ELAN_TOOLCHAIN" | sed 's|/|--|;s|:|---|')/bin:$PATH:$elan/bin"
+case "${XDG_DATA_HOME:-}" in /*) data=$XDG_DATA_HOME ;; *) data="$HOME/.local/share" ;; esac
+PATH="$elan/toolchains/$(printf %s "$ELAN_TOOLCHAIN" | sed 's|/|--|;s|:|---|')/bin:$data/ethotype/lean-${ELAN_TOOLCHAIN##*:v}/bin:$PATH:$elan/bin"
 export PATH
 action=${1:-}
 case "$action" in

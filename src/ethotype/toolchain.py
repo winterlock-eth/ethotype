@@ -1,7 +1,13 @@
-"""Find or install the pinned Lean toolchain. Never download anything during a check."""
+"""Find or install the pinned Lean. Never download anything during a check.
+
+A complete toolchain from Elan is used where it exists. Otherwise setup unpacks the part of the
+official release that Ethotype needs into its own folder. Elan's folder is shared with other Lean
+projects, which would miss the rest.
+"""
+from functools import lru_cache
 from hashlib import sha256
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import shutil
 import signal
 import subprocess
@@ -35,18 +41,53 @@ def elan_home():
     return Path(os.environ.get("ELAN_HOME") or Path.home() / ".elan")
 
 
+def own():
+    data = Path(os.environ.get("XDG_DATA_HOME", ""))
+    return (data if data.is_absolute() else Path.home() / ".local/share") / "ethotype" / f"lean-{VERSION}"
+
+
+def places():
+    """Folders that can hold the pinned lean. Keep the order in lean/check and lean/export the same."""
+    return elan_home() / "toolchains" / PIN.replace("/", "--").replace(":", "---") / "bin", own() / "bin"
+
+
 def pinned():
-    return elan_home() / "toolchains" / PIN.replace("/", "--").replace(":", "---") / "bin"
+    return next((folder for folder in places() if (folder / "lean").exists()), None)
+
+
+@lru_cache(maxsize=None)
+def _modules():
+    return frozenset((ROOT / "lean/needed.txt").read_text().split())
+
+
+def needed(name):
+    """Whether Ethotype uses this file of the official archive. That is about 1.2 of 3.1 GB.
+
+    Left out are the C compiler, Lake, files for editors and static linking, and the parts of the Lean
+    library that only metaprograms import.
+    """
+    path = PurePosixPath(name)
+    parts = path.parts[1:]  # Without the name of the release.
+    if len(parts) < 2 or parts[0] != "lib":
+        return parts[:1] in (("LICENSE",), ("LICENSES",)) or parts in (("bin", "lean"), ("bin", "cadical"))
+    base, _, suffix = path.name.partition(".")
+    if base.startswith("lib"):
+        shared = ".so" in path.name or suffix.endswith("dylib")
+        return shared and parts[1:-1] in ((), ("lean",)) and not base.startswith(("libLLVM", "libclang", "libLake"))
+    if parts[1] != "lean" or suffix not in ("olean", "olean.server", "olean.private", "ir", "ir.sig"):
+        return False
+    module = ".".join((*parts[2:-1], base))
+    return module.partition(".")[0] in ("Init", "Std") or module in _modules()
 
 
 def environment():
     """Run children with this interpreter and the pinned Lean, ahead of any other lean on PATH."""
-    path = [str(pinned()), os.environ.get("PATH", os.defpath), str(elan_home() / "bin"), str(Path.home() / ".foundry/bin")]
+    path = [*map(str, places()), os.environ.get("PATH", os.defpath), str(elan_home() / "bin"), str(Path.home() / ".foundry/bin")]
     os.environ.update(PATH=os.pathsep.join(path), ELAN_TOOLCHAIN=PIN, ETHOTYPE_PYTHON=sys.executable)
 
 
 def installed():
-    if (pinned() / "lean").exists():
+    if pinned():
         return True
     # Elan's proxy would download the toolchain now. Without Elan, accept only the exact version.
     lean = shutil.which("lean")
@@ -58,7 +99,7 @@ def installed():
 
 def require():
     if not installed():
-        raise ValueError(f"Lean is not set up yet. Run ethotype setup once to install {PIN}.")
+        raise ValueError(f"Lean {VERSION} is not set up yet. Run ethotype setup once.")
 
 
 def _archive():
@@ -86,35 +127,36 @@ def _download(url, dest, digest):
 
 
 def _install(name, digest):
-    """Unpack the official release only after its checksum matches. Elan can use the result too."""
+    """Unpack the official release only after its checksum matches."""
     # Closing the terminal must not leave gigabytes behind.
     for ending in (signal.SIGHUP, signal.SIGTERM):
         signal.signal(ending, lambda *_: sys.exit(2))
-    elan_home().mkdir(mode=0o755, parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(dir=elan_home(), prefix=".ethotype-") as temp:
+    dest = own()
+    dest.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=dest.parent, prefix=".setup-") as temp:
         work = Path(temp)
         _download(RELEASE + name, work / name, digest)
         progress("The checksum matches. Unpacking…")
         with tarfile.open(work / name, "r:zst") as tar:
-            tar.extractall(work / "lean", filter="data")
+            tar.extractall(work / "lean", filter=lambda member, path:
+                           tarfile.data_filter(member, path) if member.isdir() or needed(member.name) else None)
         [folder] = (work / "lean").iterdir()
-        dest = pinned().parent
-        dest.parent.mkdir(exist_ok=True)
         try:
             folder.rename(dest)
         except OSError:
             # Another setup finished first.
-            if not (pinned() / "lean").exists():
+            if not (dest / "bin/lean").exists():
                 raise
 
 
 def setup():
-    if not (pinned() / "lean").exists():
+    if not pinned():
         archive, elan = _archive(), shutil.which("elan")
         if not archive and not elan:
             raise ValueError("Install Elan, the Lean version manager, from https://lean-lang.org/install/ "
                              "and run ethotype setup again. The npm package of Ethotype does not need it.")
-        progress(f"Installing {PIN}. This downloads about 600 MB once and needs 4 GB of free disk space.")
+        size = "takes 1.2 GB on disk, 2 GB while unpacking" if archive else "takes 3 GB on disk, 4 GB while unpacking"
+        progress(f"Installing Lean {VERSION}. This downloads about 600 MB once and {size}.")
         if archive:
             _install(*archive)
         else:

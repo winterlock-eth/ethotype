@@ -208,11 +208,11 @@ def serve(port):
 
 
 def trial():
-    """What a new user does, with nothing but Node.js and a network. Set ELAN_HOME to reuse a toolchain."""
+    """What a new user does, with nothing but Node.js and a network. Set ELAN_HOME or XDG_DATA_HOME to reuse Lean."""
     with tempfile.TemporaryDirectory() as temp:
         home = Path(temp).resolve() / "home"
         (home / "work").mkdir(parents=True)
-        env = {k: v for k, v in os.environ.items() if k in ("PATH", "ELAN_HOME", "TERM", "LANG", "TMPDIR")}
+        env = {k: v for k, v in os.environ.items() if k in ("PATH", "ELAN_HOME", "XDG_DATA_HOME", "TERM", "LANG", "TMPDIR")}
         env.update(HOME=str(home), npm_config_prefix=str(home / "npm"), npm_config_cache=str(home / "npm-cache"))
         env["PATH"] = f"{home / 'npm/bin'}{os.pathsep}{env['PATH']}"
 

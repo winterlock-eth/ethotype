@@ -1,0 +1,24 @@
+#!/bin/sh
+# Compare lean/needed.txt with the Lean modules that the checker and authors really load.
+# Run with --update after a change of the toolchain or of an import.
+set -eu
+cd "$(dirname "$0")/../.."
+list=src/ethotype/lean/needed.txt
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+cat > "$work/Needed.lean" <<'LEAN'
+import Bytecode
+open Lean in
+#eval show IO Unit from do
+  let env ← importModules #[{module := `Predicate}, {module := `Lean.Util.Sorry}, {module := `Lean.PrettyPrinter}] {}
+  for name in env.header.moduleNames do
+    if (`Lean).isPrefixOf name then IO.println name
+LEAN
+# Predicate and the two others cover every import of the installed files. A new import may need more.
+imports=$(sed -n 's/^import \(Lean.*\)/\1/p' src/ethotype/lean/*.lean | sort -u | tr '\n' ' ')
+[ "$imports" = "Lean.Elab.BuiltinTerm Lean.Environment Lean.PrettyPrinter Lean.Util.FoldConsts Lean.Util.Sorry " ] ||
+    { echo "Unexpected imports: $imports" >&2; exit 1; }
+src/ethotype/__main__.py env lean "$work/Needed.lean" | LC_ALL=C sort > "$work/needed.txt"
+[ "${1:-}" != --update ] || cp "$work/needed.txt" "$list"
+cmp "$work/needed.txt" "$list"
+echo "Needed Lean modules: ok ($(wc -l < "$list"))"
