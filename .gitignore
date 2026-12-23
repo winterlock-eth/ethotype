@@ -11,3 +11,4 @@ __pycache__/
 /tests/contracts/out/
 *.trace
 /.venv/
+/target/
