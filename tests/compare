@@ -1,0 +1,610 @@
+#!/usr/bin/env -S python3 -IB
+"""Run the same commands with two programs and compare everything that a user can see.
+
+  tests/compare OLD NEW [NAME ...]    only cases whose name contains NAME
+  tests/compare OLD NEW --online      also a few reads from public services
+  tests/compare OLD NEW --show        also print what OLD answered, to see that a case tests what it should
+
+Both run one after the other in the same new folder, so their paths are equal. Compared are stdout,
+stderr, exit status, the status report for the npm launcher, the files left behind and the requests
+to a local Ethereum service. Set ELAN_HOME to the installed Lean.
+"""
+from concurrent.futures import ThreadPoolExecutor
+from difflib import unified_diff
+from hashlib import sha256
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import os
+from pathlib import Path
+import pty
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+from threading import Lock, Thread
+import time
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "tests/integration"))
+import formats  # noqa: E402
+from formats import DAG, Link, cid, dag_cbor, guard, lookup_key  # noqa: E402
+
+# Differences that are fine. The text on the left is replaced in both outputs.
+EXPECTED = [
+    (r"\b(Ethotype |ethotype/|ethotype )\d+\.\d+\.\d+", r"\1VERSION", "the version number"),
+    (r"checker [0-9a-f]{12}", "checker DIGEST", "the digest covers the program itself"),
+    (r"\bk51[a-z0-9]{59}\b", "IPNS", "every node has its own random key"),
+    (r"\bpcc-[0-9a-f]{32}\b", "pcc-LABEL", "random name of that key"),
+    (r"\S+/tmp/[^/\s]+/(?=\w+\.lean:)", "WORK/", "Lean names the temporary folder in its messages"),
+    (r"(eth_\w+ failed: [^'\"\n]+)'", r"\1", "the Python version leaves a quote after a short message of an Ethereum service"),
+]
+# Text that Python writes. The new program may use other words. They are printed, so that somebody reads them.
+WORDS = [
+    (r"\[Errno -?\d+\]|urlopen error|timed out|HTTP Error|Remote end closed", "an error from the operating system or the network"),
+    (r"line \d+,? column \d+|Expecting |Extra data|codec can't decode|Invalid \w+ literal|does not appear to be", "a parser of Python"),
+    (r"could not finish\.", "the name of a Python exception"),
+    (r"argument |arguments|invalid choice|expected one", "a usage error from argparse"),
+]
+# Cases that may differ as a whole. The differences are printed for reading.
+KNOWN = {"terminated": "Python dies from SIGTERM and SIGHUP and leaves its folder. The new program cleans up and ends with 2.",
+         "truncated": "The Python version accepts an answer that ends too early, if it can still read it. The new program refuses it.",
+         "lost-usage": "Without a place for the message, Python ends with 2 instead of 64, or writes the usage to stdout."}
+
+RULE = (ROOT / "examples/quickstart/RightToExit.expr").read_bytes()
+EXIT = formats.property_cid(RULE)
+PROOFS = {name: (ROOT / f"examples/quickstart/{name}.zlib").read_bytes() for name in ("ImmediateExit", "VendorVeto")}
+CODES = {name: (ROOT / f"tests/contracts/runtime/{name}.hex").read_text().strip()
+         for name in ("ImmediateExit", "VendorVeto", "Backdoor", "Simple")}
+A, B, EMPTY, BROKEN = ("0x" + digit * 40 for digit in "abce")
+seconds = [0.0, 0.0]
+DEAD = "https://127.0.0.1:1"  # Nothing listens there.
+
+
+def digest(code):
+    return sha256(bytes.fromhex(code.removeprefix("0x"))).hexdigest()
+
+
+# A small published world. The block cache serves it, so that no gateway is needed.
+INDEX = dag_cbor({"format": "pcc-index-v1", **{lookup_key(EXIT, digest(CODES[n])): Link(cid(p)) for n, p in PROOFS.items()}})
+INDEX_CID = cid(INDEX, DAG)
+CATALOG = formats.canonical({"format": "pcc-catalog-v1", "indexes": [INDEX_CID], "properties": {
+    "right-to-exit": {"cid": EXIT, "summary": "Can the owner leave?", "fail": "The vendor can block it."}}})
+PLAIN = formats.canonical({"right-to-exit": EXIT})
+NEXT = formats.canonical({"right-to-exit": cid(b"another rule", DAG), "second": EXIT})
+BLOCKS = {cid(RULE): RULE, EXIT: formats.property_block(RULE), INDEX_CID: INDEX, **{cid(p): p for p in PROOFS.values()},
+          **{cid(c): c for c in (CATALOG, PLAIN, NEXT)},
+          **{cid(formats.model_block(m), DAG): formats.model_block(m) for m in formats.MODELS},
+          **{cid(block): block for m in formats.MODELS for block in formats.model_blocks(m).values()}}
+BAD_BLOCK = cid(b"the cache holds other bytes")
+
+
+class Step:
+    def __init__(self, *args, tty=False, shell=None, env=(), before=None):
+        self.args, self.tty, self.shell, self.env, self.before = args, tty, shell, dict(env), before
+
+    def __str__(self):
+        return self.shell or " ".join(self.args) + (" (terminal)" if self.tty else "")
+
+
+CASES = {}
+
+
+def case(name, *steps, files=(), env=(), home=None, kubo=False, online=False):
+    """A step is a command line, a list of arguments or a Step. A Path in files is copied."""
+    CASES[name] = dict(steps=[s if isinstance(s, Step) else Step(*(s.split() if isinstance(s, str) else s)) for s in steps],
+                       files=dict(files), env=dict(env), home=home, kubo=kubo, online=online)
+
+
+# Usage and help
+
+COMMANDS = ("setup", "list", "show", "id", "fetch", "check", "prepare", "evaluate", "init", "build", "prove", "env",
+            "add", "outdated", "update", "publish")
+case("help", "", "--help", "-h", "help", "help tutorial", "help nothing", "--version", "version",
+     *(f"help {c}" for c in COMMANDS), *(f"{c} --help" for c in COMMANDS),
+     *(f"help publish {c}" for c in ("property", "catalog", "proof")), *(f"publish {c} --help" for c in ("property", "catalog", "proof")))
+case("help-terminal", *(Step(*a.split(), tty=True) for a in ("", "--help", "help tutorial", "check --help", "help publish proof", "--version")),
+     Step("--help", tty=True, env={"NO_COLOR": "1"}), Step("--help", tty=True, env={"TERM": "dumb"}),
+     Step("help", "check", tty=True, env={"COLUMNS": "40"}))
+case("usage", "chek", "Check x y", "--nothing", "-x", "--", *(f"{c} --nothing" for c in COMMANDS), *(f"{c} a b c d e" for c in COMMANDS),
+     *(c for c in COMMANDS if c not in ("setup", "list", "init", "build", "outdated", "publish")),
+     "check size-limit", "check a/b x --input", "check a/b x --input n", "check a/b x --input =1", "check a/b x --input n=1 --input n=2",
+     "check a/b x --json --also y", "check --local", "check --local --catalog x y", "check a/b x --proof", "check a/b x --js",
+     "evaluate f r", "evaluate f r --expect", "prepare a b", "update a.org/b", "fetch a --raw --predicate", "env python x",
+     "publish nothing", "publish proof", "publish proof a b", "publish property", "list a --all", ["show", ""], ["show", "a b"], ["id", "ümlaut"])
+
+# A project of one's own
+
+HEX = {"short.hex": "0x00\n", "long.hex": "5b" * 600, "odd.hex": "0x0", "text.hex": "hello", "empty.hex": "",
+       "huge.hex": "0x" + "00" * 24577, "limit.hex": "0x" + "00" * 24576, "binary.hex": b"\xff\xfe\x00"}
+case("project", "init", "init", "list", "build", "build", "list", "list --json", "list --all", "id size-limit", "id size-limt",
+     "show size-limit", "show size-limit --print Demo.Code.read", "show size-limit --print Nothing", "outdated",
+     "prove size-limit short.hex", "prove size-limit short.hex", "check size-limit short.hex", "check size-limit short.hex --json",
+     "check --local short.hex", "prove size-limit long.hex --out other.pcc", "check size-limit long.hex", "check size-limit long.hex --proof other.pcc",
+     "check size-limit long.hex --proof other.pcc --json", "check --local long.hex", "check size-limit short.hex --proof other.pcc",
+     *(f"check size-limit {name}" for name in (*HEX, "absent.hex", ".", "/dev/null")),
+     "fetch size-limit --out copy", "fetch size-limit --out copy", "fetch size-limit --raw", "fetch size-limit --predicate",
+     "fetch size-limit --definitions", "fetch size-limt", files=HEX)
+case("project-terminal", *(Step(*a.split(), tty=True) for a in (
+     "init", "build", "list", "id size-limit", "show size-limit", "prove size-limit short.hex", "check size-limit short.hex",
+     "check --local short.hex", "check size-limit absent.hex", "fetch size-limit --raw", "fetch size-limit --out copy")), files=HEX)
+LEAN = {"ethotype.toml": '[properties]\nsize-limit = "SizeLimit.lean"\n',
+        "SizeLimit.lean": "import Bytecode\n\ndef SizeLimit (code : Demo.Code) : Prop := code.size ≤ 512\n"}
+SIZE_PROOF = """import Target
+
+theorem certificate : Target.property Target.runtime := by
+  unfold Target.property Target.runtime
+  decide +kernel
+"""
+WRONG = {"Broken.lean": "this is no Lean", "Sorry.lean": "import Bytecode\ntheorem proof : False := sorry\n", "Empty.lean": ""}
+case("prove-errors", *(f"prove size-limit short.hex --lean {name}" for name in (*WRONG, "Absent.lean")), "prove size-limit odd.hex",
+     "prove size-limit absent.hex", "prove size-limt short.hex", "prove size-limit short.hex --out short.hex",
+     "env lean Broken.lean", "env lean SizeLimit.lean", "env lean Absent.lean", files={**LEAN, **HEX, **WRONG})
+for name, toml in {
+        "syntax": "[properties\n", "empty": "", "no-rules": "[properties]\n", "extra": LEAN["ethotype.toml"] + "[other]\na = 1\n",
+        "bad-name": '[properties]\nSize = "SizeLimit.lean"\n', "bad-value": "[properties]\nsize-limit = 5\n",
+        "escape": '[properties]\nsize-limit = "../SizeLimit.lean"\n', "absent": '[properties]\nother = "Other.lean"\n',
+        "bad-input": '[properties]\nsize-limit = { file = "SizeLimit.lean", inputs = ["storage:x"] }\n',
+        "bad-cid": '[properties]\nsize-limit = "bafy"\n', "bad-text": '[properties.size-limit]\nfile = "SizeLimit.lean"\nsummary = "a\\nb"\n',
+        "bad-index": 'indexes = ["x"]\n' + LEAN["ethotype.toml"], "twice": LEAN["ethotype.toml"] + 'size-limit = "SizeLimit.lean"\n',
+        "latin": LEAN["ethotype.toml"].encode() + b"# \xe9\n"}.items():
+    case(f"toml-{name}", "build", "list", "id size-limit", "check --local short.hex", "check size-limit short.hex --json",
+         files={**LEAN, **HEX, "ethotype.toml": toml})
+for name, source in {"always": "import Bytecode\ndef SizeLimit (_ : Demo.Code) : Prop := True\n",
+                     "type": "import Bytecode\ndef SizeLimit (code : Demo.Code) : Nat := code.size\n",
+                     "axiom": "import Bytecode\naxiom cheat : Prop\ndef SizeLimit (_ : Demo.Code) : Prop := cheat\n",
+                     "syntax": "def", "name": "import Bytecode\ndef Other (_ : Demo.Code) : Prop := True\n"}.items():
+    case(f"rule-{name}", "build", "show size-limit", "check size-limit short.hex", files={**LEAN, **HEX, "SizeLimit.lean": source})
+OWNER = {name: ROOT / "examples/owner-check" / name for name in ("ethotype.toml", "OwnerCheck.lean", "Proof.lean")}
+case("inputs", "build", "show owner-check", "prove owner-check simple.hex --lean Proof.lean --out proof.pcc",
+     "check owner-check simple.hex --proof proof.pcc", *(f"check owner-check {A} --proof proof.pcc --input owner={v}" for v in ("7", "0x7", "8", "x", "-1", str(2**256))),
+     f"check owner-check {A} --proof proof.pcc", f"check owner-check {A} --proof proof.pcc --input other=7", f"check owner-check {A} --proof proof.pcc --input wallet:owner=7",
+     f"check owner-check {A} --proof proof.pcc --input owner=7 --json", f"check owner-check {A} --also {B} --proof proof.pcc --input owner=7",
+     "prepare owner-check simple.hex --proof proof.pcc --out guard.json",
+     "prove owner-check simple.hex --lean Decide.lean --out decide.pcc", "prepare owner-check simple.hex --proof decide.pcc --out guard.json",
+     "prepare owner-check simple.hex --proof decide.pcc --out guard.json",
+     *(Step(shell=f'"$ETHOTYPE" evaluate guard.json simple.hex --expect "$("$ETHOTYPE" prepare owner-check simple.hex --proof decide.pcc --out {v}.json)" '
+                  f'--input storage:0=7 --input wallet:owner={v}') for v in (7, 8)),
+     "prepare owner-check short.hex --proof proof.pcc --out other.json", "prepare owner-check simple.hex --out other.json",
+     files={**OWNER, "Decide.lean": (ROOT / "examples/owner-check/Proof.lean").read_text().replace("owner == expected", "decide (owner = expected)"),
+            "simple.hex": CODES["Simple"], "short.hex": "0x00"}, env={"ETH_RPC_URL": "RPC/simple"})
+MODEL = {name: ROOT / "examples/own-model" / name for name in ("ethotype.toml", "Opcodes.lean", "OwnCodeOnly.lean", "Proof.lean")}
+case("own-model", "build", "list", "show own-code-only", "show own-code-only --print Opcodes.length", "fetch own-code-only --definitions",
+     "prove own-code-only short.hex", "check own-code-only short.hex", "check own-code-only short.hex --json", "fetch own-code-only --out copy",
+     Step(shell='cd copy && "$ETHOTYPE" show own-code-only && "$ETHOTYPE" prove own-code-only ../short.hex'),
+     Step(shell='echo "-- changed" >> Opcodes.lean; "$ETHOTYPE" id own-code-only'), files={**MODEL, "short.hex": "0x00"})
+case("copied-build", "init", "build", Step(shell='rm -r "$HOME/.cache/ethotype/builds" && "$ETHOTYPE" list && "$ETHOTYPE" id size-limit'),
+     Step(shell='printf x >> .ethotype-build.json; "$ETHOTYPE" id size-limit'), Step(shell='echo {} > .ethotype-build.json; "$ETHOTYPE" list'))
+case("cold-lean-cache", "init", "prove size-limit short.hex", "check size-limit short.hex", files=HEX, home="cold")
+
+# Published rules, from a block cache and without a gateway
+
+NAMES = {"ETHOTYPE_GATEWAYS": DEAD, "DELV_ANSWER": f'"dnslink=/ipfs/{cid(CATALOG)}"'}
+FILES = {f"{name}.hex": code for name, code in CODES.items()} | {"proofs/exit.pcc": PROOFS["ImmediateExit"], "proofs/veto.pcc": PROOFS["VendorVeto"]}
+case("published", "list example.org", "list example.org --json", "list", "list --all", "list --all --json", f"list {cid(CATALOG)}", f"list {cid(PLAIN)}",
+     "show example.org/right-to-exit", "show example.org/right-to-exit --print Exit.ExitWithin", f"show {EXIT}", "show example.org",
+     "id example.org/right-to-exit", "id example.org/right-to-exi", f"id {EXIT}", f"id {cid(CATALOG)}/right-to-exit", "show right-to-exit",
+     "fetch example.org/right-to-exit", "fetch example.org/right-to-exit", "fetch example.org/right-to-exit --out other", f"fetch {EXIT} --out third",
+     "fetch example.org/right-to-exit --predicate", "fetch example.org/right-to-exit --raw", f"fetch --raw {cid(RULE)}", f"fetch --raw {cid(CATALOG)}",
+     f"fetch --raw {cid(b'nowhere')}", f"fetch --raw {BAD_BLOCK}", "fetch --raw bafy", f"show {cid(CATALOG)}", f"show {cid(b'nowhere', DAG)}",
+     "add example.org/right-to-exit", "add example.org/right-to-exit", "list", "list --json", "outdated", "id right-to-exit",
+     "update example.org/right-to-exit --expect x", f"update example.org/right-to-exit --expect {EXIT}", "list example.org",
+     Step("outdated", env={"DELV_ANSWER": f'"dnslink=/ipfs/{cid(NEXT)}"'}),
+     Step("update", "example.org/right-to-exit", "--expect", EXIT, env={"DELV_ANSWER": f'"dnslink=/ipfs/{cid(NEXT)}"'}),
+     Step(shell='cd right-to-exit && "$ETHOTYPE" list && "$ETHOTYPE" show right-to-exit && "$ETHOTYPE" check right-to-exit ../ImmediateExit.hex'),
+     env=NAMES, files=FILES)
+case("add-errors", f"add example.org/right-to-exit --expect {cid(b'', DAG)}", "add example.org/other", "add right-to-exit", "add example.org",
+     "add EXAMPLE.org/right-to-exit", "update example.org/right-to-exit --expect " + EXIT, "outdated", "add example.org/right-to-exit --expect " + EXIT,
+     Step(shell='ln -s ethotype.toml link; mv ethotype.toml real; ln -s real ethotype.toml; "$ETHOTYPE" add example.org/second'), env=NAMES)
+case("published-check", *(f"check example.org/right-to-exit {name}.hex" for name in CODES), "check example.org/right-to-exit ImmediateExit.hex --json",
+     "check example.org/right-to-exit VendorVeto.hex --json", "check example.org/right-to-exit Backdoor.hex --json", "check example.org ImmediateExit.hex",
+     "check example.org VendorVeto.hex", f"check --catalog {cid(CATALOG)} VendorVeto.hex", f"check --catalog {EXIT} VendorVeto.hex",
+     f"check {EXIT} ImmediateExit.hex", f"check {EXIT} ImmediateExit.hex --proof proofs/exit.pcc", f"check {EXIT} ImmediateExit.hex --proof {cid(PROOFS['ImmediateExit'])}",
+     f"check {EXIT} ImmediateExit.hex --proof proofs/veto.pcc", f"check {EXIT} ImmediateExit.hex --proof Backdoor.hex", f"check {EXIT} ImmediateExit.hex --proof proofs/absent.pcc",
+     f"check {EXIT} ImmediateExit.hex --input a=1", f"check {cid(CATALOG)} ImmediateExit.hex", f"check {cid(RULE)} ImmediateExit.hex",
+     Step("check", EXIT, "ImmediateExit.hex", env={"ETHOTYPE_INDEXES": INDEX_CID}), Step("check", EXIT, "ImmediateExit.hex", env={"ETHOTYPE_INDEXES": "x"}),
+     Step("check", EXIT, "ImmediateExit.hex", env={"ETHOTYPE_INDEXES": cid(b"nowhere", DAG)}),
+     Step("check", "example.org/right-to-exit", "ImmediateExit.hex", env={"ETHOTYPE_NO_CACHE": "1"}),
+     f"prepare {EXIT} ImmediateExit.hex --proof proofs/exit.pcc --out guard.json",
+     Step(shell='cp proofs/exit.pcc . && "$ETHOTYPE" check example.org/right-to-exit ImmediateExit.hex'), env=NAMES, files=FILES)
+case("published-terminal", *(Step(*a.split(), tty=True) for a in ("list example.org", "show example.org/right-to-exit", "id example.org/right-to-exit",
+     "check example.org/right-to-exit ImmediateExit.hex", "check example.org/right-to-exit VendorVeto.hex", "check example.org/right-to-exit Backdoor.hex",
+     "check example.org VendorVeto.hex", "add example.org/right-to-exit", "list", "outdated", f"fetch --raw {cid(RULE)}")), env=NAMES, files=FILES)
+for name, answer in {"none": "NONE", "invalid": "INVALID", "unsigned": f'UNSIGNED "dnslink=/ipfs/{cid(CATALOG)}"', "other-txt": '"v=spf1"',
+                     "bad-cid": '"dnslink=/ipfs/bafy"', "ipns": '"dnslink=/ipns/example.org"', "cname": "CNAME",
+                     "two": f'"dnslink=/ipfs/{cid(CATALOG)}"\n"dnslink=/ipfs/{cid(PLAIN)}"', "not-a-catalog": f'"dnslink=/ipfs/{cid(RULE)}"',
+                     "split": f'"dnslink=/ipfs/{cid(CATALOG)[:20]}" "{cid(CATALOG)[20:]}"'}.items():
+    # A named resolver on a closed port keeps the built-in validator on this machine.
+    case(f"dns-{name}", "list example.org", "id example.org/right-to-exit", "check example.org/right-to-exit ImmediateExit.hex", "add example.org/right-to-exit",
+         env={**NAMES, "DELV_ANSWER": answer, "ETHOTYPE_DNS_SERVER": "127.0.0.1"}, files=FILES)
+case("names", *(["list", name] for name in ("localhost", "EXAMPLE.org", "example.org/", "-a.org", "a..org", "1.2.3.4", "xn--a.eth", "exämple.org", "a" * 64 + ".org")),
+     Step("list", "example.org", env={"ETHOTYPE_DNS_SERVER": "resolver"}), env=NAMES)
+case("no-delv", "list example.org", env={**NAMES, "ETHOTYPE_DNS_SERVER": "127.0.0.1", "DELV_ANSWER": "ABSENT"})
+
+# Deployed contracts, from a recorded Ethereum service
+
+case("chain", *(f"check {EXIT} {a} --proof {p}" for a, p in ((A, "proofs/exit.pcc"), (B, "proofs/veto.pcc"), (EMPTY, "proofs/exit.pcc"), (BROKEN, "proofs/exit.pcc"), ("0x12", "proofs/exit.pcc"))),
+     f"check {EXIT} {A} --proof proofs/exit.pcc --json", f"check {EXIT} {EMPTY} --proof proofs/exit.pcc --json", f"check {EXIT} {A} --also {A} --proof proofs/exit.pcc",
+     f"check {EXIT} {A} --also {B} --proof proofs/exit.pcc", f"check {EXIT} {A} --also x --proof proofs/exit.pcc", f"check --catalog {cid(CATALOG)} {B}",
+     Step("check", EXIT, A, "--proof", "proofs/exit.pcc", tty=True), Step("check", EXIT, EMPTY, "--proof", "proofs/exit.pcc", tty=True),
+     env={**NAMES, "ETH_RPC_URL": "RPC/good"}, files=FILES)
+FAULTS = ("error", "control", "json", "empty", "id", "version", "list", "oversized", "status", "null", "block", "code", "hash", "redirect")
+case("chain-faults", *(Step("check", EXIT, A, "--proof", "proofs/exit.pcc", *more, env={"ETH_RPC_URL": f"RPC/{f}"}) for f in FAULTS for more in ((), ("--json",))),
+     *(Step("check", EXIT, A, "--proof", "proofs/exit.pcc", env={"ETH_RPC_URL": url}) for url in ("http://127.0.0.1:1", "ftp://127.0.0.1", "nothing", "http://", "file:///etc/hosts")),
+     env=NAMES, files=FILES)
+case("truncated", f"check {EXIT} {A} --proof proofs/exit.pcc", f"check {EXIT} {A} --proof proofs/exit.pcc --json",
+     env={**NAMES, "ETH_RPC_URL": "RPC/cut"}, files=FILES)
+case("ens", *(Step(*c.split(), env={"ENS_RPC_URL": f"RPC/{f}"}) for f in ("ens", "ens-none", "ens-other", "ens-cut", "ens-unset", "chain-5", "error")
+              for c in ("list example.eth", "id example.eth/right-to-exit")),
+     Step("list", "example.eth", env={"ETH_RPC_URL": "RPC/ens"}), env=NAMES)
+
+# Prepared predicates
+
+ANY = cid(b"any rule", DAG)
+NAMED = ["storage:0", "wallet:owner"]
+PACKET = guard(ANY, bytes(1), b"any proof", NAMED, "01=")
+PACKETS = {"good.json": PACKET, "deep.json": guard(ANY, bytes(1), b"p", NAMED, "0z!01=&"), "spaces.json": PACKET.replace(b",", b", "),
+           "cut.json": PACKET[:-9], "program.json": guard(ANY, bytes(1), b"p", NAMED, "01"), "index.json": guard(ANY, bytes(1), b"p", NAMED, "09="),
+           "names.json": guard(ANY, bytes(1), b"p", ["storage:0", "storage:0"], "01="), "list.json": b"[]\n", "empty.json": b"", "utf.json": b"\xff\n",
+           "format.json": PACKET.replace(b"guard-v1", b"guard-v9"), "chain.json": guard(ANY, bytes(1), b"p", ["code:0"], "0z="), "big.json": b" " * (1 << 20)}
+RIGHT = "--input storage:0=7 --input wallet:owner=7"
+case("evaluate", *(f"evaluate {name} short.hex --expect {cid(data)} {RIGHT}" for name, data in PACKETS.items()),
+     *(f"evaluate good.json short.hex --expect {cid(PACKET)} {given}" for given in (
+         "--input storage:0=7 --input wallet:owner=8", "--input storage:0=0x7 --input wallet:owner=7", f"--input storage:0={2**256 - 1} --input wallet:owner={2**256 - 1}",
+         f"--input storage:0={2**256} --input wallet:owner=7", "--input storage:0=-1 --input wallet:owner=7", "--input storage:0=07 --input wallet:owner=7",
+         "--input storage:0=٣ --input wallet:owner=3", "--input storage:0=1_0 --input wallet:owner=10", "--input storage:0=7", "", f"{RIGHT} --input more=1")),
+     f"evaluate good.json short.hex --expect {cid(b'')} {RIGHT}", f"evaluate good.json short.hex --expect x {RIGHT}",
+     *(f"evaluate good.json {code} --expect {cid(PACKET)} {RIGHT}" for code in ("long.hex", "odd.hex", "text.hex", "absent.hex", ".")),
+     f"evaluate absent.json short.hex --expect {cid(PACKET)} {RIGHT}", Step(*f"evaluate good.json short.hex --expect {cid(PACKET)} {RIGHT}".split(), tty=True),
+     files={**PACKETS, **HEX})
+
+# Trouble that must never look like a verdict
+
+GOOD = f"evaluate good.json short.hex --expect {cid(PACKET)}"
+case("lost-output", *(Step(shell=f'(sleep 0.3; "$ETHOTYPE" {command}; echo "status $?" >&2) | true; exit ${{PIPESTATUS[0]}}' if lost == "|" else
+                                f'"$ETHOTYPE" {command} {lost}') for command in (f"{GOOD} {RIGHT}", f"{GOOD} --input storage:0=7 --input wallet:owner=8", "--help", "list")
+                      for lost in (">/dev/full", "2>/dev/full", ">/dev/full 2>&1", ">&-", "2>&-", ">&- 2>&-", "<&-", "|")), files={**PACKETS, **HEX})
+SLOW = {**LEAN, "short.hex": "0x00", "SizeLimit.proof.lean": "import Target\n#eval IO.sleep 20000\n"}
+case("lost-usage", *(Step(shell=f'"$ETHOTYPE" chek {lost}') for lost in (">/dev/full", "2>/dev/full", ">/dev/full 2>&1", ">&-", "2>&-", ">&- 2>&-", "<&-")))
+for name, signals in (("interrupted", ("INT",)), ("terminated", ("TERM", "HUP"))):
+    case(name, "build", *(Step(shell=f'(sleep 4; kill -{s} $$) & exec "$ETHOTYPE" prove size-limit short.hex') for s in signals), files=SLOW)
+case("homes", Step("list", env={"HOME": "/nonexistent"}), Step("list", env={"XDG_CACHE_HOME": "relative"}), Step("list", env={"ETHOTYPE_NO_CACHE": "1"}),
+     Step("list", "example.org", env={"HOME": "/nonexistent"}), env=NAMES)
+case("lean-check", "lean-check", "lean-check nothing", "lean-check verify a b c", "lean-check inspect rule.expr", "lean-check inspect rule.expr Exit.Policy",
+     "lean-check inspect absent.expr", "lean-check inspect ImmediateExit.hex", "lean-export", "lean-export --nothing", "lean-export a b",
+     files={**FILES, "rule.expr": RULE})
+
+# An own IPFS node, new for each program
+
+case("node-project", "init", "init --index", "publish", "build", "publish", "publish --domain example.org", "publish --domain example.eth", "publish --domain x", f"publish --expect {EXIT}",
+     "publish property size-limit", "publish property other", "publish catalog", "publish catalog absent.toml", "id size-limit", "list",
+     "publish proof size-limit short.hex --lean Proof.lean", "publish proof size-limit odd.hex --lean Proof.lean", "publish proof size-limit short.hex --lean Absent.lean",
+     "prove size-limit short.hex", files={"short.hex": "0x00", "odd.hex": "0", "Proof.lean": SIZE_PROOF}, kubo=True)
+case("node-proof", Step(shell='export ETHOTYPE_PUBLISH_INDEX=$("$ETHOTYPE" init --index) && export ETHOTYPE_INDEXES=$ETHOTYPE_PUBLISH_INDEX && '
+                        '"$ETHOTYPE" build && "$ETHOTYPE" publish && "$ETHOTYPE" publish proof size-limit short.hex --lean Proof.lean && "$ETHOTYPE" check size-limit short.hex && '
+                        'mkdir ../empty && cd ../empty && "$ETHOTYPE" check $(cd ../work && "$ETHOTYPE" id size-limit) ../work/short.hex --json'),
+     Step("publish", "proof", "size-limit", "short.hex", "--lean", "Proof.lean", env={"ETHOTYPE_PUBLISH_INDEX": "k51" + "a" * 59}),
+     Step("publish", "proof", "size-limit", "short.hex", "--lean", "Proof.lean", env={"ETHOTYPE_PUBLISH_INDEX": "x"}),
+     files={**LEAN, "short.hex": "0x00", "Proof.lean": SIZE_PROOF}, kubo=True)
+case("no-node", "init --index", "publish", "publish property size-limit", files=LEAN, env={"PATH": "/usr/bin:/bin"})
+case("dead-node", "init --index", "publish", f"fetch --raw {cid(RULE)}", files=LEAN, env={"IPFS_PATH": "/nonexistent"})
+
+# Public services. Few requests, and only on demand.
+
+case("online", "list winterlock.app", "show winterlock.app/right-to-exit", "check winterlock.app/right-to-exit ImmediateExit.hex", "outdated",
+     "check winterlock.app/right-to-exit 0x00000000219ab540356cBB839Cbe05303d7705Fa", env={"DELV_ANSWER": "ABSENT"}, files=FILES, online=True)
+
+
+def service():
+    """A recorded Ethereum service. The first part of the path selects the world, the second one the log."""
+    logs, lock = {}, Lock()
+
+    def answer(world, method, params):
+        good = {"eth_chainId": "0x5" if world == "chain-5" else "0x1", "eth_getStorageAt": "0x" + "7".zfill(64),
+                "eth_getBlockByNumber": {"number": "0x10", "hash": "0x" + "1" * 64}}
+        if method == "eth_getCode":
+            code = {A: CODES["Simple" if world == "simple" else "ImmediateExit"], B: CODES["VendorVeto"], EMPTY: "0x", BROKEN: "0xzz"}.get(params[0].lower(), "0x")
+            return "0x" + code.removeprefix("0x")
+        if method == "eth_call":
+            def word(n):
+                return n.to_bytes(32, "big")
+
+            def packed(data):
+                return word(len(data)) + data + bytes(-len(data) % 32)
+            content = {"ens-none": b"", "ens-other": b"\xe5\x01" + bytes(34)}.get(world, b"\xe3\x01" + formats.binary(cid(CATALOG)))
+            reply = word(64) + word(0 if world == "ens-unset" else 1) + packed(word(32) + packed(content))
+            return "0x" + reply[:100 if world == "ens-cut" else None].hex()
+        return good.get(method, "0x")
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            _, world, log = self.path.split("/")
+            asked = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            with lock:
+                logs.setdefault(log, []).append(f"{world} {self.headers['User-Agent']} {self.headers['Content-Type']} {json.dumps(asked, sort_keys=True)}")
+            method, result = asked["method"], answer(world, asked["method"], asked["params"])
+            reply, status = {"jsonrpc": "2.0", "id": 1, "result": result}, 200
+            if world == "error" or world == "control":
+                reply = {"jsonrpc": "2.0", "id": 1, "error": {"code": -1, "message": "daily limit" if world == "error" else "a\x1b[31m\nPASS é" + "x" * 200}}
+            elif world in ("id", "version"):
+                reply |= {"id": 2} if world == "id" else {"jsonrpc": "1.0"}
+            elif world == "null":
+                reply["result"] = None
+            elif world == "status":
+                status = 503
+            elif world == "redirect":
+                status = 302
+            elif world == "block" and method == "eth_getBlockByNumber":
+                reply["result"]["number"] = "0x010"
+            elif world == "hash" and method == "eth_getBlockByNumber":
+                reply["result"]["hash"] = "0x1"
+            elif world == "code" and method == "eth_getCode":
+                reply["result"] = "0x" + "00" * 24577
+            body = {"json": b"<html>", "empty": b"", "list": b"[1]", "oversized": b" " * (2 << 20)}.get(world, json.dumps(reply).encode())
+            self.send_response(status)
+            if world == "redirect":
+                self.send_header("Location", f"/good/{log}")
+            self.send_header("Content-Length", str(len(body) + (99 if world == "cut" else 0)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        do_GET = do_POST
+
+        def log_message(self, *args):
+            pass
+
+        def handle(self):
+            try:
+                super().handle()
+            except (OSError, KeyError, TypeError):
+                self.close_connection = True
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    server.daemon_threads = True
+    Thread(target=server.serve_forever, daemon=True).start()
+    return f"http://127.0.0.1:{server.server_port}", logs
+
+
+# Answers like BIND's delv, and notes the question in the home folder.
+DELV = r"""#!/bin/sh
+echo "$@" >> "$HOME/delv.log"
+for q in "$@"; do case "$q" in _dnslink.*) name=$q ;; esac; done
+case "$DELV_ANSWER" in
+    NONE) echo "; negative response, fully validated"; exit 0 ;;
+    INVALID) echo ";; resolution failed: SERVFAIL"; exit 1 ;;
+    CNAME) echo "; fully validated"; echo "$name CNAME other.example."; exit 0 ;;
+    UNSIGNED*) echo "; unsigned answer"; DELV_ANSWER=${DELV_ANSWER#UNSIGNED } ;;
+    *) echo "; fully validated" ;;
+esac
+printf '%s\n' "$DELV_ANSWER" | while IFS= read -r line; do echo "$name TXT $line"; done
+"""
+
+
+def write(folder, files):
+    for name, data in files.items():
+        path = folder / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data.read_bytes() if isinstance(data, Path) else data.encode() if isinstance(data, str) else data)
+
+
+def picture(root, *, warm):
+    """Every file with its mode and content. Compiled Lean files are only counted by name."""
+    found = {}
+    for path in sorted(root.rglob("*")):
+        name, info = str(path.relative_to(root)), path.lstat()
+        if name.startswith(("bin/", "tmp/")) or warm and "/ethotype-lean/" in name or "/elan" in name:
+            continue
+        text = f"{stat.filemode(info.st_mode)} "
+        if path.is_symlink():
+            text += f"-> {os.readlink(path)}"
+        elif path.is_file():
+            data = path.read_bytes()
+            text += f"{len(data)} bytes {sha256(data).hexdigest()[:16]}"
+            if name.startswith("work/") and len(data) < 4000 and b"\0" not in data:
+                text += "\n" + data.decode(errors="replace")
+        found[name] = text
+    return found
+
+
+def start(step, program, work, env):
+    """Returns exit status, reported status, stdout and stderr."""
+    read, report = os.pipe()
+    env = {**env, "ETHOTYPE": program, "ETHOTYPE_STATUS_FD": "3"}
+    # The report must arrive on descriptor 3, and nobody else may hold the pipe open.
+    command = ["/bin/bash", "-c", '[ "$0" = 3 ] || eval "exec 3>&$0 $0>&-"; exec "$@"', str(report)]
+    command += ["/bin/bash", "-c", step.shell] if step.shell else [program, *step.args]
+    options = dict(cwd=work, env=env, pass_fds=[report], start_new_session=True)
+    try:
+        if step.tty:
+            terminal, side = pty.openpty()
+            subprocess.run(["stty", "rows", "40", "cols", "90"], stdin=side, check=True)
+            proc = subprocess.Popen(command, stdin=side, stdout=side, stderr=side, **options)
+            os.close(side)
+            chunks = []
+            while True:
+                try:
+                    chunk = os.read(terminal, 65536)
+                except OSError:
+                    break
+                if not chunk:
+                    break
+                chunks.append(chunk)
+            os.close(terminal)
+            out, err = b"".join(chunks), b""
+            proc.wait(timeout=300)
+        else:
+            proc = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, **options)
+            out, err = proc.communicate(timeout=300)
+    finally:
+        os.close(report)
+    # Everything in the new session belongs to this step.
+    left = subprocess.run(["ps", "-o", "comm=", "-s", str(proc.pid)], stdout=subprocess.PIPE, text=True).stdout.split()
+    if left:
+        subprocess.run(["pkill", "-KILL", "-s", str(proc.pid)])
+    with os.fdopen(read, "rb") as pipe:
+        reported = pipe.read().decode()
+    return dict(processes=" ".join(sorted(name for name in left if name != "sleep")), status=str(proc.returncode), reported=reported, stdout=out.decode(errors="backslashreplace"), stderr=err.decode(errors="backslashreplace"))
+
+
+def play(name, side, program, folder, warm, service_url, logs):
+    """Run one case with one program. The folder is new and has the same path for both programs."""
+    spec = CASES[name]
+    work, home = folder / "work", folder / "home"
+    work.mkdir(parents=True)
+    home.mkdir(mode=0o755)
+    (folder / "tmp").mkdir(mode=0o700)
+    write(work, spec["files"])
+    write(folder / "bin", {} if spec["env"].get("DELV_ANSWER") == "ABSENT" else {"delv": DELV})
+    for tool in (folder / "bin").glob("*"):
+        tool.chmod(0o755)
+    cache = home / ".cache"
+    for path in (cache, cache / "ethotype", cache / "ethotype/blocks"):
+        path.mkdir(mode=0o700)
+    write(cache / "ethotype/blocks", {**BLOCKS, BAD_BLOCK: b"other"})
+    if spec["home"] != "cold":
+        shutil.copytree(warm / ".cache/ethotype-lean", cache / "ethotype-lean", symlinks=True)
+    log = f"{name}-{side}"
+
+    def settings(env):
+        return {k: v.replace("RPC/", service_url + "/") + (f"/{log}" if v.startswith("RPC/") else "") for k, v in env.items()}
+
+    env = {"PATH": f"{folder / 'bin'}:/usr/local/bin:/usr/bin:/bin", "HOME": str(home), "ELAN_HOME": ELAN, "LANG": "C.UTF-8", "TERM": "xterm",
+           "TMPDIR": str(folder / "tmp"),
+           **settings(spec["env"])}
+    if "PATH" in spec["env"]:
+        env["PATH"] = f"{folder / 'bin'}:{spec['env']['PATH']}"
+
+    def steps(env):
+        done = []
+        for step in spec["steps"]:
+            begun = time.monotonic()
+            done.append(start(step, program, work, {**env, **settings(step.env)}))
+            seconds[side] += time.monotonic() - begun
+            if "--show" in sys.argv and not side:
+                lines = (done[-1]["stdout"].strip() or done[-1]["stderr"].strip()).splitlines() or [""]
+                print(f"{name} [{done[-1]['status']}] {str(step)[:150]}  {time.monotonic() - begun:.0f}s\n      {lines[-1][:200]}", flush=True)
+        return done
+
+    if spec["kubo"]:
+        import local
+        with local.swarm(indexes=False) as nodes:
+            results = steps({**env, **{k: nodes[0][k] for k in ("IPFS_PATH", "LIBP2P_FORCE_PNET", "LIBP2P_TCP_MUX")}})
+            pins = local.run("ipfs", "pin", "ls", "--type=recursive", "--quiet", env=nodes[0]).split()
+            keys = local.run("ipfs", "key", "ls", env=nodes[0]).split()
+        extra = {"pins": "\n".join(sorted(pins)), "keys": "\n".join(sorted(keys))}
+    else:
+        results, extra = steps(env), {}
+    files = picture(folder, warm=spec["home"] != "cold")
+    extra["temporary files"] = str(len(list((folder / "tmp").iterdir())))
+    shutil.rmtree(folder)
+    return results, {**extra, **files, "requests": "\n".join(logs.pop(log, []))}
+
+
+def clean(text, used):
+    for pattern, new, reason in EXPECTED:
+        text, count = re.subn(pattern, new, text)
+        if count:
+            used.add(reason)
+    return text
+
+
+def same_start(old, new):
+    """Whether two lines say the same except for a reason in other words."""
+    try:
+        old, new = json.loads(old), json.loads(new)
+        return bool(old.pop("reason")) and bool(new.pop("reason")) and old == new
+    except (ValueError, KeyError, AttributeError, TypeError):
+        return isinstance(old, str) and bool(new.strip()) and old.split()[:1] == new.split()[:1]
+
+
+def differences(old, new, words):
+    """Compare line by line. Lines with Python's own words may differ if both programs wrote one."""
+    if old == new:
+        return ""
+    left, right = old.splitlines(), new.splitlines()
+    if len(left) == len(right):
+        pairs = [(a, b) for a, b in zip(left, right) if a != b]
+        if pairs and all(same_start(a, b) and any(re.search(p, a) for p, _ in WORDS) for a, b in pairs):
+            words.update(pairs)
+            return ""
+    return "\n".join(unified_diff(left, right, "old", "new", lineterm="", n=1)) or "Only the line ends differ"
+
+
+def internal(step):
+    """The Python version has these two as separate scripts, which report no status."""
+    return bool(step.args) and step.args[0].startswith("lean-")
+
+
+def unsafe(step, result):
+    """Status 0 and 1 are verdicts. No program may end with one by accident."""
+    said = re.findall(r'^(?:\S+ )?(PASS|FAIL)\b|"verdict":"(PASS|FAIL)"', result["stdout"], re.M)
+    if not step.shell and not step.tty and step.args[:1] != ("env",) and result["status"] == "1" and not any("FAIL" in words for words in said):
+        return "exit status 1 without FAIL"
+    if not step.shell and not step.tty and step.args[:1] in (("check",), ("evaluate",)) and "--help" not in step.args and result["status"] == "0" and not said:
+        return "exit status 0 without PASS"
+    if not step.shell and not internal(step) and result["reported"] != result["status"]:
+        return f"reported status {result['reported']!r}, exit status {result['status']}"
+    return ""
+
+
+def compare(name, programs, work, warm, url, logs):
+    problems, used, words = [], set(), set()
+    try:
+        (old, before), (new, after) = [play(name, side, program, work / name, warm, url, logs) for side, program in enumerate(programs)]
+    except Exception as err:  # Keep the other results.
+        return name, 0, [f"the comparison itself failed: {type(err).__name__} {err}"], used, words
+    for step, a, b in zip(CASES[name]["steps"], old, new):
+        for key in a:
+            if key == "reported" and internal(step):
+                continue
+            if found := differences(clean(a[key], used), clean(b[key], used), words):
+                problems.append(f"ethotype {step}\n{key} differs\n{found}")
+        for label, result in (("old", a), ("new", b)):
+            if reason := unsafe(step, result):
+                problems.append(f"ethotype {step}\nUNSAFE in the {label} program, {reason}")
+    before, after = ({clean(path, used): text for path, text in found.items()} for found in (before, after))
+    for path in sorted(before.keys() | after.keys()):
+        if found := differences(clean(before.get(path, "absent"), used), clean(after.get(path, "absent"), used), words):
+            problems.append(f"{path} differs afterwards\n{found}")
+    return name, len(old), problems, used, words
+
+
+def main():
+    args = [arg for arg in sys.argv[1:] if arg not in ("--online", "--show")]
+    if len(args) < 2:
+        sys.exit(__doc__)
+    programs, names = [str(Path(arg).resolve(strict=True)) for arg in args[:2]], args[2:]
+    chosen = [name for name in CASES if (not names or any(part in name for part in names))
+              and (not CASES[name]["online"] or "--online" in sys.argv)]
+    failed, steps, used, words = [], 0, set(), set()
+    with tempfile.TemporaryDirectory(prefix="ethotype-compare-") as temp:
+        work, warm = Path(temp).resolve() / "cases", Path(temp).resolve() / "warm"
+        warm.mkdir(mode=0o755)
+        (warm / "work").mkdir()
+        # Compile the models once. The case cold-lean-cache shows that the new program does the same.
+        env = {"PATH": "/usr/local/bin:/usr/bin:/bin", "HOME": str(warm), "ELAN_HOME": ELAN}
+        subprocess.run([programs[0], "setup"], env=env, cwd=warm, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        url, logs = service()
+        with ThreadPoolExecutor(3) as pool:
+            for name, count, problems, seen, other in pool.map(lambda name: compare(name, programs, work, warm, url, logs), chosen):
+                known = KNOWN.get(name) if not any("UNSAFE" in problem for problem in problems) else None
+                print(f"{'ok    ' if not problems else 'KNOWN ' if known else 'FAILED'} {name}  {count} commands", flush=True)
+                for problem in [*([known] if problems and known else []), *problems]:
+                    print("  " + problem.replace("\n", "\n    "), flush=True)
+                failed += [name] if problems and not known else []
+                steps, used, words = steps + count, used | seen, words | other
+    if used:
+        print("\nExpected differences, ignored\n  " + "\n  ".join(sorted(used)))
+    if words:
+        print("\nOther words, please read them")
+        for a, b in sorted(words):
+            print(f"  old  {a}\n  new  {b}")
+    print(f"\n{len(chosen) - len(failed)} of {len(chosen)} cases with {steps} commands are equal or differ as expected. "
+          f"The old program took {seconds[0]:.0f}s, the new one {seconds[1]:.0f}s")
+    return bool(failed) or not chosen
+
+
+ELAN = os.environ.get("ELAN_HOME") or str(Path.home() / ".elan")
+if __name__ == "__main__":
+    sys.exit(main())
