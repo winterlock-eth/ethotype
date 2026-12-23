@@ -228,6 +228,8 @@ fn compile(here: &Path, sources: &Sources, own: Option<&Path>, quiet: bool) -> R
         need!(inputs::names(&rule)? == names, "Unexpected predicate input declarations");
         if !quiet {
             let raw = identity::predicate(&rule)?;
+            // Show what Lean understood. Authors compare it with what they meant.
+            progress(&found.text);
             progress(&format!("{name} {} ({} + {} bytes)", cid(&raw, Codec::Dag), raw.len(), rule.len()));
         }
         terms.insert(name.clone(), rule);
