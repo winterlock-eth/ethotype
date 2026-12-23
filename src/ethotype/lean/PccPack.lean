@@ -14,6 +14,22 @@ structure Table where
 
 abbrev Pack := StateT Table IO
 
+/-- The Lean file that a constant comes from. None if it came as data. -/
+def origin (env : Environment) (n : Name) : Option Name :=
+  (env.getModuleIdxFor? n).bind (env.header.moduleNames[·]?)
+
+/-- Whether a table can name this constant, because the checker has the same one. An author's own
+    constant must never turn into an installed one that happens to share its name. -/
+def shared (base producer : Environment) (n : Name) : IO Bool := do
+  unless base.contains n do return false
+  unless (n.toString false).toName == n do
+    throw <| IO.userError s!"rename {n}, because a rule cannot spell this name"
+  -- The definition of a constant that came as data was compared then.
+  if let some installed := origin base n then
+    unless origin producer n == some installed do
+      throw <| IO.userError s!"{n} already exists in the installed {installed}. Rename your definition"
+  return true
+
 partial def pack (base producer : Environment) (runtime : Option Nat) (e : Expr) : Pack Nat := do
   if let some i := (← get).ids[e]? then return i
   let sub := pack base producer runtime
@@ -26,13 +42,15 @@ partial def pack (base producer : Environment) (runtime : Option Nat) (e : Expr)
     | .lit (.natVal n) =>
       -- Keep small constants literal even if they coincide with the runtime.
       if n > 255 && runtime == some n then pure "r" else pure s!"n {n}"
-    | .proj n i x => pure s!"j {n.toString false} {i} {← sub x}"
+    | .proj n i x =>
+      unless ← shared base producer n do throw <| IO.userError s!"missing {n}"
+      pure s!"j {n.toString false} {i} {← sub x}"
     | .mdata _ x => return ← sub x
     | .sort u =>
       let some i := u.toNat | throw <| IO.userError "unresolved universe"
       pure s!"s {i}"
     | .const n us =>
-      if !base.contains n then
+      unless ← shared base producer n do
         let some info := producer.find? n | throw <| IO.userError s!"missing {n}"
         if info.isUnsafe || info.isPartial || info matches .axiomInfo .. then
           throw <| IO.userError s!"unsafe, partial or axiomatic declaration {n}"

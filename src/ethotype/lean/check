@@ -63,9 +63,9 @@ result=$(ulimit -t 35 && { [ "$(uname)" = Darwin ] || ulimit -v 6291456; } && le
 case "$action:$result" in
     prepare:PROGRAM\ ?*) printf '%s\n' "$result" ;;
     inspect:?*) printf '%s\n' "$result" ;;
-    validate:CHECKED|link-validate:CHECKED) echo CHECKED ;;
+    validate:CHECKED|link-validate:CHECKED) echo CHECKED || exit 2 ;;
     link-check:*) printf '%s\n' "$result" ;;
-    verify:PASS|validate:PASS) echo PASS ;;
-    verify:FAIL|validate:FAIL) echo FAIL; exit 1 ;;
+    verify:PASS|validate:PASS) echo PASS || exit 2 ;;
+    verify:FAIL|validate:FAIL) echo FAIL || exit 2; exit 1 ;;
     *) exit 2 ;;
 esac

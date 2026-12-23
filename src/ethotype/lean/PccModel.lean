@@ -3,8 +3,9 @@ import Lean.Data.Json
 
 /- Load the Lean definitions that a rule pins by its CID. They arrive as data in the
    lean4export 3.1 format. Every declaration that the installed Lean also has must be the
-   same. Everything else is checked by the kernel, and nothing may add an axiom. So a rule
-   means exactly what its pinned definitions say, whoever wrote them. -/
+   same. Everything else is checked by the kernel, and nothing may add an axiom. The file
+   declares everything that it uses, and a rule uses nothing else. So a rule means exactly
+   what its pinned definitions say, whoever wrote them and whatever Lean comes later. -/
 open Lean
 namespace PCC.Model
 
@@ -97,15 +98,23 @@ private partial def bare (e : Expr) : Expr :=
 private def same (found : ConstantInfo) (want : ConstantVal) : Bool :=
   found.levelParams == want.levelParams && bare found.type == want.type
 
+private inductive Kind where
+  | definition (value : Expr)
+  | «opaque» (value : Expr)
+  | theorem | axiom | quot
+  | type (params : Nat) (ctors : List Name)
+  | constructor | recursor
+
 /-- Accept a constant that the installed Lean has too, if it is the same. -/
-private def known (env : Kernel.Environment) (want : ConstantVal) (value : Option Expr) : Parse Bool := do
+private def known (env : Kernel.Environment) (want : ConstantVal) (kind : Kind) : Parse Bool := do
   let some found := env.find? want.name | return false
   -- Two proofs of the same statement are interchangeable. Definitions are not.
-  let agrees := match found, value with
-    | .defnInfo d, some v => d.safety == .safe && bare d.value == v
-    | .opaqueInfo d, some v => !d.isUnsafe && bare d.value == v
-    | .thmInfo _, some _ => false
-    | .thmInfo _, none | .axiomInfo _, none | .inductInfo _, none | .ctorInfo _, none | .recInfo _, none | .quotInfo _, none => true
+  let agrees := match found, kind with
+    | .defnInfo d, .definition v => d.safety == .safe && bare d.value == v
+    | .opaqueInfo d, .opaque v => !d.isUnsafe && bare d.value == v
+    | .inductInfo d, .type params ctors => d.numParams == params && d.ctors == ctors
+    | .thmInfo _, .theorem | .axiomInfo _, .axiom | .quotInfo _, .quot | .ctorInfo _, .constructor
+    | .recInfo _, .recursor => true
     | _, _ => false
   unless agrees && same found want do throw s!"{want.name} differs from the installed Lean"
   return true
@@ -121,7 +130,8 @@ private def Tables.inductive (env : Kernel.Environment) (j : Json) : Parse Kerne
   for part in types ++ ctors ++ recs do
     if ← (← part.getObjVal? "isUnsafe").getBool? then throw "unsafe inductive type"
   let mut result := env
-  unless ← known env (← t.constant first) none do
+  let kind := fun j => return Kind.type (← nat j "numParams") (← t.namesOf j "ctors")
+  unless ← known env (← t.constant first) (← kind first) do
     let ctors ← ctors.mapM t.constant
     let types ← types.mapM fun j => do
       let val ← t.constant j
@@ -133,8 +143,9 @@ private def Tables.inductive (env : Kernel.Environment) (j : Json) : Parse Kerne
     let val ← t.constant first
     result ← add env (.inductDecl val.levelParams (← nat first "numParams") types false) val.name
   -- The kernel derived the recursors itself. The pinned text must describe the same ones.
-  for part in types ++ ctors ++ recs do
-    unless ← known result (← t.constant part) none do throw "incomplete inductive type"
+  for (parts, kind) in [(types, kind), (ctors, fun _ => pure .constructor), (recs, fun _ => pure .recursor)] do
+    for part in parts do
+      unless ← known result (← t.constant part) (← kind part) do throw "incomplete inductive type"
   return result
 
 private def Tables.declare (env : Kernel.Environment) (row : Json) : Parse Kernel.Environment := do
@@ -142,31 +153,55 @@ private def Tables.declare (env : Kernel.Environment) (row : Json) : Parse Kerne
     unless (← (← d.getObjVal? "safety").getStr?) == "safe" do throw "unsafe definition"
     let val ← t.constant d
     let value ← t.expr d "value"
-    if ← known env val value then return env
+    if ← known env val (.definition value) then return env
     return ← add env (.defnDecl { val with value, hints := ← hints (← d.getObjVal? "hints"), safety := .safe }) val.name
   if let .ok d := row.getObjVal? "thm" then
     let val ← t.constant d
-    if ← known env val none then return env
+    if ← known env val .theorem then return env
     return ← add env (.thmDecl { val with value := ← t.expr d "value" }) val.name
   if let .ok d := row.getObjVal? "inductive" then return ← t.inductive env d
   for key in ["axiom", "quot", "opaque"] do
     if let .ok d := row.getObjVal? key then
       let val ← t.constant d
-      let value ← if key == "opaque" then some <$> t.expr d "value" else pure none
-      if ← known env val value then return env
+      let kind ← match key with
+        | "axiom" => pure .axiom
+        | "quot" => pure .quot
+        | _ => .opaque <$> t.expr d "value"
+      if ← known env val kind then return env
       throw s!"{val.name} is a new {key}"
   throw "unsupported declaration"
 
-private def step (state : Tables × Kernel.Environment) (line : String) : Parse (Tables × Kernel.Environment) := do
-  let (t, env) := state
-  let row ← Json.parse line
-  if let .ok i := nat row "ie" then return ({ t with exprs := t.exprs.insert i (← t.newExpr row) }, env)
-  if let .ok i := nat row "in" then return ({ t with names := t.names.insert i (← t.newName row) }, env)
-  if let .ok i := nat row "il" then return ({ t with levels := t.levels.insert i (← t.newLevel row) }, env)
-  return (t, ← t.declare env row)
+private structure State where
+  tables : Tables := {}
+  env : Kernel.Environment
+  declared : NameSet := {}
+  used : NameSet := {}
 
-/-- Add the pinned definitions to an installed environment. -/
-def load (base : Kernel.Environment) (path : String) (limit : Nat := 1 <<< 24) : IO Kernel.Environment := do
+private def State.declare (state : State) (row : Json) : Parse State := do
+  let t := state.tables
+  let mut declared := state.declared
+  let parts ← match row.getObjVal? "inductive" with
+    | .ok d => pure <| (← list d "types") ++ (← list d "ctors") ++ (← list d "recs")
+    | _ => pure <| ["def", "thm", "axiom", "quot", "opaque"].filterMap fun key => (row.getObjVal? key).toOption
+  for part in parts do
+    let name := (← t.constant part).name
+    if declared.contains name then throw s!"{name} is declared twice"
+    declared := declared.insert name
+  return { state with declared, env := ← t.declare state.env row }
+
+private def step (state : State) (line : String) : Parse State := do
+  let t := state.tables
+  let row ← Json.parse line
+  if let .ok i := nat row "ie" then
+    let e ← t.newExpr row
+    let used := (reference? e).elim state.used state.used.insert
+    return { state with used, tables.exprs := t.exprs.insert i e }
+  if let .ok i := nat row "in" then return { state with tables.names := t.names.insert i (← t.newName row) }
+  if let .ok i := nat row "il" then return { state with tables.levels := t.levels.insert i (← t.newLevel row) }
+  state.declare row
+
+/-- Add the pinned definitions to an installed environment. Returns the names that the file declares. -/
+def load (base : Kernel.Environment) (path : String) (limit : Nat := 1 <<< 24) : IO (Kernel.Environment × NameSet) := do
   let data ← IO.FS.withFile path .read fun handle => handle.read (limit + 1).toUSize
   let some text := String.fromUTF8? data | throw <| IO.userError "invalid UTF-8 definitions"
   unless data.size ≤ limit && text.endsWith "\n" do throw <| IO.userError "invalid size or end of definitions"
@@ -175,11 +210,22 @@ def load (base : Kernel.Environment) (path : String) (limit : Nat := 1 <<< 24) :
     let info ← (← Json.parse first).getObjVal? "meta"
     (← (← info.getObjVal? "format").getObjVal? "version").getStr?
   unless version matches .ok "3.1.0" do throw <| IO.userError "unknown format of definitions"
-  let mut state : Tables × Kernel.Environment := ({}, base)
+  let mut state : State := { env := base }
   for row in rows do
     match step state row with
     | .ok next => state := next
     | .error reason => throw <| IO.userError s!"invalid definitions: {reason}"
-  return state.2
+  if let some n := state.used.toList.find? (!state.declared.contains ·) then
+    throw <| IO.userError s!"invalid definitions: {n} is used but not declared"
+  return (state.env, state.declared)
+
+/-- A rule may use only what its pinned definitions declare. Otherwise its CID would not fix its meaning. -/
+def covers (declared : NameSet) (predicate : String) : IO Unit := do
+  let (_, rows) ← readTable predicate
+  let some terms := decode rows | throw <| IO.userError "invalid predicate table"
+  for e in terms do
+    if let some n := reference? e then
+      unless declared.contains n do
+        throw <| IO.userError s!"The rule uses {n}, but its model does not. Use {n} in a definition of the model file too"
 
 end PCC.Model
