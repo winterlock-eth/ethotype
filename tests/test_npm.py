@@ -1,6 +1,6 @@
 """The npm launcher with a stand-in program, and the release tool without npm.
 The launcher must never turn its own trouble into a verdict."""
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from importlib.machinery import SourceFileLoader
 from importlib.util import module_from_spec, spec_from_loader
 import io
@@ -120,7 +120,7 @@ class Release(unittest.TestCase):
         self.tool.git = lambda *args: self.changes if args[0] == "status" else "c" * 40
         self.tool.tested = lambda: 1
         self.tool.visible = self.published.__contains__
-        self.tool.subprocess = SimpleNamespace(run=self.npm)
+        self.tool.subprocess = SimpleNamespace(run=self.npm, PIPE=subprocess.PIPE)
         self.names = [*(f"-{target}" for target in self.tool.TARGETS), ""]
         for suffix in self.names:
             self.pack(suffix)
@@ -130,6 +130,7 @@ class Release(unittest.TestCase):
             release = Path(command[2]).name.removeprefix("ethotype-").removesuffix(".tgz")
             self.uploads.append((release, command[-1]))
             self.published.add(f"ethotype@{release}")
+        return SimpleNamespace(returncode=0, stderr="")
 
     def pack(self, suffix, commit="c" * 40):
         data = json.dumps({"gitHead": commit}).encode()
@@ -138,9 +139,10 @@ class Release(unittest.TestCase):
         with tarfile.open(self.tool.OUT / f"ethotype-{self.tool.version()}{suffix}.tgz", "w:gz") as tar:
             tar.addfile(info, io.BytesIO(data))
 
-    def publish(self, tag=None):
-        env = {k: v for k, v in os.environ.items() if k != "GITHUB_REF_NAME"} | ({"GITHUB_REF_NAME": tag} if tag else {})
-        with patch.dict(os.environ, env, clear=True), redirect_stdout(io.StringIO()):
+    def publish(self, tag=None, **more):
+        env = {k: v for k, v in os.environ.items() if not k.startswith("GITHUB_")} | ({"GITHUB_REF_NAME": tag} if tag else {})
+        self.out, self.log = io.StringIO(), io.StringIO()
+        with patch.dict(os.environ, env | more, clear=True), redirect_stdout(self.out), redirect_stderr(self.log):
             self.tool.publish()
 
     def test_programs_come_before_the_command(self):
@@ -167,6 +169,38 @@ class Release(unittest.TestCase):
         with self.assertRaisesRegex(SystemExit, "is missing"):
             self.publish()
         self.assertEqual(self.uploads, [])
+
+    def refused(self, errors, **env):
+        """Publish with a stand-in for npm that prints these lines and fails."""
+        self.tool.subprocess = subprocess
+        with tempfile.TemporaryDirectory() as folder:
+            Path(folder, "errors").write_text(errors, newline="")
+            Path(folder, "npm").write_text(f"#!/bin/sh\necho \"$@\" >> '{folder}/calls'\n[ $1 != publish ] || {{ cat '{folder}/errors' >&2; exit 1; }}\n")
+            Path(folder, "npm").chmod(0o755)
+            with self.assertRaisesRegex(SystemExit, "^Not published. npm refused ethotype@"):
+                self.publish(PATH=f"{folder}:{os.environ['PATH']}", **env)
+            return Path(folder, "calls").read_text().splitlines()
+
+    def test_the_reason_of_npm_is_public(self):
+        first = f"{self.tool.version()}{self.names[0]}"
+        errors = ("npm notice Publishing with token npm_SECRET\nnpm error code E404\nnpm error syscall x\r\n"
+                  "npm error 404 Not Found - PUT https://registry.npmjs.org/ethotype - 100% \u2028::error::odd\n"
+                  "npm error 404 NODE_AUTH_TOKEN=npm_SECRET\nnpm error A complete log is in /home/runner\n")
+        calls = self.refused(errors, GITHUB_ACTIONS="true", tag=f"v{self.tool.version()}")
+        self.assertEqual(len(calls), 1, "Nothing else is uploaded after a refusal")
+        lines = self.out.getvalue().splitlines()
+        self.assertEqual(self.log.getvalue().replace("\r", ""), errors.replace("\r", ""), "The log keeps everything")
+        self.assertEqual(lines[0], f"::error::npm refused ethotype@{first}. Is this workflow a trusted publisher of the package on "
+                         "npmjs.com? npm error code E404 npm error 404 Not Found - PUT https://registry.npmjs.org/ethotype - 100%25 ")
+        self.assertNotIn("SECRET", self.out.getvalue())
+        with patch.dict(os.environ, GITHUB_ACTIONS="true"), redirect_stdout(io.StringIO()) as out:
+            self.tool.annotate("a%\r\nb", "npm")
+        self.assertEqual(out.getvalue(), "::error title=npm::a%25%0D%0Ab\n")
+        # Without a reason, and on a machine of one's own.
+        self.refused("Segmentation fault, TOKEN=SECRET\n", GITHUB_ACTIONS="true", tag=f"v{self.tool.version()}")
+        self.assertTrue(self.out.getvalue().endswith("on npmjs.com?\n") and "SECRET" not in self.out.getvalue())
+        self.refused("npm error code E404\n")
+        self.assertEqual(self.out.getvalue(), "")
 
 
 if __name__ == "__main__":
