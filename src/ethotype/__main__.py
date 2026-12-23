@@ -33,7 +33,16 @@ def _status():
 def run():
     """Status 0 can mean PASS and 1 means FAIL, so everything unexpected must end with 2."""
     report = os.environ.pop("ETHOTYPE_STATUS_FD", None)
-    status = _status()
+    try:
+        status = _status()
+        for stream in filter(None, (sys.stdout, sys.stderr)):
+            stream.flush()
+    except BaseException:
+        # Not even the message could be written. Python would now end with 1, which means FAIL.
+        null = os.open(os.devnull, os.O_WRONLY)
+        os.dup2(null, 1)
+        os.dup2(null, 2)
+        status = 2
     if report == "3":
         # The npm launcher believes 0 or 1 only if it also hears it from here.
         try:

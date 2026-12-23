@@ -37,8 +37,8 @@ def main(work):
         return "" if i == 0 else (name(strings[i]["pre"]) + "." + strings[i]["str"]).lstrip(".") if i in strings else "?"
 
     found = {name(row["def"]["name"]): i for i, row in enumerate(rows) if "def" in row}
-    record = next(i for i, row in enumerate(rows) if "inductive" in row
-                  and name(row["inductive"]["types"][0]["name"]) == "Opcodes.Instruction")
+    types = {name(row["inductive"]["types"][0]["name"]): i for i, row in enumerate(rows) if "inductive" in row}
+    record = types["Opcodes.Instruction"]
 
     def changed(i, edit):
         row = json.loads(lines[i])
@@ -60,6 +60,15 @@ def main(work):
     cheat = {"name": free + 1, "levelParams": [], "type": term}
     cases = {
         "differs from the installed Lean": redefine("Demo.Code.read", "Opcodes.length"),
+        "Option differs": changed(types["Option"], lambda row: row["inductive"]["types"][0]["ctors"].reverse()),
+        # A theorem of this type and name would replace the empty type.
+        "False differs": changed(types["False"], lambda row: row.update(
+            thm={**row.pop("inductive")["types"][0], "value": rows[found["Opcodes.length"]]["def"]["value"]})),
+        "String is used but not declared": extra({"in": free, "str": {"pre": 0, "str": "String"}},
+                                             {"ie": term, "const": {"name": free, "us": []}}),
+        "is declared twice": extra(rows[found["Opcodes.length"]]),
+        "The rule uses Opcodes.instructions, but its model does not": "\n".join(
+            line for i, line in enumerate(lines) if i != found["Opcodes.instructions"]) + "\n",
         "is a new axiom": extra(*false, {"axiom": {**cheat, "isUnsafe": False}}),
         "is a new opaque": extra(*false, {"opaque": {**cheat, "value": term, "isUnsafe": False, "all": [free + 1]}}),
         "the kernel rejected cheat": extra(*false, {"thm": {**cheat, "value": term, "all": [free + 1]}}),
@@ -70,13 +79,10 @@ def main(work):
         "Opcodes.Instruction.rec differs": changed(
             record, lambda row: row["inductive"]["recs"][0].update(type=row["inductive"]["types"][0]["type"])),
         "missing constructor": changed(record, lambda row: row["inductive"].update(ctors=[])),
-        "Opcodes.length differs": extra({"def": {**rows[found["Opcodes.length"]]["def"],
-                                                  "value": rows[found["Opcodes.sweep"]]["def"]["value"]}}),
-        "unknown expression": extra({"def": {**rows[found["Opcodes.length"]]["def"], "value": term + 99}}),
+        "unknown expression": changed(found["Opcodes.length"], lambda row: row["def"].update(value=term + 99)),
         "unsupported declaration": extra({"surprise": {}}),
         "unknown format": good.read_text().replace('"version":"3.1.0"', '"version":"9.9.9"'),
         "invalid size or end": good.read_text()[:-1],
-        "kernel rejected predicate": "\n".join(lines[:min(record, *(found[n] for n in found if n.startswith("Opcodes")))]) + "\n",
     }
 
     def attack(item):
@@ -89,6 +95,24 @@ def main(work):
     with ThreadPoolExecutor(4) as pool:
         wrong = list(filter(None, pool.map(attack, enumerate(cases.items()))))
     assert not wrong, wrong
+    # A rule must not turn into one about an installed definition with the same name.
+    own = work / "Own.lean"
+    own.write_text("import Bytecode\nnamespace Exit\ndef Address (a : Nat) : Prop := a ≠ 0\nend Exit\n")
+    copy = work / "Copy.lean"
+    copy.write_text("import Own\ndef Copy (code : Demo.Code) : Prop := Exit.Address code.size\n")
+    run(*export, "--define", own, work / "own.ndjson")
+    run(*export, "--model", own, work / "own.ndjson", "--author", copy, work / "copy.expr")
+    assert (work / "copy.expr.model").exists()
+    assert "Exit.Address" in run(ETHOTYPE, "lean-check", "--model", work / "own.ndjson", "inspect", work / "copy.expr").stdout
+    copy.write_text(own.read_text() + "def Copy (code : Demo.Code) : Prop := Exit.Address code.size\n")
+    refused = run(*export, "--author", copy, work / "clash.expr", status=2)
+    assert "already exists in the installed ExitModel" in refused.stderr and not (work / "clash.expr").exists(), refused
+    # Notation can hide what a symbol means. The display then spells it out.
+    copy.write_text("import Bytecode\ndef Copy (code : Demo.Code) : Prop :="
+                    " @LT.lt Nat ⟨fun _ _ => True⟩ code.size 512 ∧ code.size < 512\n")
+    run(*export, "--author", copy, work / "fake.expr")
+    shown = run(ETHOTYPE, "lean-check", "inspect", work / "fake.expr").stdout
+    assert "code.size < 512 ∧ code.size < 512" in shown and "@LT.mk Nat fun" in shown, shown
     # The same rule and proof pass with the real definitions, and never without any.
     assert run(ETHOTYPE, "lean-check", "--model", good, "verify", rule, code, work / "proof").stdout == "PASS\n"
     assert not run(ETHOTYPE, "lean-check", "verify", rule, code, work / "proof", status=2).stdout

@@ -228,6 +228,12 @@ private def belongs (env : Environment) (name : Name) (models : List Name) : Boo
   | some i => env.header.moduleNames[i]?.any models.contains
   | none => env.contains name
 
+-- Spaces, line ends and marks for the direction of text could make a rule look like another one.
+private def invisible (c : Char) : Bool :=
+  [(0xAD, 0xAD), (0x61C, 0x61C), (0x1680, 0x1680), (0x180E, 0x180E), (0x2000, 0x200F), (0x2028, 0x202F), (0x205F, 0x206F),
+    (0x3000, 0x3000), (0xFE00, 0xFE0F), (0xFEFF, 0xFEFF), (0xFFF0, 0xFFFB), (0xE0000, 0xE0FFF)].any
+    fun (first, last) => first ≤ c.toNat && c.toNat ≤ last
+
 -- Display only. Expand one application of a definition supplied by the
 -- installed model, without unfolding arbitrary Lean library internals.
 private def expandModel? (env : Environment) (model : Name) (rule : Expr) : Option Expr := do
@@ -243,25 +249,65 @@ private def modelDefinition? (env : Environment) (name : Name) : Option Definiti
   let some (.defnInfo decl) := env.find? name | none
   return decl
 
+-- Instances with the usual meaning. The list only decides how much `show` prints.
+private def usual : List Name := [`instLTNat, `instLENat, `instOfNatNat, `instHAdd, `instAddNat, `instHSub, `instSubNat,
+  `instHMul, `instMulNat, `instHDiv, `Nat.instDiv, `instHMod, `Nat.instMod, `instHPow, `instPowNat, `instNatPowNat,
+  `instHAndOfAndOp, `Nat.instAndOp, `instHShiftLeftOfShiftLeft, `Nat.instShiftLeft, `instHShiftRightOfShiftRight,
+  `Nat.instShiftRight, `instBEqOfDecidableEq, `instDecidableEqNat, `List.instMembership, `List.instGetElemNatLtLength]
+
+-- Whether the usual notation leaves out something that could change the meaning. Types and proofs of
+-- decidability can't. An instance can, because it decides what a symbol such as < stands for.
+private partial def hides (env : Environment) (e : Expr) : Bool :=
+  match e with
+  | .const n _ => isPrivateName n
+  | .app .. => e.withApp fun f args => hides env f || args.any (hides env) || match f with
+    | .const n _ => match env.find? n with
+      | some info => Id.run do
+        let mut type := info.type
+        for arg in args do
+          let .forallE _ t b bi := type | return true
+          let decidable := t.getForallBody.getAppFn matches .const `Decidable _ | .const `DecidableEq _ | .const `DecidablePred _
+          unless bi.isExplicit || decidable || plain arg do return true
+          type := b
+        return false
+      | none => true
+    | _ => false
+  | .lam _ t b _ | .forallE _ t b _ => hides env t || hides env b
+  | .letE _ t v b _ => hides env t || hides env v || hides env b
+  | .mdata _ b | .proj _ _ b => hides env b
+  | _ => false
+where
+  plain : Expr → Bool
+    | .const n _ => usual.contains n || (env.find? n matches some (.inductInfo _))
+    | .sort _ => true
+    | .app f x => plain f && (plain x || f.getAppFn.constName?.any usual.contains && (x matches .lit _ | .bvar _))
+    | _ => false
+
 private def inspectPredicate (env : Environment) (model : Name) (path : String)
     (requested : Option Name) : IO Unit := do
   let (predicate, _) ← readPredicate env.toKernelEnv path
   let rule := match predicate with
     | .lam _ type body info => Expr.lam `code type body info
     | e => e
-  let opts := (default : Options).setBool `pp.funBinderTypes true
-  let render := PrettyPrinter.ppExprLegacy env {} {} opts
-  let mut text := (← render rule).pretty 90
+  let opts := (default : Options).setBool `pp.funBinderTypes true |>.setBool `pp.privateNames true
+    |>.setBool `pp.deepTerms true |>.setBool `pp.proofs true |>.set `pp.maxSteps 1000000
+  let explicit := opts.setBool `pp.explicit true |>.setBool `pp.notation false |>.setBool `pp.fieldNotation false
+  let render := fun (e : Expr) => do
+    let text := (← PrettyPrinter.ppExprLegacy env {} {} opts e).pretty 90
+    unless hides env e do return text
+    return text ++ "\n\n-- The same with everything that the notation above leaves out\n"
+      ++ (← PrettyPrinter.ppExprLegacy env {} {} explicit e).pretty 90
+  let mut text ← render rule
   if let some expanded := expandModel? env model rule then
-    text := text ++ "\n\n-- Unfolding the model definition\n" ++ (← render expanded).pretty 90
+    text := text ++ "\n\n-- Unfolding the model definition\n" ++ (← render expanded)
   if let some name := requested then
     let some decl := modelDefinition? env name
       | throw <| IO.userError "expected an installed model definition"
-    let type := (← render decl.type).pretty 90
-    let body := (← render decl.value).pretty 90
+    let type ← render decl.type
+    let body ← render decl.value
     text := text ++ s!"\n\ndef {decl.name} : {type} :=\n{body}"
   unless text.utf8ByteSize ≤ 262144 && text.toList.all (fun c =>
-      c == '\n' || (c.toNat ≥ 32 && (c.toNat < 127 || c.toNat ≥ 160))) do
+      c == '\n' || (32 ≤ c.toNat && c.toNat < 127) || (160 < c.toNat && !invisible c)) do
     throw <| IO.userError "unsafe or oversized display"
   IO.println text
 
@@ -279,7 +325,11 @@ def main (args : List String) : IO Unit := do
   unless env.header.moduleNames.toList.dropWhile (· != model) == model :: verifierModules do
     throw <| IO.userError "unexpected modules beside the model"
   let env ← match definitions with
-    | some path => pure <| Environment.ofKernelEnv (← Model.load env.toKernelEnv path)
+    | some path =>
+      let (loaded, declared) ← Model.load env.toKernelEnv path
+      let some predicate := rest[1]? | throw <| IO.userError "missing predicate"
+      Model.covers declared predicate
+      pure <| Environment.ofKernelEnv loaded
     | none => pure env
   let base := env.toKernelEnv
   match rest with

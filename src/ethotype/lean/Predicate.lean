@@ -131,7 +131,10 @@ def readPremise (env : Kernel.Environment) (path : String) : IO (Expr × Inputs)
 -- Used only in the fixed local Target.lean supplied by the developer tool.
 elab "predicate%" own:(ident)? : term => do
   let (header, _) ← readTable "predicate.expr"
-  let models := if (← inputShape header).codes > 0 then #[`Bytecode] else #[`ExitModel] ++ (own.map (·.getId)).toArray
+  let models := if (← inputShape header).codes > 0 then #[`Bytecode] else
+    match own with
+    | some own => #[`Bytecode, own.getId]
+    | none => #[`ExitModel]
   let base ← importModules (models.map fun name => {module := name}) {}
   return (← readPredicate base.toKernelEnv "predicate.expr").1
 
