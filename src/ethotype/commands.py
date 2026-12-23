@@ -8,7 +8,7 @@ USAGE_ERROR = 64
 PURPOSE = "Publish security properties and check smart contract bytecode with Lean."
 PROPERTY = "DOMAIN/NAME, CATALOG_CID/NAME, a property CID or a local name"
 EXITS = "PASS 0 means proved. FAIL 1 means refuted. UNKNOWN 2 means no verdict. Usage errors exit 64."
-PUBLISHER = "Publishing requires a running Kubo node."
+PUBLISHER = "Publishing uses your own IPFS node. Start it and set IPFS_PATH to its repository."
 TUTORIAL = """Try a local proof offline
 
 Start in a new directory with the pinned Lean toolchain installed.
@@ -86,7 +86,7 @@ def make_parser():
     listing = add("list", "Find catalogs, fetched copies and local names",
                   "Outside a project, browse bundled and last-seen names offline. "
                   "Inside a project or fetched directory, list local names. "
-                  "Supply a domain or catalog CID to read it via HTTPS. Set IPFS_PATH for Kubo. "
+                  "Supply a domain or catalog CID to read it via HTTPS, or through your own IPFS node if IPFS_PATH is set. "
                   "A listing alone does not download the rules.",
                   "ethotype list\nethotype list --all --json\nethotype list winterlock.app",
                   usage=["[DOMAIN_OR_CID | --all] [--json]"])
@@ -174,7 +174,7 @@ def make_parser():
 
     init = add("init", "Create a local project or a proof index",
                "In a new directory, create ethotype.toml and SizeLimit.lean. Edit the rule, then run ethotype build. "
-               "With --index instead, generate a secondary key on the running Kubo node and publish "
+               "With --index instead, generate a secondary key on your own IPFS node, set in IPFS_PATH, and publish "
                "an empty IPNS index. Save its name for future updates and share it with readers.",
                'ethotype init\nindex=$(ethotype init --index)\nexport ETHOTYPE_PUBLISH_INDEX="$index"\nexport ETHOTYPE_INDEXES="$index"')
     init.add_argument("--index", action="store_true", help="Create a new IPNS proof index")

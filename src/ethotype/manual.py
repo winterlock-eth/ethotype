@@ -94,8 +94,9 @@ def render():
               "Defaults to https://ipfs.winterlock.app, https://ipfs.filebase.io, "
               "https://gateway.pinata.cloud and https://trustless-gateway.link. The next one is asked after an error or one second. "
               "Gateways see requested IDs. Ethotype checks each CID. IPNS lookups are untrusted hints.")
-    paragraph("IPFS_PATH", "Set to a Kubo repository to disable public gateway requests. "
-              "LIBP2P_FORCE_PNET=1 also disables them. Publishing requires Kubo.")
+    paragraph("IPFS_PATH", "Set to the repository of your own Kubo node to read and publish through it. This disables public "
+              "gateway requests, as does LIBP2P_FORCE_PNET=1. Unset, Ethotype reads through gateways, never "
+              "touches a node on this machine and cannot publish.")
     paragraph("ETHOTYPE_INDEXES", "Comma-separated list of up to 32 proof index CIDs or IPNS names. "
               "Replaces the default Winterlock snapshot. Include indexes for linked proofs. "
               "A reader can always supply a specific top-level proof with --proof.")
@@ -125,7 +126,7 @@ def render():
             "ethotype fetch winterlock.app/right-to-exit\ncd right-to-exit\nethotype show right-to-exit")
     lines.extend((".SS Publish the tutorial project",
                   "This makes the rules and proof available on the configured IPFS network. "
-                  "Review the files first. With Kubo running, create one index for this publisher."))
+                  "Review the files first. With your node running and IPFS_PATH set, create one index for this publisher."))
     literal('index=$(ethotype init --index)\necho "$index"\nexport ETHOTYPE_PUBLISH_INDEX="$index"\n'
             'catalog=$(ethotype publish --domain example.org)\necho "$catalog"\n'
             'ethotype publish proof size-limit runtime.hex --lean Proof.lean')

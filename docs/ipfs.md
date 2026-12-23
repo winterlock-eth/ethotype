@@ -27,7 +27,7 @@ Ethotype requests [raw IPFS blocks](https://docs.ipfs.tech/reference/http/gatewa
 
 Gateway operators can see your IP address and requested identifiers. Configure up to four comma-separated HTTPS origins with `ETHOTYPE_GATEWAYS` to replace the defaults. Each origin must serve `/ipfs/<cid>?format=raw` directly. Ethotype keeps up to 64 MiB of downloaded blocks in `$XDG_CACHE_HOME/ethotype/blocks`, normally `~/.cache/ethotype/blocks`, and checks each one against its CID again before use. IPNS lookups are never stored. The folder shows which rules and proofs you looked at. You can delete it at any time, or set `ETHOTYPE_NO_CACHE=1` to disable reuse.
 
-For local or private data, set `IPFS_PATH` to the Kubo repository before running Ethotype. This setting and `LIBP2P_FORCE_PNET=1` disable all gateway requests, including fallback on a miss, and leave the block folder unused. Publishing always uses Kubo.
+For local or private data, set `IPFS_PATH` to the Kubo repository before running Ethotype. This setting and `LIBP2P_FORCE_PNET=1` disable all gateway requests, including fallback on a miss, and leave the block folder unused. Publishing always uses the node you configure this way.
 
 ## Check values that can change
 
@@ -105,7 +105,7 @@ flowchart LR
     P --> V["Local Lean verifier"]
 ```
 
-**Share one proof.** Run `ethotype publish proof "$property" runtime.hex --lean Proof.lean` against any running Kubo node. The proof CID goes to stdout. Pass it to `ethotype check` with `--proof CID` to skip the top-level lookup. By default Ethotype also pins a one-entry index and prints its snapshot CID on stderr. No signing key is needed.
+**Share one proof.** Run `ethotype publish proof "$property" runtime.hex --lean Proof.lean` with `IPFS_PATH` set to any running Kubo node. The proof CID goes to stdout. Pass it to `ethotype check` with `--proof CID` to skip the top-level lookup. By default Ethotype also pins a one-entry index and prints its snapshot CID on stderr. No signing key is needed.
 
 **Publish a collection.** Create a secondary [IPNS name](https://docs.ipfs.tech/concepts/ipns/) once. Keep the printed name for future updates and share it with readers. The Kubo node holds the signing key. Keep that key on a node you control if you need exclusive control of updates.
 

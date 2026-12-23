@@ -20,7 +20,7 @@ catalog=bafkreifpo3nhnatix5tr2fu377wr3qdxdg7hx7xvtjnevkisxb6vo5nodu
 ethotype list "$catalog"
 ```
 
-With Kubo running, this command reproduces the snapshot and prints the DNSLink record.
+With Kubo running and `IPFS_PATH` set, this command reproduces the snapshot and prints the DNSLink record.
 
 ```sh
 ethotype publish catalog src/ethotype/winterlock.toml --domain winterlock.app
@@ -32,7 +32,7 @@ To define a property from a local Lean file, start with [Authoring](authoring.md
 
 ## Publish from a shared node
 
-Use an existing Kubo daemon or run `ipfs init` once and start `ipfs daemon`. Set `IPFS_PATH` to the repository to read newly published blocks directly, for example `export IPFS_PATH="$HOME/.ipfs"`. Publishing properties and catalogs needs no IPNS key.
+Use an existing Kubo daemon or run `ipfs init` once and start `ipfs daemon`. Set `IPFS_PATH` to its repository, for example `export IPFS_PATH="$HOME/.ipfs"`. Without it, Ethotype does not use the node. Publishing properties and catalogs needs no IPNS key.
 
 From the project root, choose a fresh filename for the catalog. These commands publish to the configured IPFS network.
 

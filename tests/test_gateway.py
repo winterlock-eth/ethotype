@@ -6,6 +6,8 @@ import json
 import os
 from pathlib import Path
 import shutil
+import subprocess
+import sys
 import tempfile
 from threading import Event
 import time
@@ -199,6 +201,27 @@ class PublicReader(unittest.TestCase):
             cli.main()
         lean.assert_not_called()
         self.connect.assert_not_called()
+
+    def test_a_node_that_is_not_configured_is_never_used(self):
+        # A working ipfs program and the default repository exist, but nobody mentioned them to Ethotype.
+        called = self.home / "called"
+        (self.home / ".ipfs").mkdir()
+        (self.home / "ipfs").write_text(f'#!/bin/sh\ntouch "{called}"\n')
+        (self.home / "ipfs").chmod(0o755)
+        catalog = self.home / "choices.toml"
+        catalog.write_text(f'[properties]\nrule = "{RULE}"\n')
+        env = {"HOME": str(self.home), "PATH": f"{self.home}{os.pathsep}{os.defpath}"}
+        for command in (["publish", "catalog", str(catalog)], ["init", "--index"]):
+            for path, answer in ((None, "none is configured"), (str(self.home / ".ipfs"), "")):
+                called.unlink(missing_ok=True)
+                result = subprocess.run([sys.executable, "-IB", identity.ROOT / "__main__.py", *command], cwd=self.home,
+                                        env=env | ({"IPFS_PATH": path} if path else {}), capture_output=True, text=True, timeout=60)
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertIn(answer, result.stderr)
+                self.assertEqual(called.exists(), path is not None, command)
+        self.http.getresponse.side_effect = [Response(ROOT)]
+        self.assertEqual(ipfs.get(RULE), ROOT)
+        self.kubo.assert_not_called()
 
     def test_private_repository_never_falls_back_to_public_http(self):
         self.kubo.side_effect = ipfs.IpfsError("unavailable")

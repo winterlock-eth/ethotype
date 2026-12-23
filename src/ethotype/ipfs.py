@@ -1,4 +1,4 @@
-"""Read verified blocks via HTTPS or Kubo. Publish only through Kubo."""
+"""Read verified blocks via HTTPS. Use a Kubo node only when the user has configured one."""
 from pathlib import Path
 import fcntl
 import json
@@ -23,12 +23,12 @@ def _run(*args, data=b"", timeout=12):
         proc = subprocess.run(["ipfs", f"--timeout={timeout}s", *args], input=data,
                               capture_output=True, timeout=timeout + 2)
     except FileNotFoundError as e:
-        raise IpfsError("This operation needs Kubo. Install it and start ipfs daemon.") from e
+        raise IpfsError("IPFS_PATH is set, but the ipfs command from Kubo is not installed.") from e
     except (OSError, subprocess.TimeoutExpired) as e:
         raise IpfsError(f"Kubo unavailable: {e}") from e
     if proc.returncode:
         if b"no IPFS repo found" in proc.stderr:
-            raise IpfsError("Set IPFS_PATH to a running Kubo repository. For a new node, "
+            raise IpfsError("There is no IPFS repository at IPFS_PATH. For a new node, "
                             "run ipfs init and then ipfs daemon.")
         raise IpfsError(proc.stderr.decode(errors="replace").strip()[:300] or "Kubo failed")
     return proc.stdout
@@ -39,12 +39,15 @@ def _text(*args, **kwargs):
 
 
 def require_publisher():
-    """Fail before compiling a proof or creating a key on a stopped node."""
+    """Fail before compiling a proof or creating a key. An ipfs program on this machine is no consent to use it."""
+    if not use_kubo():
+        raise IpfsError("Publishing uses your own IPFS node, and none is configured. Start your node with ipfs daemon "
+                        'and set IPFS_PATH to its repository, for example export IPFS_PATH="$HOME/.ipfs". '
+                        "To share a proof as a file instead, use ethotype prove.")
     try:
         _run("swarm", "addrs", "local")
     except IpfsError as err:
-        raise IpfsError("Publishing requires a running Kubo node. Start ipfs daemon. "
-                        "Use ethotype prove for a local certificate.") from err
+        raise IpfsError(f"The IPFS node in IPFS_PATH does not answer. Start it with ipfs daemon. {err}") from err
 
 
 def put(data: bytes, codec=RAW) -> str:
@@ -57,7 +60,7 @@ def put(data: bytes, codec=RAW) -> str:
 
 
 def use_kubo():
-    # A selected repository or private swarm must never leak misses to public gateways.
+    # Only these settings select a node. A selected one must never leak misses to public gateways.
     return bool(os.environ.get("IPFS_PATH") or os.environ.get("LIBP2P_FORCE_PNET") == "1")
 
 

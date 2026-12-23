@@ -49,6 +49,8 @@ Set `ETH_RPC_URL` to your trusted Ethereum RPC endpoint to check a deployed addr
 
 ## Publishing and private networks
 
-`ethotype publish` and `ethotype init --index` require [Kubo](https://docs.ipfs.tech/install/command-line/). Use an existing node or run `ipfs init` once and start `ipfs daemon`. To read through Kubo as well, set `IPFS_PATH` to its repository, for example `export IPFS_PATH="$HOME/.ipfs"`. Set this before using private content. Ethotype then makes no public gateway requests.
+You need no IPFS node to read or check anything. Ethotype uses HTTPS gateways and never touches a node on your machine unless you tell it to.
+
+`ethotype publish` and `ethotype init --index` use your own [Kubo](https://docs.ipfs.tech/install/command-line/) node. Run `ipfs init` once, start `ipfs daemon` and set `IPFS_PATH` to its repository, for example `export IPFS_PATH="$HOME/.ipfs"`. Ethotype then reads through that node too and makes no public gateway requests. Set this before using private content.
 
 [Gateway settings](ipfs.md#reading-through-https) · [Proof indexes and mirrors](ipfs.md#proof-indexes) · [Local proofs](local-proofs.md) · [Examples](examples.md)
