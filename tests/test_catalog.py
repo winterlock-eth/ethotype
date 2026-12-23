@@ -117,6 +117,40 @@ class Catalog(unittest.TestCase):
                     "; fully validated\n; unsigned answer\n" + TXT):
             with self.assertRaises(ValueError):
                 read(bad)
+        # A resolver that drops signatures must not end the lookup or weaken the check.
+        broken, valid_reply, unsigned_reply = "", valid, unsigned
+        missing = "; negative response, fully validated\n"
+        public = "@" + domains.PUBLIC_DNS
+
+        def ask(replies, browse=False, **env):
+            results = [reply if isinstance(reply, Exception) else
+                       subprocess.CompletedProcess([], 0, stdout=reply.encode()) for reply in replies]
+            clean = {k: v for k, v in os.environ.items()
+                     if k not in ("ETHOTYPE_DNS_SERVER", "IPFS_PATH", "LIBP2P_FORCE_PNET")}
+            with patch.dict(os.environ, clean | env, clear=True), redirect_stderr(StringIO()), \
+                    patch.object(subprocess, "run", side_effect=results) as run:
+                try:
+                    found = domains.resolve(DOMAIN, None, browse=browse)
+                except ValueError as err:
+                    found = str(err)
+            return found, [next((a for a in call.args[0] if a.startswith("@")), None) for call in run.call_args_list]
+
+        timeout = subprocess.TimeoutExpired("delv", 12)
+        self.assertEqual(ask([valid_reply]), (SNAPSHOT, [None]))
+        for first in (broken, TXT, timeout):
+            self.assertEqual(ask([first, valid_reply]), (SNAPSHOT, [None, public]))
+        for second, reason in ((broken, "No validated"), (TXT, "No validated"), (timeout, "No validated"),
+                               (unsigned_reply, "Unsigned"), (missing, "No catalog")):
+            found, servers = ask([broken, second])
+            self.assertIn(reason, found)
+            self.assertEqual(servers, [None, public])
+        # A signed "no such record" is final. Private mode and an explicit choice stay private.
+        self.assertIn("No catalog", ask([missing])[0])
+        for env, server in (({"ETHOTYPE_DNS_SERVER": "192.0.2.1"}, "@192.0.2.1"), ({"IPFS_PATH": "/x"}, None),
+                            ({"LIBP2P_FORCE_PNET": "1"}, None)):
+            found, servers = ask([broken], **env)
+            self.assertIn("No validated", found)
+            self.assertEqual(servers, [server])
         for domain in ("test", "example.org.", "@server.org", "bad..name", "a/" + DOMAIN,
                        "127.0.0.1", "xn--test.eth", "-a.org", "XX.eth", "a"*64 + ".com"):
             with self.assertRaises(ValueError):

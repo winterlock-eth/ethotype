@@ -25,7 +25,7 @@ The [offline verifier](../src/ethotype/verifier.py) checks an acyclic graph of u
 | [Evidence](../src/ethotype/lean/Predicate.lean) | `predicate-v1` and `proof-v2` tables, up to 256 KiB and 16,384 rows each. The kernel checks terms with only `propext`, `Classical.choice` and `Quot.sound` allowed as axioms. The checker has time and memory limits. |
 | [IPFS](../src/ethotype/ipfs.py) | [HTTPS gateways](ipfs.md#reading-through-https) or Kubo, CIDv1 with SHA-256, DAG-CBOR and raw blocks, zlib compression. Discovery uses the property CID and runtime SHA-256, and [proof indexes](ipfs.md#proof-indexes) selected by CID or secondary IPNS name (1–32, default Winterlock snapshot). A known proof CID skips the top-level lookup. A missed proof yields UNKNOWN. |
 | [Catalogs](../src/ethotype/catalog.py) | At most 32 KiB of canonical JSON with nonempty labels up to 63 characters. Local TOML allows 256 KiB. A whole-catalog check requires every rule and runs once per distinct CID. |
-| [Domains](../src/ethotype/domains.py) | Lowercase ASCII names, DNSLink at `_dnslink.pcc.<domain>` with DNSSEC for adoption and checking, or onchain ENS contenthash at `pcc.<name>.eth` through a fixed Ethereum mainnet Universal Resolver. |
+| [Domains](../src/ethotype/domains.py) | Lowercase ASCII names, DNSLink at `_dnslink.pcc.<domain>` with DNSSEC for adoption and checking, validated locally whichever resolver answers, or onchain ENS contenthash at `pcc.<name>.eth` through a fixed Ethereum mainnet Universal Resolver. |
 
 ## Cost of large runtimes
 

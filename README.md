@@ -6,7 +6,7 @@ Pick a rule, such as "the owner can leave within 48 hours without the vendor". P
 
 ## Install
 
-You need Linux, [uv](https://docs.astral.sh/uv/getting-started/installation/) and [Elan](https://lean-lang.org/install/), the Lean version manager. Looking up rules by domain name also needs BIND's `delv`.
+You need Linux, [uv](https://docs.astral.sh/uv/getting-started/installation/) and [Elan](https://lean-lang.org/install/), the Lean version manager. Looking up rules by domain name also needs `delv`, from the package `bind9-dnsutils` on Ubuntu and Debian.
 
 ```sh
 uv tool install git+https://github.com/winterlock-eth/ethotype
@@ -22,8 +22,6 @@ ethotype list winterlock.app
 ethotype show winterlock.app/right-to-exit
 ethotype check winterlock.app/right-to-exit --runtime wallet.hex
 ```
-
-If the lookup reports no validated DNS response, your resolver drops DNSSEC signatures. Ubuntu's default does this. Choose another one, for example `export ETHOTYPE_DNS_SERVER=1.1.1.1`.
 
 To check a deployed contract, set `ETH_RPC_URL` and give its address instead of `--runtime`. Add `--json` for scripts.
 

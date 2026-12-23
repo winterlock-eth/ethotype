@@ -10,6 +10,7 @@ from . import ipfs
 
 UNIVERSAL = "0xeEeEEEeE14D718C2B47D9923Deab1335E144EeEe"
 IPFS_NS = b"\xe3\x01"  # ERC-1577 IPFS multicodec
+PUBLIC_DNS = "1.1.1.1"
 LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
 
 
@@ -31,24 +32,38 @@ def record(domain, key):
     return f'_dnslink.{host}. IN TXT "dnslink=/ipfs/{key}"'
 
 
-def dnslink(host, browse):
-    query = "_dnslink." + host + "."
-    server = os.environ.get("ETHOTYPE_DNS_SERVER")
-    opts = ["@" + str(ip_address(server))] if server else []
-    hint = "Set ETHOTYPE_DNS_SERVER to a DNSSEC-capable resolver IP or use a reviewed catalog CID."
+def _delv(query, server=None):
+    """Ask one resolver and check the signatures here. None means the answer did not validate."""
+    opts = ["@" + server] if server else []
     try:
         proc = subprocess.run(["delv", *opts, "+nottl", "+noclass", "+nodnssec", "+trust",
                                "-q", query, "-t", "TXT"], capture_output=True, timeout=12)
     except FileNotFoundError as err:
-        raise ValueError("Install BIND delv for DNS catalogs or use a reviewed catalog CID.") from err
-    except subprocess.TimeoutExpired as err:
-        raise ValueError(f"DNS lookup timed out for {query} {hint}") from err
-    if proc.returncode:
-        raise ValueError(f"DNS lookup or validation failed for {query} {hint}")
+        raise ValueError("Domain names need delv. Install bind9-dnsutils (Debian, Ubuntu) or bind-utils "
+                         "(Fedora), or use a reviewed catalog CID.") from err
+    except subprocess.TimeoutExpired:
+        return None
     lines = proc.stdout.decode("ascii").splitlines()
+    if lines and lines[0] == "; negative response, fully validated":
+        raise ValueError(f"No catalog is published at {query} Check the domain name.")
     # Accept a direct TXT record only. Associate the trust marker with its own RRset.
-    if not lines or lines[0] not in ("; fully validated", "; unsigned answer"):
-        raise ValueError(f"No validated DNS response for {query} {hint}")
+    valid = proc.returncode == 0 and lines and lines[0] in ("; fully validated", "; unsigned answer")
+    return lines if valid else None
+
+
+def dnslink(host, browse):
+    query = "_dnslink." + host + "."
+    server = os.environ.get("ETHOTYPE_DNS_SERVER")
+    lines = _delv(query, str(ip_address(server)) if server else None)
+    # Many routers and Ubuntu's default resolver drop signatures. A public resolver only carries
+    # the signed answer, but it sees the name. Never ask it in private mode or against a choice.
+    if lines is None and not server and not ipfs.use_kubo():
+        print(f"Your DNS resolver did not return a verifiable answer. Asking {PUBLIC_DNS} and "
+              "checking the signature here.", file=sys.stderr)
+        lines = _delv(query, PUBLIC_DNS)
+    if lines is None:
+        raise ValueError(f"No validated DNS response for {query} Set ETHOTYPE_DNS_SERVER to a "
+                         "DNSSEC-capable resolver IP or use a reviewed catalog CID.")
     if lines[0] == "; unsigned answer":
         if not browse:
             raise ValueError("Unsigned DNSLink. Verify the CID independently or enable DNSSEC")
@@ -62,7 +77,7 @@ def dnslink(host, browse):
         if value.startswith('"dnslink='):
             item = re.fullmatch(r'"dnslink=/ipfs/([a-z2-7]+)"', value)
             if not item or not ipfs.valid(item[1]):
-                raise ValueError("Expected a direct DNSLink to a Ethotype catalog CID")
+                raise ValueError("Expected a direct DNSLink to an Ethotype catalog CID")
             matches.append(item[1])
     if len(matches) != 1:
         raise ValueError(f"Expected one DNSLink at {query}")
@@ -94,7 +109,7 @@ def ens(host, rpc):
     content = bytes.fromhex(encoded.removeprefix("0x"))
     key = "b" + b32encode(content[len(IPFS_NS):]).decode().lower().rstrip("=")
     if not content.startswith(IPFS_NS) or not ipfs.valid(key):
-        raise ValueError("Expected ENS contenthash to point to a Ethotype catalog CID")
+        raise ValueError("Expected ENS contenthash to point to an Ethotype catalog CID")
     return key
 
 

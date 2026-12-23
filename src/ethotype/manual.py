@@ -101,8 +101,9 @@ def render():
     paragraph("ETHOTYPE_PUBLISH_INDEX", "Optional secondary IPNS name from ethotype init --index. Each proof "
               "updates this collection. Without it, publish proof creates a one-entry snapshot. "
               "The node's own IPNS name and mutable files stay untouched.")
-    paragraph("ETHOTYPE_DNS_SERVER", "Optional resolver IP for delv. If the system resolver strips DNSSEC "
-              "data, use a DNSSEC-capable resolver. A fixed catalog CID bypasses DNS.")
+    paragraph("ETHOTYPE_DNS_SERVER", "Resolver IP for delv, used instead of any other. By default the system resolver "
+              "comes first, then 1.1.1.1 if the answer has no verifiable DNSSEC data. Signatures are checked "
+              "locally. Reading through Kubo turns off 1.1.1.1. A fixed catalog CID bypasses DNS.")
     paragraph("ETH_RPC_URL", "HTTP or HTTPS Ethereum RPC endpoint for deployments.")
     paragraph("ENS_RPC_URL", "Ethereum mainnet RPC endpoint for ENS. Defaults to ETH_RPC_URL. "
               "ENS also requires Foundry cast.")

@@ -28,7 +28,7 @@ Property IDs, certificates, proof indexes, `.pcc` files and DNS records at `_dns
 
 Ethotype reads public catalogs, properties and certificates through HTTPS gateways by default. You can inspect a rule, save it, prove it locally and verify a certificate without installing IPFS. Ethotype checks each block against its content identifier before use.
 
-Install BIND’s `delv` for DNS names such as `winterlock.app`. If your local resolver strips DNSSEC data, choose a DNSSEC-capable resolver, for example `export ETHOTYPE_DNS_SERVER=1.1.1.1`. You can also use a [fixed catalog](catalogs.md#winterlock-snapshot).
+Domain names such as `winterlock.app` need `delv`, from `bind9-dnsutils` on Ubuntu and Debian or `bind-utils` on Fedora. Ethotype asks your own resolver first. Many routers and Ubuntu's default setup drop the DNSSEC signatures it needs, so it then asks 1.1.1.1 and says so. The signature is always checked on your machine. The public resolver sees which domain you looked up. To avoid that, set `ETHOTYPE_DNS_SERVER` to a DNSSEC-capable resolver you prefer. Ethotype never asks 1.1.1.1 when that is set or when you read through Kubo. You can also use a [fixed catalog](catalogs.md#winterlock-snapshot).
 
 Set `ETH_RPC_URL` to your trusted Ethereum RPC endpoint to check a deployed address. To check code from your build, supply `--runtime runtime.hex` for rules that need no chain state.
 
