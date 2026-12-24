@@ -39,6 +39,7 @@ EXPECTED = [
     (r"\bpcc-[0-9a-f]{32}\b", "pcc-LABEL", "random name of that key"),
     (r"\S+/tmp/[^/\s]+/(?=\w+\.lean:)", "WORK/", "Lean names the temporary folder in its messages"),
     (r"(eth_\w+ failed: [^'\"\n]+)'", r"\1", "the Python version leaves a quote after a short message of an Ethereum service"),
+    (r"(?m)^ (?=PASS means that )", "", "a publisher's text may not start a line with a verdict, so the new program indents it"),
 ]
 # Text that Python writes. The new program may use other words. They are printed, so that somebody reads them.
 WORDS = [
@@ -47,10 +48,17 @@ WORDS = [
     (r"could not finish\.", "the name of a Python exception"),
     (r"argument |arguments|invalid choice|expected one", "a usage error from argparse"),
 ]
-# Cases that may differ as a whole. The differences are printed for reading.
-KNOWN = {"terminated": "Python dies from SIGTERM and SIGHUP and leaves its folder. The new program cleans up and ends with 2.",
-         "truncated": "The Python version accepts an answer that ends too early, if it can still read it. The new program refuses it.",
-         "lost-usage": "Without a place for the message, Python ends with 2 instead of 64, or writes the usage to stdout."}
+# Cases with a difference that somebody reviewed, and what may differ in them. It is printed anyway.
+KNOWN = {
+    "interrupted": ("Python leaves Lean and a temporary folder behind if only it gets the signal.", {"processes", "temporary files"}),
+    "terminated": ("Python dies from SIGTERM and SIGHUP and leaves the same. The new program cleans up and ends with 2.",
+                   {"processes", "temporary files", "status", "reported"}),
+    "truncated": ("The Python version accepts an answer that ends too early, if it can still read it. The new program refuses it.",
+                  {"status", "reported", "stdout", "stderr", "requests"}),
+    "lost-usage": ("Without a place for the message, Python ends with 2 instead of 64, or writes the usage to stdout.",
+                   {"status", "reported", "stdout"}),
+    "lean-check": ("The two scripts name themselves in their usage, and Python prints a traceback.", {"stderr"}),
+}
 
 RULE = (ROOT / "examples/quickstart/RightToExit.expr").read_bytes()
 EXIT = formats.property_cid(RULE)
@@ -400,9 +408,10 @@ def picture(root, *, warm):
             text += f"-> {os.readlink(path)}"
         elif path.is_file():
             data = path.read_bytes()
-            text += f"{len(data)} bytes {sha256(data).hexdigest()[:16]}"
             if name.startswith("work/") and len(data) < 4000 and b"\0" not in data:
-                text += "\n" + data.decode(errors="replace")
+                text += "\n" + data.decode(errors="backslashreplace")
+            else:
+                text += f"{len(data)} bytes {sha256(data).hexdigest()[:16]}"
         found[name] = text
     return found
 
@@ -439,7 +448,11 @@ def start(step, program, work, env):
     finally:
         os.close(report)
     # Everything in the new session belongs to this step.
-    left = subprocess.run(["ps", "-o", "comm=", "-s", str(proc.pid)], stdout=subprocess.PIPE, text=True).stdout.split()
+    for _ in range(10):
+        left = subprocess.run(["ps", "-o", "comm=", "-s", str(proc.pid)], stdout=subprocess.PIPE, text=True).stdout.split()
+        if not left:
+            break
+        time.sleep(0.1)  # A killed process may still be on its way out.
     if left:
         subprocess.run(["pkill", "-KILL", "-s", str(proc.pid)])
     with os.fdopen(read, "rb") as pipe:
@@ -553,20 +566,20 @@ def compare(name, programs, work, warm, url, logs):
     try:
         (old, before), (new, after) = [play(name, side, program, work / name, warm, url, logs) for side, program in enumerate(programs)]
     except Exception as err:  # Keep the other results.
-        return name, 0, [f"the comparison itself failed: {type(err).__name__} {err}"], used, words
+        return name, 0, [("failure", f"the comparison itself failed: {type(err).__name__} {err}")], used, words
     for step, a, b in zip(CASES[name]["steps"], old, new):
         for key in a:
             if key == "reported" and internal(step):
                 continue
             if found := differences(clean(a[key], used), clean(b[key], used), words):
-                problems.append(f"ethotype {step}\n{key} differs\n{found}")
+                problems.append((key, f"ethotype {step}\n{key} differs\n{found}"))
         for label, result in (("old", a), ("new", b)):
             if reason := unsafe(step, result):
-                problems.append(f"ethotype {step}\nUNSAFE in the {label} program, {reason}")
+                problems.append(("unsafe", f"ethotype {step}\nUNSAFE in the {label} program, {reason}"))
     before, after = ({clean(path, used): text for path, text in found.items()} for found in (before, after))
     for path in sorted(before.keys() | after.keys()):
         if found := differences(clean(before.get(path, "absent"), used), clean(after.get(path, "absent"), used), words):
-            problems.append(f"{path} differs afterwards\n{found}")
+            problems.append((path, f"{path} differs afterwards\n{found}"))
     return name, len(old), problems, used, words
 
 
@@ -588,9 +601,10 @@ def main():
         url, logs = service()
         with ThreadPoolExecutor(3) as pool:
             for name, count, problems, seen, other in pool.map(lambda name: compare(name, programs, work, warm, url, logs), chosen):
-                known = KNOWN.get(name) if not any("UNSAFE" in problem for problem in problems) else None
+                reason, allowed = KNOWN.get(name, ("", set()))
+                known = {key for key, _ in problems} <= allowed
                 print(f"{'ok    ' if not problems else 'KNOWN ' if known else 'FAILED'} {name}  {count} commands", flush=True)
-                for problem in [*([known] if problems and known else []), *problems]:
+                for problem in [*([reason] if problems and known else []), *(text for _, text in problems)]:
                     print("  " + problem.replace("\n", "\n    "), flush=True)
                 failed += [name] if problems and not known else []
                 steps, used, words = steps + count, used | seen, words | other
