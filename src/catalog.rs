@@ -54,6 +54,10 @@ fn validate_names<'a>(names: impl Iterator<Item = &'a String>) -> Result {
 pub fn validate(entries: &BTreeMap<String, String>) -> Result {
     validate_names(entries.keys())?;
     for (label, key) in entries {
+        need!(
+            !key.ends_with(".lean"),
+            "{label} is a Lean file of your own project. This command only works with published rules."
+        );
         need!(valid(key, Codec::Dag), "Invalid property CID for {label}");
     }
     Ok(())
@@ -350,6 +354,7 @@ mod tests {
         }
         assert!(validate(&BTreeMap::new()).is_err());
         assert!(validate(&map([("x", "not a CID")])).is_err());
+        assert!(validate(&map([("x", "Rule.lean")])).unwrap_err().text.contains("your own project"));
         assert!(validate(&map([("x", &cid(b"raw", Codec::Raw))])).is_err());
         assert!(validate(&(0..512).map(|i| (format!("x{i}"), key.clone())).collect()).is_err());
         let raw = plain(map([("x", &key)])).raw();
