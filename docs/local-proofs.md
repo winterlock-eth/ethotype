@@ -75,4 +75,4 @@ Run `ethotype list DOMAIN` and `ethotype show DOMAIN/NAME` to inspect the rule a
 
 - For scalar inputs, the first proof contains an evaluator and a theorem covering **all** input values in the declared order. Supply wallet values to `check` with `--input NAME=VALUE`. For chain inputs, give `check` the deployed address instead of a file. See the [Safe proof](../examples/safe/Proof.lean).
 - Properties with additional code inputs need [composition](authoring.md#compose-proofs). The local command produces a single standalone proof.
-- To publish later, follow the [publisher instructions](authoring.md#prove-and-verify). The publication command compiles your trusted source again. The lower-level `src/ethotype/lean/export` utility writes uncompressed evidence for `lean/check`. Use `ethotype prove` for files intended for `ethotype check`.
+- To publish later, follow the [publisher instructions](authoring.md#prove-and-verify). The publication command compiles your trusted source again. The lower-level `ethotype lean-export` writes uncompressed evidence for `ethotype lean-check`. Use `ethotype prove` for files intended for `ethotype check`.

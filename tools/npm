@@ -1,27 +1,28 @@
 #!/usr/bin/env -S python3 -IB
 """Build, try and publish the npm packages. Only the last command publishes anything.
 
-  tools/npm build            all platforms, into dist/npm
-  tools/npm build linux-x64  selected platforms
-  tools/npm trial            install them into an empty home on this machine and check a contract
+  tools/npm build            the program for this machine, into dist/bin
+  tools/npm pack             all packages for the programs in dist/bin, into dist/npm
+  tools/npm trial [IMAGE]    install them into an empty home and check a contract, here or in a container
   tools/npm serve PORT       offer dist/npm as a registry on this machine
   tools/npm tested           print the GitHub run that tested this commit on every platform
   tools/npm publish          upload dist/npm, if GitHub's tests passed. Safe to repeat
 
-A release starts with a tag such as v0.1.1. GitHub then publishes the packages that passed the tests,
+A release starts with a tag such as v0.2.0. GitHub then publishes the packages that passed the tests,
 see .github/workflows/release.yml. From another machine, publish needs npm login.
 
-One package carries the launcher and the Python sources. One package per platform carries a
-Python runtime. They share the name ethotype and differ in version, for example
-0.1.0 and 0.1.0-linux-x64, so that one name on npm is enough.
+One package carries the launcher. One package per platform carries the program. They share the
+name ethotype and differ in version, for example 0.2.0 and 0.2.0-linux-x64, so that one name
+on npm is enough.
 """
 from base64 import b64encode
-from hashlib import sha1, sha256, sha512
+from hashlib import sha1, sha512
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
 import platform
+import re
 import shutil
 import subprocess
 import sys
@@ -29,19 +30,17 @@ import tarfile
 import tempfile
 from threading import Thread
 import time
+import tomllib
 import urllib.request
 
 ROOT = Path(__file__).resolve().parents[1]
-OUT = ROOT / "dist/npm"
-PYTHON, BUILD = "3.14.11", "20261215"
-SERIES = "python3.14"
-STANDALONE = "https://github.com/astral-sh/python-build-standalone"
-# npm platform: vendor triple and SHA-256 of its Python archive.
+BIN, OUT = ROOT / "dist/bin", ROOT / "dist/npm"
+# npm platform and Rust target. Programs for Linux are static, so that they run on every distribution.
 TARGETS = {
-    "linux-x64": ("x86_64-unknown-linux-gnu", "af8720bd1e0d71d84f3da6cbf0d8ac93fc1bc381e868f173c880a3f134bd0b19"),
-    "linux-arm64": ("aarch64-unknown-linux-gnu", "0d5e1d3b73331d78d11d2d8653f20fb6efb1ac2fac62845cd7fdd87dc2da2758"),
-    "darwin-x64": ("x86_64-apple-darwin", "9e108fdb39f20ebcd1e618c3ece8d34e9b98731429e5f81729c867e94604b191"),
-    "darwin-arm64": ("aarch64-apple-darwin", "31560ea435133f1f81691492e56a84471e618ce242a835eb87e24c79c57c993c"),
+    "linux-x64": "x86_64-unknown-linux-musl",
+    "linux-arm64": "aarch64-unknown-linux-musl",
+    "darwin-x64": "x86_64-apple-darwin",
+    "darwin-arm64": "aarch64-apple-darwin",
 }
 COMMON = {
     "license": "AGPL-3.0-or-later",
@@ -51,55 +50,81 @@ COMMON = {
 
 
 def version():
-    sys.path.insert(0, str(ROOT / "src"))
-    from ethotype import __version__
-    return __version__
+    return tomllib.loads((ROOT / "Cargo.toml").read_text())["package"]["version"]
 
 
-def download(url, digest):
-    cache = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "ethotype-build"
-    cache.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    cache.mkdir(exist_ok=True)
-    file = cache / digest
-    if not file.exists():
-        print(f"Downloading {url}", flush=True)
-        with tempfile.NamedTemporaryFile(dir=cache, delete=False) as stream:
-            with urllib.request.urlopen(url, timeout=60) as response:
-                shutil.copyfileobj(response, stream)
-        os.replace(stream.name, file)
-    if sha256(file.read_bytes()).hexdigest() != digest:
-        file.unlink()
-        raise SystemExit(f"Unexpected SHA-256 for {url}")
-    return file
+def git(*args):
+    return subprocess.check_output(["git", *args], cwd=ROOT, text=True).strip()
 
 
-def unpack(archive, dest):
-    with tarfile.open(archive) as tar:
-        tar.extractall(dest, filter="data")
+def commit():
+    """The source of a program or package. publish() accepts only an unchanged commit."""
+    return git("rev-parse", "HEAD") + ("-changed" if git("status", "--porcelain") else "")
 
 
-def host_python(work):
-    """The bundled Python for this machine writes the bytecode for every platform."""
+def annotate(message, title=""):
+    """Show an error on the public page of a GitHub run. Its log needs a login."""
+    if os.environ.get("GITHUB_ACTIONS"):
+        message = message.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+        print(f"::error{title and ' title=' + title}::{message}", flush=True)
+
+
+def cargo(*args, **options):
+    return subprocess.run(["cargo", *args], cwd=ROOT, check=True, **options)
+
+
+def build():
     system = {"Linux": "linux", "Darwin": "darwin"}[platform.system()]
     target = f"{system}-{'arm64' if platform.machine() in ('arm64', 'aarch64') else 'x64'}"
-    unpack(python_archive(target), work / "host")
-    return work / "host/python/bin" / SERIES
+    triple, env = TARGETS[target], dict(os.environ)
+    if system == "linux" and not Path("/etc/alpine-release").exists():
+        # Some crates contain C and assembly.
+        if not shutil.which("musl-gcc"):
+            sys.exit("A static program needs musl-gcc. Install musl-tools, or build in a container with\n"
+                     'docker run --rm -v "$PWD:/src" -w /src rust:1.98-alpine sh -c "apk add git python3 && git config --global safe.directory /src && '
+                     'python3 -IB tools/npm build"')
+        env[f"CC_{triple.replace('-', '_')}"] = "musl-gcc"
+    if shutil.which("rustup"):
+        subprocess.run(["rustup", "target", "add", triple], cwd=ROOT, check=True)
+    cargo("build", "--release", "--locked", "--target", triple, "--target-dir", ROOT / "target", env=env)
+    BIN.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(ROOT / "target" / triple / "release/ethotype", BIN / f"ethotype-{target}")
+    (BIN / f"ethotype-{target}.commit").write_text(commit())
+    print(f"dist/bin/ethotype-{target}  {(BIN / f'ethotype-{target}').stat().st_size / 1e6:.1f} MB")
 
 
-def python_archive(target):
-    triple, digest = TARGETS[target]
-    return download(f"{STANDALONE}/releases/download/{BUILD}/cpython-{PYTHON}%2B{BUILD}-{triple}"
-                    "-install_only_stripped.tar.gz", digest)
+def notices():
+    """The license files of every crate that can be part of a program. Equal texts appear once."""
+    texts = {}
+    for triple in TARGETS.values():
+        done = cargo("metadata", "--format-version", "1", "--locked", "--filter-platform", triple, stdout=subprocess.PIPE)
+        data = json.loads(done.stdout)
+        crates = {crate["id"]: crate for crate in data["packages"]}
+        uses = {node["id"]: [dep["pkg"] for dep in node["deps"] if any(kind["kind"] is None for kind in dep["dep_kinds"])]
+                for node in data["resolve"]["nodes"]}
+        todo, seen = [data["resolve"]["root"]], set()
+        while todo:
+            if (key := todo.pop()) in seen:
+                continue
+            seen.add(key)
+            todo += uses[key]
+            crate = crates[key]
+            folder = Path(crate["manifest_path"]).parent
+            # Crates with C code keep the licenses of that code in folders of their own.
+            files = sorted(file for file in folder.rglob("*") if file.is_file() and not file.is_relative_to(ROOT)
+                           and file.name.upper().startswith(("LICENSE", "LICENCE", "COPYING", "COPYRIGHT", "NOTICE", "UNLICENSE")))
+            if not files and key != data["resolve"]["root"]:
+                sys.exit(f"{crate['name']} {crate['version']} has no license file. Add its license to npm/licenses.")
+            for file in files:
+                label = f"{crate['name']} {crate['version']}  {file.relative_to(folder)}"
+                texts.setdefault(file.read_text(errors="replace").strip(), set()).add(label)
+    parts = ["\n".join(sorted(labels)) + "\n\n" + text for text, labels in texts.items()]
+    return "The ethotype program contains these Rust crates.\n" + "".join(
+        f"\n{'=' * 80}\n{part}\n" for part in sorted(parts))
 
 
-def compiled(python, folder):
-    # Installed files may be read-only, so ship the bytecode. It never looks at timestamps.
-    subprocess.run([python, "-IBm", "compileall", "-q", "--invalidation-mode", "unchecked-hash",
-                    "-s", folder, folder], check=True)
-
-
-def pack(folder, manifest):
-    (folder / "package.json").write_text(json.dumps(manifest | COMMON, indent=2) + "\n")
+def package(folder, manifest, source):
+    (folder / "package.json").write_text(json.dumps(manifest | COMMON | {"gitHead": source}, indent=2) + "\n")
     done = subprocess.run(["npm", "pack", "--json", "--ignore-scripts", "--pack-destination", OUT, folder],
                           check=True, stdout=subprocess.PIPE, cwd=folder)
     info = json.loads(done.stdout)[0]
@@ -107,71 +132,50 @@ def pack(folder, manifest):
           f"{info['entryCount']} files", flush=True)
 
 
-def library(source, dest, names):
-    """Copy the named modules and nothing else. Compiled ones carry the platform in their file name."""
-    dynamic = {file.name.partition(".")[0]: file for file in (source / "lib-dynload").iterdir()}
-    (dest / "lib-dynload").mkdir(parents=True)
-    for name in names:
-        path = Path(*name.split("."))
-        for file in (path.with_suffix(".py"), path / "__init__.py"):
-            if (source / file).is_file():
-                (dest / file).parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(source / file, dest / file)
-        if name in dynamic:
-            shutil.copy2(dynamic[name], dest / "lib-dynload")
-
-
-def runtime(target, work, python, release, names):
-    folder = work / target
-    unpack(python_archive(target), folder / "all")
-    source, dest = folder / "all/python", folder / "package"
-    library(source / "lib" / SERIES, dest / "python/lib" / SERIES, names)
-    (dest / "python/bin").mkdir()
-    # npm leaves out symbolic links. This is the real, self-contained program.
-    shutil.copy2(source / "bin" / SERIES, dest / "python/bin" / SERIES)
-    compiled(python, dest / "python/lib" / SERIES)
-    shutil.copytree(ROOT / "npm/licenses", dest / "licenses")
-    shutil.copy2(ROOT / "LICENSE", dest)
-    (dest / "README.md").write_text(
-        f"# Ethotype runtime for {target}\n\nInstalled automatically by "
-        "[ethotype](https://www.npmjs.com/package/ethotype). It contains "
-        f"[CPython {PYTHON}]({STANDALONE}/releases/tag/{BUILD}), reduced to the modules that Ethotype uses. "
-        "See `licenses`.\n")
-    system, _, cpu = target.partition("-")
-    manifest = {"name": "ethotype", "version": f"{release}-{target}",
-                "description": f"Python runtime for ethotype on {target}", "os": [system], "cpu": [cpu]}
-    pack(dest, manifest | ({"libc": ["glibc"]} if system == "linux" else {}))
-
-
-def command(work, python, release):
-    dest = work / "ethotype"
-    (dest / "bin").mkdir(parents=True)
-    shutil.copy2(ROOT / "npm/ethotype.cjs", dest / "bin/ethotype.cjs")
-    (dest / "bin/ethotype.cjs").chmod(0o755)
-    shutil.copytree(ROOT / "src/ethotype", dest / "lib/ethotype", ignore=shutil.ignore_patterns("__pycache__"))
-    compiled(python, dest / "lib/ethotype")
-    for name in ("README.md", "LICENSE"):
-        shutil.copy2(ROOT / name, dest)
-    pack(dest, {
-        "name": "ethotype", "version": release,
-        "description": "Check what a smart contract can do, from its bytecode, with a proof anyone can verify.",
-        "keywords": ["ethereum", "smart-contracts", "formal-verification", "lean", "wallet", "cli"],
-        "bin": {"ethotype": "bin/ethotype.cjs"}, "files": ["bin", "lib"], "engines": {"node": ">=18"},
-        "optionalDependencies": {f"ethotype-{t}": f"npm:ethotype@{release}-{t}" for t in TARGETS}})
-
-
-def build(targets):
+def pack():
     release = version()
+    found = [target for target in TARGETS if (BIN / f"ethotype-{target}").is_file()]
+    if not found:
+        sys.exit("There is no program in dist/bin. Run tools/npm build first.")
     OUT.mkdir(parents=True, exist_ok=True)
     for old in OUT.glob("*.tgz"):
         old.unlink()
+    library = Path(subprocess.check_output(["rustc", "--print", "sysroot"], cwd=ROOT, text=True).strip())
     with tempfile.TemporaryDirectory() as temp:
-        work = Path(temp).resolve()
-        python = host_python(work)
-        names = subprocess.check_output([python, "-IB", ROOT / "npm/used.py", ROOT / "src"], text=True).split()
-        for target in targets:
-            runtime(target, work, python, release, names)
-        command(work, python, release)
+        licenses = Path(temp) / "licenses"
+        shutil.copytree(ROOT / "npm/licenses", licenses)
+        (licenses / "crates.txt").write_text(notices())
+        shutil.copy2(library / "share/doc/rust/COPYRIGHT-library.html", licenses / "rust-library.html")
+        for target in found:
+            folder = Path(temp) / target
+            shutil.copytree(licenses, folder / "licenses")
+            (folder / "bin").mkdir()
+            shutil.copy2(BIN / f"ethotype-{target}", folder / "bin/ethotype")
+            (folder / "bin/ethotype").chmod(0o755)  # GitHub does not keep this for files between jobs.
+            shutil.copy2(ROOT / "LICENSE", folder)
+            (folder / "README.md").write_text(
+                f"# The Ethotype program for {target}\n\nInstalled automatically by "
+                "[ethotype](https://www.npmjs.com/package/ethotype). "
+                "The licenses of everything it contains are in `licenses`.\n")
+            system, _, cpu = target.partition("-")
+            built = BIN / f"ethotype-{target}.commit"
+            package(folder, {"name": "ethotype", "version": f"{release}-{target}",
+                             "description": f"The Ethotype program for {target}", "os": [system], "cpu": [cpu]},
+                    built.read_text() if built.is_file() else "unknown")
+        folder = Path(temp) / "ethotype"
+        (folder / "bin").mkdir(parents=True)
+        shutil.copy2(ROOT / "npm/ethotype.cjs", folder / "bin/ethotype.cjs")
+        (folder / "bin/ethotype.cjs").chmod(0o755)
+        for name in ("README.md", "LICENSE"):
+            shutil.copy2(ROOT / name, folder)
+        package(folder, {
+            "name": "ethotype", "version": release,
+            "description": "Check what a smart contract can do, from its bytecode, with a proof anyone can verify.",
+            "keywords": ["ethereum", "smart-contracts", "formal-verification", "lean", "wallet", "cli"],
+            "bin": {"ethotype": "bin/ethotype.cjs"}, "files": ["bin"], "engines": {"node": ">=18"},
+            "optionalDependencies": {f"ethotype-{t}": f"npm:ethotype@{release}-{t}" for t in TARGETS}}, commit())
+    if missing := [target for target in TARGETS if target not in found]:
+        print(f"Left out {', '.join(missing)}, because dist/bin has no program for it. Such packages can't be published.")
 
 
 def registry(port):
@@ -208,55 +212,84 @@ def serve(port):
     server.serve_forever()
 
 
-def trial():
+def container(image, home, env):
+    """Start a container with this home and network. Returns its name."""
+    mounts = [home, ROOT / "tests/contracts/runtime", *(env[k] for k in ("ELAN_HOME", "XDG_DATA_HOME") if k in env)]
+    for path in mounts[1:]:
+        Path(path).mkdir(parents=True, exist_ok=True)  # Docker would create a missing one for root.
+    return subprocess.check_output(
+        ["docker", "run", "--detach", "--rm", "--network=host", f"--user={os.getuid()}:{os.getgid()}",
+         *(f"--volume={path}:{path}" for path in mounts), *(f"--env={k}={v}" for k, v in env.items()),
+         image, "sleep", "3600"], text=True).strip()
+
+
+def trial(image=None):
     """What a new user does, with nothing but Node.js and a network. Set ELAN_HOME or XDG_DATA_HOME to reuse Lean."""
+    sys.path.insert(0, str(ROOT / "tests/integration"))
+    from formats import DAG, cid, guard
     with tempfile.TemporaryDirectory() as temp:
         home = Path(temp).resolve() / "home"
         (home / "work").mkdir(parents=True)
         env = {k: v for k, v in os.environ.items() if k in ("PATH", "ELAN_HOME", "XDG_DATA_HOME", "TERM", "LANG", "TMPDIR")}
         env.update(HOME=str(home), npm_config_prefix=str(home / "npm"), npm_config_cache=str(home / "npm-cache"))
         env["PATH"] = f"{home / 'npm/bin'}{os.pathsep}{env['PATH']}"
+        inside = []
+        if image:
+            env.pop("TMPDIR", None)
+            env |= {k: str(Path(env[k]).resolve()) for k in ("ELAN_HOME", "XDG_DATA_HOME") if k in env}
+            env["PATH"] = f"{home / 'npm/bin'}:/usr/local/bin:/usr/bin:/bin"
+            box = container(image, home, env)
+            inside = ["docker", "exec", f"--workdir={home / 'work'}", box]
 
         def run(status, expected, *command):
             started = time.monotonic()
-            done = subprocess.run(command, env=env, cwd=home / "work", stdin=subprocess.DEVNULL, timeout=1200,
-                                  stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+            done = subprocess.run([*inside, *command], env=None if inside else env, cwd=home / "work", stdin=subprocess.DEVNULL,
+                                  timeout=1200, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
             ok = done.returncode == status and expected in done.stdout
             print(f"{'ok    ' if ok else 'FAILED'} {' '.join(command)}  {time.monotonic() - started:.0f}s", flush=True)
             if not ok:
                 message = f"Expected status {status} and {expected!r}, got {done.returncode}\n{done.stdout[-3000:]}"
-                if os.environ.get("GITHUB_ACTIONS"):
-                    print(f"::error title={command[0]}::{message.replace('%', '%25').replace(chr(10), '%0A')}", flush=True)
+                annotate(message, command[0])
                 sys.exit(message)
 
         server = registry(0)
         Thread(target=server.serve_forever, daemon=True).start()
-        run(0, "added", "npm", "install", "-g", "ethotype", "--no-audit", "--no-fund",
-            "--registry", f"http://127.0.0.1:{server.server_port}")
-        run(0, f"Ethotype {version()}", "ethotype", "--version")
-        run(0, "winterlock.app/right-to-exit", "ethotype", "list", "winterlock.app")
-        # Every module must load from the reduced library, also those that this walk does not touch.
-        [python] = home.glob("npm/lib/node_modules/ethotype/node_modules/*/python/bin/python3*")
-        run(0, "all loaded", str(python), "-IBc", "import importlib, sys; from pathlib import Path; "
-            "root = Path(sys.argv[1]); sys.path.insert(0, str(root)); "
-            "[importlib.import_module('.'.join(f.relative_to(root).with_suffix('').parts)) "
-            "for f in root.glob('ethotype/*.py') if f.stem != '__main__']; 'a'.encode('idna'); print('all loaded')",
-            str(home / "npm/lib/node_modules/ethotype/lib"))
-        # The first check installs Lean by itself.
-        for name, status, verdict in (("ImmediateExit", 0, "PASS"), ("VendorVeto", 1, "FAIL"), ("Backdoor", 2, "UNKNOWN")):
-            run(status, f"\n{verdict} ", "ethotype", "check", "winterlock.app/right-to-exit",
-                str(ROOT / f"tests/contracts/runtime/{name}.hex"))
-        run(0, "Ethotype is ready", "ethotype", "setup")
-        run(0, "Created ethotype.toml", "ethotype", "init")
-        for name, code, status, verdict in (("short", "0x00", 0, "PASS"), ("long", "5b" * 600, 1, "FAIL")):
-            (home / f"work/{name}.hex").write_text(code)
-            run(0, "CHECKED", "ethotype", "prove", "size-limit", f"{name}.hex")
-            run(status, f"\n{verdict} ", "ethotype", "check", "size-limit", f"{name}.hex")
+        try:
+            run(0, "added", "npm", "install", "-g", "ethotype", "--no-audit", "--no-fund",
+                "--registry", f"http://127.0.0.1:{server.server_port}")
+            run(0, f"Ethotype {version()}", "ethotype", "--version")
+            run(0, "winterlock.app/right-to-exit", "ethotype", "list", "winterlock.app")
+            # This needs no Lean. The predicate says that slot 0 holds the expected owner.
+            prop, inputs = cid(b"any rule", DAG), ["storage:0", "wallet:owner"]
+            packet = guard(prop, bytes(1), b"any proof", inputs, "01=")
+            (home / "work/guard.json").write_bytes(packet)
+            (home / "work/stop.hex").write_text("0x00")
+            for owner, status, verdict in ((7, 0, "PASS"), (8, 1, "FAIL")):
+                run(status, f"{verdict} {prop}", "ethotype", "evaluate", "guard.json", "stop.hex", "--expect", cid(packet),
+                    "--input", "storage:0=7", "--input", f"wallet:owner={owner}")
+            example = str(ROOT / "tests/contracts/runtime/ImmediateExit.hex")
+            if image and "alpine" in image:
+                # Lean needs glibc. Say so instead of downloading it.
+                run(2, "glibc", "ethotype", "check", "winterlock.app/right-to-exit", example)
+                return
+            # The first check installs Lean by itself.
+            for name, status, verdict in (("ImmediateExit", 0, "PASS"), ("VendorVeto", 1, "FAIL"), ("Backdoor", 2, "UNKNOWN")):
+                run(status, f"\n{verdict} ", "ethotype", "check", "winterlock.app/right-to-exit",
+                    str(ROOT / f"tests/contracts/runtime/{name}.hex"))
+            run(0, "Ethotype is ready", "ethotype", "setup")
+            run(0, "Created ethotype.toml", "ethotype", "init")
+            for name, code, status, verdict in (("short", "0x00", 0, "PASS"), ("long", "5b" * 600, 1, "FAIL")):
+                (home / f"work/{name}.hex").write_text(code)
+                run(0, "CHECKED", "ethotype", "prove", "size-limit", f"{name}.hex")
+                run(status, f"\n{verdict} ", "ethotype", "check", "size-limit", f"{name}.hex")
+        finally:
+            if inside:
+                subprocess.run(["docker", "kill", box], stdout=subprocess.DEVNULL)
 
 
 def tested():
     """A published version can never be replaced, so ask GitHub whether this commit passed everywhere."""
-    commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
+    commit = git("rev-parse", "HEAD")
     runs = COMMON["homepage"].partition("#")[0].replace("github.com/", "api.github.com/repos/") + "/actions/workflows/npm.yml/runs"
     token = os.environ.get("GITHUB_TOKEN")
     request = urllib.request.Request(f"{runs}?head_sha={commit}",
@@ -274,15 +307,10 @@ def tested():
     return passed[0]
 
 
-def current(file):
-    """Compare everything in the main package, except what the build generates, with this commit."""
+def source(file):
+    """The commit that a package was built from."""
     with tarfile.open(file) as tar:
-        packed = {m.name.removeprefix("package/"): tar.extractfile(m).read() for m in tar.getmembers()
-                  if m.name != "package/package.json" and "__pycache__" not in m.name}
-    source = {"bin/ethotype.cjs": ROOT / "npm/ethotype.cjs", "README.md": ROOT / "README.md", "LICENSE": ROOT / "LICENSE"}
-    source |= {f"lib/{f.relative_to(ROOT / 'src')}": f for f in (ROOT / "src/ethotype").rglob("*")
-               if f.is_file() and "__pycache__" not in f.parts}
-    return packed == {name: f.read_bytes() for name, f in source.items()}
+        return json.load(tar.extractfile("package/package.json"))["gitHead"]
 
 
 def visible(spec):
@@ -290,24 +318,41 @@ def visible(spec):
                                capture_output=True, text=True).stdout.strip())
 
 
+def upload(spec, file, tag):
+    # Elsewhere npm may ask for a login, so leave the terminal to it.
+    actions = bool(os.environ.get("GITHUB_ACTIONS"))
+    done = subprocess.run(["npm", "publish", file, "--access", "public", "--tag", tag],
+                          stderr=subprocess.PIPE if actions else None, text=True, errors="replace")
+    if actions:
+        print(done.stderr, end="", file=sys.stderr, flush=True)
+    if done.returncode:
+        problem = f"npm refused {spec}. Is this workflow a trusted publisher of the package on npmjs.com?"
+        # The page is public. Take the error code and the first line of the message, and nothing else.
+        lines = [line for line in (done.stderr or "").splitlines() if line.startswith("npm error ")]
+        code = [line for line in lines if line.startswith("npm error code ")][:1]
+        reason = [line for line in lines if not re.match("npm error (code|errno|syscall|path) ", line)][:1]
+        annotate(" ".join([problem, *code, *reason]))
+        sys.exit(f"Not published. {problem}")
+
+
 def publish():
     release = version()
     pushed = os.environ.get("GITHUB_REF_NAME")
     if pushed and pushed != f"v{release}":
         sys.exit(f"Not published. The tag is {pushed}, but this commit is version {release}.")
-    if subprocess.check_output(["git", "status", "--porcelain"], cwd=ROOT):
+    if git("status", "--porcelain"):
         sys.exit("Not published. There are uncommitted changes. Commit them, push, and build again.")
     tested()
-    built = {file.name for file in OUT.glob("*.tgz")}
-    for suffix, tag in [*((f"-{target}", target) for target in TARGETS), ("", "latest")]:
-        file = f"ethotype-{release}{suffix}.tgz"
-        if file not in built:
-            sys.exit(f"{file} is missing. Run tools/npm build first.")
-    if not current(OUT / f"ethotype-{release}.tgz"):
-        sys.exit("Not published. The packages are older than the source. Run tools/npm build first.")
+    packages = [*((f"-{target}", target) for target in TARGETS), ("", "latest")]
+    for suffix, _ in packages:
+        file = OUT / f"ethotype-{release}{suffix}.tgz"
+        if not file.is_file():
+            sys.exit(f"Not published. {file.name} is missing. Download the packages of the tested run into dist/npm.")
+        if source(file) != git("rev-parse", "HEAD"):
+            sys.exit(f"Not published. {file.name} was built from another source. Use the packages of the tested run.")
     if not pushed:
         subprocess.run(["npm", "whoami"], check=True)  # GitHub proves who it is with each upload instead.
-    for suffix, tag in [*((f"-{target}", target) for target in TARGETS), ("", "latest")]:
+    for suffix, tag in packages:
         spec = f"ethotype@{release}{suffix}"
         if not suffix:
             # npm shows an upload minutes later and in any order. Nobody may get the command without its runtime.
@@ -320,16 +365,19 @@ def publish():
         if visible(spec):
             print(f"{spec} is already published", flush=True)
             continue
-        subprocess.run(["npm", "publish", OUT / f"ethotype-{release}{suffix}.tgz", "--access", "public", "--tag", tag],
-                       check=True)
+        upload(spec, OUT / f"ethotype-{release}{suffix}.tgz", tag)
 
 
 if __name__ == "__main__":
     match sys.argv[1:]:
-        case ["build", *targets] if set(targets) <= set(TARGETS):
-            build(targets or TARGETS)
+        case ["build"]:
+            build()
+        case ["pack"]:
+            pack()
         case ["trial"]:
             trial()
+        case ["trial", image] if not image.startswith("-"):
+            trial(image)
         case ["tested"]:
             print(tested())
         case ["publish"]:

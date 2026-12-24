@@ -4,7 +4,7 @@ For this [Ethereum account](../../examples/recovery/account.py), a wallet can ch
 
 ## Run it
 
-From a Linux checkout with Python 3.11+, Git, uv, Elan and Foundry’s Anvil, run
+From a Linux checkout with [the program built](../../README.md#work-on-ethotype), Python 3.11+, Git, uv, Elan and Foundry’s Anvil, run
 
 ```sh
 ./tools/examples lifecycle --out lifecycle-checked
@@ -104,4 +104,4 @@ The producer [exports Lean terms](Verifier/Pack.lean) over the [model](Model.lea
 
 Only `--build --publish` pins these four blocks on the configured Kubo node. It leaves the prepared file, test credentials and chain data local. The verifier uses the local model and never executes source supplied through IPFS.
 
-This experiment uses Lean 4.35.0 with Blanc and Jaune. Standard Ethotype preparation uses Lean 4.36.0. Both share the [term and guard codec](../../src/ethotype/lean/PccCodec.lean) and [offline evaluator](../../src/ethotype/predicate.py). The EVM proof budget is 512 KiB compressed and 1.5 MiB expanded, with at most 114,688 rows. Run `python3 experiments/evm-lift/test_exchange.py` for the policy and transfer tests.
+This experiment uses Lean 4.35.0 with Blanc and Jaune. Standard Ethotype preparation uses Lean 4.36.0. Both share the [term and guard codec](../../lean/PccCodec.lean) and [offline evaluator](../../src/predicate.rs). The EVM proof budget is 512 KiB compressed and 1.5 MiB expanded, with at most 114,688 rows. Run `python3 experiments/evm-lift/test_exchange.py` for the policy and transfer tests.

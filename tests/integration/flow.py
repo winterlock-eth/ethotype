@@ -8,10 +8,10 @@ import subprocess
 import tempfile
 
 from chain import chain, rpc
-from install_wallet import REPO, ROOT, install, validate
-from local import run, swarm
+from formats import ROOT
+from local import ETHOTYPE, run, swarm, wallet
 
-PUBLISHER = ROOT / "ethotype/__main__.py"
+PUBLISHER = ETHOTYPE
 
 
 def cli(env, executable, *args, status=0, quiet=False):
@@ -27,7 +27,7 @@ def cli(env, executable, *args, status=0, quiet=False):
 
 def publish_example(name, runtime, community, developer, client):
     """Build a single-rule example offline, then publish from two separate nodes."""
-    example = REPO / "examples" / name
+    example = ROOT / "examples" / name
     with tempfile.TemporaryDirectory(prefix="ethotype-example-") as tmp:
         for path in (example / "ethotype.toml", *example.glob("*.lean")):
             (Path(tmp) / path.name).write_bytes(path.read_bytes())
@@ -94,14 +94,11 @@ class Scenario:
 
 
 @contextmanager
-def scenario(wallet_dir=None):
+def scenario():
     """One local chain, two publishers and an unchanged, isolated wallet."""
     with tempfile.TemporaryDirectory(prefix="ethotype-flow-") as directory:
         work = Path(directory)
-        wallet = wallet_dir.absolute() if wallet_dir else install(work / "wallet")
-        validate(wallet)
-        with chain() as deployment, swarm(publishers=2) as nodes:
-            lab = Scenario(work, wallet / "ethotype/__main__.py", *deployment, *nodes)
+        with wallet(work / "wallet") as reader, chain() as deployment, swarm(publishers=2) as nodes:
+            lab = Scenario(work, reader, *deployment, *nodes)
             lab.client["ETH_RPC_URL"] = lab.url
             yield lab
-        validate(wallet)

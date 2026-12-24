@@ -1,41 +1,31 @@
-"""Private test harness for one verifier invocation without network access."""
-import json
+"""Check a proof graph once more, with the checker alone and without a network."""
+from hashlib import sha256
 import os
 from pathlib import Path
 import shutil
 import subprocess
-import sys
+import tempfile
 
 
-def replay(directory, client, prop, codes, rows, claims):
-    # The pipe carries only values from this test, never a saved proof bundle.
-    payload = (prop, [c.hex() for c in codes], rows,
-               [(c.positions, c.rule.hex(), c.proof.hex()) for c in claims])
-    env = {"HOME": str(directory), "ELAN_HOME": client["ELAN_HOME"],
-           "PATH": os.pathsep.join((os.defpath, str(Path(client["ELAN_HOME"]) / "bin")))}
-    command = [sys.executable, "-ISB", str(Path(__file__).resolve())]
-    # Isolate Lean and all its descendants too when Linux permits it.
-    unshare = shutil.which("unshare")
-    if unshare and subprocess.run([unshare, "-Urn", "true"], env=env, capture_output=True).returncode == 0:
-        command = [unshare, "-Urn", *command]
-    subprocess.run(command, cwd=directory, env=env, input=json.dumps(payload).encode(),
-                   check=True, timeout=180)
-
-
-def deny_sockets(event, _):
-    if event.startswith("socket."):
-        raise RuntimeError("Unexpected socket access during offline replay")
-
-
-if __name__ == "__main__":
-    # -ISB excludes the checkout, user modules and site packages.
-    sys.addaudithook(deny_sockets)
-    sys.path.insert(0, os.getcwd())
-    from ethotype.verifier import Claim, verify
-
-    prop, codes, rows, claims = json.load(sys.stdin)
-    result = verify(prop, tuple(map(bytes.fromhex, codes)), tuple(map(tuple, rows)),
-                    tuple(Claim(tuple(pos), bytes.fromhex(rule), bytes.fromhex(proof))
-                          for pos, rule, proof in claims))
-    if result != (0,):
-        raise RuntimeError(f"Offline replay disagrees with online PASS: {result}")
+def replay(program, client, codes, row, claims):
+    """claims lists predicate table, proof, contracts and used claims, in the order in which they are checked."""
+    env = {"HOME": client["HOME"], "ELAN_HOME": client["ELAN_HOME"], "XDG_DATA_HOME": client["XDG_DATA_HOME"],
+           "PATH": os.defpath}
+    with tempfile.TemporaryDirectory(prefix="ethotype-offline-") as directory:
+        work = Path(directory)
+        for i, code in enumerate(codes):
+            (work / f"c{i}.hex").write_text(code)
+            (work / f"c{i}.digest").write_text(sha256(bytes.fromhex(code)).hexdigest())
+        for i, (table, proof, _, _) in enumerate(claims):
+            (work / f"n{i}.expr").write_bytes(table)
+            (work / f"n{i}.pcc").write_bytes(proof)
+        (work / "graph").write_text("".join(f"{positions} {used}\n" for _, _, positions, used in claims))
+        (work / "values").write_text(" ".join(map(str, row)) + "\n")
+        command = [program, "lean-check", "link-check", work]
+        # Linux can take the network away from Lean and everything that it starts.
+        unshare = shutil.which("unshare")
+        if unshare and subprocess.run([unshare, "-Urn", "true"], capture_output=True).returncode == 0:
+            command = [unshare, "-Urn", *command]
+        done = subprocess.run(command, cwd=client["HOME"], env=env, capture_output=True, timeout=180)
+    if (done.returncode, done.stdout) != (0, b"PASS\n"):
+        raise RuntimeError(f"The offline replay disagrees with the online PASS: {done}")

@@ -54,7 +54,7 @@ ethotype id size-limit
 
 The build prints the catalog CID on stdout and the rules and sizes on stderr. It inlines local helpers, exports the predicate as a compact Lean expression, and checks its type and dependencies with the installed kernel. It rejects unfinished terms and unauthorized axioms. Review what the predicate actually says. Lean can also type-check a rule that always returns true. Notation can hide something too, for example an unusual meaning of `<`. `show` then prints the rule a second time with everything spelled out.
 
-Keep one file per property in the project directory. Put any helper definitions in that file. Import [Bytecode](../src/ethotype/lean/Bytecode.lean) for byte-level rules or [ExitModel](../src/ethotype/lean/ExitModel.lean) for the exit interpreter. A proof must work with the same definitions as its rule. The portable format supports closed predicates and a bounded subset of Lean expressions.
+Keep one file per property in the project directory. Put any helper definitions in that file. Import [Bytecode](../lean/Bytecode.lean) for byte-level rules or [ExitModel](../lean/ExitModel.lean) for the exit interpreter. A proof must work with the same definitions as its rule. The portable format supports closed predicates and a bounded subset of Lean expressions.
 
 ## Bring your own definitions
 
@@ -166,7 +166,7 @@ Write the [link theorem](../examples/composition/Link.lean) with one `Demo.Code`
 
 ## Test on a private network
 
-From the full checkout, run `python3 -B -u tests/integration/author_flow.py` with the [local demo dependencies](ipfs.md#run-the-whole-exchange-locally). It builds with IPFS disabled, uses three independent Kubo stores, verifies a deployed controller, and deliberately advertises the same proof against a stricter property.
+From the full checkout, run `tools/test flow/author` with the [local demo dependencies](ipfs.md#run-the-whole-exchange-locally). It builds with IPFS disabled, uses three independent Kubo stores, verifies a deployed controller, and deliberately advertises the same proof against a stricter property.
 
 ## Identity
 

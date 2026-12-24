@@ -1,4 +1,4 @@
-# Publish the packages that passed the tests. Push a tag such as v0.1.1 on a tested commit to start it.
+# Publish the packages that passed the tests. Push a tag such as v0.2.0 on a tested commit to start it.
 # npm trusts this file in this repository, so there is no token to store or steal.
 name: release
 on:

@@ -6,9 +6,9 @@ import shutil
 
 from chain import rpc
 from flow import PUBLISHER, cli, expect_proof, fetch, received, runtime_digest, scenario
-from install_wallet import REPO
+from formats import ROOT
 
-EXAMPLE = REPO / "examples/own-model"
+EXAMPLE = ROOT / "examples/own-model"
 
 
 def runs_foreign_code(code):

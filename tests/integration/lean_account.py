@@ -7,8 +7,7 @@ import tempfile
 
 from chain import anvil, receipt_of, rpc
 from flow import expect_proof, cli, publish_example, received, runtime_digest, size
-from install_wallet import install, validate
-from local import HOME, PATH, run, swarm
+from local import HOME, PATH, run, swarm, wallet
 
 REVISION = "c7b41de06c2dd47e38de9a50174bd767f01b182c"
 ENV = dict(PATH=PATH, HOME=str(HOME))
@@ -89,9 +88,8 @@ def run_flow(source):
         runtime = work / "proxy.hex"
         runtime.write_text(proxy[2:])
         digest = runtime_digest(runtime)
-        with anvil(work) as url, swarm(publishers=2) as nodes:
+        with wallet(work / "wallet") as reader, anvil(work) as url, swarm(publishers=2) as nodes:
             _, developer, client = nodes
-            wallet = install(work / "wallet")
             client["ETH_RPC_URL"] = url
             factory, bootloader, verifier = deploy_factory(url, source, work)
             signer, other = rpc(url, "eth_accounts")[1:3]
@@ -112,7 +110,7 @@ def run_flow(source):
                 code = rpc(url, "eth_getCode", address, block)
                 if code != ("0x" if verdict == "UNKNOWN" else proxy):
                     raise RuntimeError(f"Unexpected runtime at {address}")
-                result = cli(client, wallet / "ethotype/__main__.py", "check", prop, address, *args,
+                result = cli(client, reader, "check", prop, address, *args,
                              status={"PASS": 0, "FAIL": 1, "UNKNOWN": 2}[verdict])
                 if verdict != "UNKNOWN":
                     expect_proof(result, verdict, block, proof, digest, url=url)
@@ -132,7 +130,6 @@ def run_flow(source):
             check("Extra signer", second, "FAIL")
             if received(client) < size(developer, proof):
                 raise RuntimeError("Expected proof download over IPFS")
-            validate(wallet)
 
 
 if __name__ == "__main__":

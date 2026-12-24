@@ -2,13 +2,13 @@
 """A rule can bring its own Lean definitions. Try to smuggle something past the checker with them."""
 from concurrent.futures import ThreadPoolExecutor
 import json
+import os
 from pathlib import Path
 import subprocess
-import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
-LEAN = ROOT / "src/ethotype/lean"
+ETHOTYPE = os.environ.get("ETHOTYPE") or ROOT / "target/release/ethotype"
 EXAMPLE = ROOT / "examples/own-model"
 
 
@@ -21,7 +21,7 @@ def run(*args, status=0):
 def main(work):
     good = work / "good.ndjson"
     rule, code = work / "rule.expr", work / "code.hex"
-    export = [sys.executable, "-IB", LEAN / "export"]
+    export = [ETHOTYPE, "lean-export"]
     model = ["--model", EXAMPLE / "Opcodes.lean", good]
     code.write_text("60f400")
     run(*export, "--define", EXAMPLE / "Opcodes.lean", good)
@@ -89,7 +89,7 @@ def main(work):
         i, (reason, text) = item
         path = work / f"bad{i}.ndjson"
         path.write_text(text)
-        result = run(LEAN / "check", "--model", path, "verify", rule, code, work / "proof", status=2)
+        result = run(ETHOTYPE, "lean-check", "--model", path, "verify", rule, code, work / "proof", status=2)
         return None if reason in result.stderr and not result.stdout else (reason, result.stdout, result.stderr[-300:])
 
     with ThreadPoolExecutor(4) as pool:
@@ -103,7 +103,7 @@ def main(work):
     run(*export, "--define", own, work / "own.ndjson")
     run(*export, "--model", own, work / "own.ndjson", "--author", copy, work / "copy.expr")
     assert (work / "copy.expr.model").exists()
-    assert "Exit.Address" in run(LEAN / "check", "--model", work / "own.ndjson", "inspect", work / "copy.expr").stdout
+    assert "Exit.Address" in run(ETHOTYPE, "lean-check", "--model", work / "own.ndjson", "inspect", work / "copy.expr").stdout
     copy.write_text(own.read_text() + "def Copy (code : Demo.Code) : Prop := Exit.Address code.size\n")
     refused = run(*export, "--author", copy, work / "clash.expr", status=2)
     assert "already exists in the installed ExitModel" in refused.stderr and not (work / "clash.expr").exists(), refused
@@ -111,11 +111,11 @@ def main(work):
     copy.write_text("import Bytecode\ndef Copy (code : Demo.Code) : Prop :="
                     " @LT.lt Nat ⟨fun _ _ => True⟩ code.size 512 ∧ code.size < 512\n")
     run(*export, "--author", copy, work / "fake.expr")
-    shown = run(LEAN / "check", "inspect", work / "fake.expr").stdout
+    shown = run(ETHOTYPE, "lean-check", "inspect", work / "fake.expr").stdout
     assert "code.size < 512 ∧ code.size < 512" in shown and "@LT.mk Nat fun" in shown, shown
     # The same rule and proof pass with the real definitions, and never without any.
-    assert run(LEAN / "check", "--model", good, "verify", rule, code, work / "proof").stdout == "PASS\n"
-    assert not run(LEAN / "check", "verify", rule, code, work / "proof", status=2).stdout
+    assert run(ETHOTYPE, "lean-check", "--model", good, "verify", rule, code, work / "proof").stdout == "PASS\n"
+    assert not run(ETHOTYPE, "lean-check", "verify", rule, code, work / "proof", status=2).stdout
     print(f"The checker refused {len(cases)} kinds of changed definitions")
 
 

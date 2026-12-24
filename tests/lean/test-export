@@ -1,20 +1,21 @@
 #!/bin/sh
 # A rule author and a separate developer share only the predicate table.
 set -eu
-cd "$(dirname "$0")"
+root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
+ethotype=${ETHOTYPE:-$root/target/release/ethotype}
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
-python3 -I ../integration/install_wallet.py "$work/developer"
-cp ../../src/ethotype/lean/export ../../src/ethotype/lean/PccPack.lean ../../src/ethotype/lean/Prove.lean "$work/developer/ethotype/lean/"
-cat > "$work/OneByte.lean" <<'LEAN'
+mkdir "$work/author" "$work/developer"
+cd "$work/author"
+cat > OneByte.lean <<'LEAN'
 import ExitModel
 def expectedSize (n : Nat) : Prop := n = 1
 def OneByte (code : Demo.Code) : Prop := expectedSize code.size
 LEAN
-../../src/ethotype/lean/author "$work/OneByte.lean" "$work/property.expr"
-cd "$work"
+"$ethotype" lean-export --author OneByte.lean ../developer/property.expr
+cd "$work/developer"
 run_export() {
-    ./developer/ethotype/lean/export property.expr runtime.hex Proof.lean evidence.pcc
+    "$ethotype" lean-export property.expr runtime.hex Proof.lean evidence.pcc
 }
 echo 00 > runtime.hex
 cat > Proof.lean <<'LEAN'

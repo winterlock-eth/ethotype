@@ -1,6 +1,6 @@
 # Verify two exit proofs offline
 
-From the checkout, run `ethotype setup`, then `./tools/examples quickstart`. The [demo](../../tests/integration/quickstart.py) uses the same [offline verifier](../../src/ethotype/verifier.py) as `ethotype check`. It checks both the rule and the proof against the supplied runtime bytes.
+From the checkout, run `cargo build --release`, then `./tools/examples quickstart`. The [demo](../../tests/integration/quickstart.py) uses the same [offline verifier](../../src/verifier.rs) as `ethotype check`. It checks both the rule and the proof against the supplied runtime bytes.
 
 ```text
 PASS  ImmediateExit  The owner can switch in one call.

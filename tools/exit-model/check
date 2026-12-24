@@ -14,7 +14,7 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 cd "$work"
 export PATH="$HOME/.elan/bin:$PATH"
-export ELAN_TOOLCHAIN="$(cat "$root/src/ethotype/lean/lean-toolchain")"
+export ELAN_TOOLCHAIN="$(cat "$root/lean/lean-toolchain")"
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$work/target}"
 
 # Use the pinned Git object, independently of the QED working tree.
@@ -24,7 +24,7 @@ cp -R "$tools/src" .
 CARGO_PROFILE_DEV_DEBUG=0 cargo +1.100.1 build --locked
 sh "$work/qed/deploy/lean/build.sh" "$ELAN_TOOLCHAIN" "$work/exporter"
 
-cp "$root"/src/ethotype/lean/{Bytecode,ExitModel}.lean .
+cp "$root"/lean/{Bytecode,ExitModel}.lean .
 export LEAN_PATH="$work"
 for module in Bytecode ExitModel; do
     lean -j1 -s 65536 -o "$module.olean" "$work/$module.lean"
@@ -38,7 +38,7 @@ check_model() {
     lean -j1 -s 65536 -o Root.olean "$work/Root.lean"
     exporter/bin/qed-export --describe-out Root.jsonl Root >Root.ndjson
     python3 -I "$tools/normalize.py" "$CARGO_TARGET_DIR/debug/pcc-exit-model" \
-        "$root/src/ethotype/lean/$model" --model "$model" "$@"
+        "$root/lean/$model" --model "$model" "$@"
 }
 
 check_model bytecode Bytecode Demo.Code.boundary "$@"

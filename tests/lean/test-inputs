@@ -1,14 +1,15 @@
 #!/bin/sh
 # A valid theorem must also bind the particular evaluator packed beside it.
 set -eu
-root=$(CDPATH= cd -- "$(dirname -- "$0")/../../src/ethotype/lean" && pwd)
-example=$root/../../../examples/owner-check
+root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
+ethotype=${ETHOTYPE:-$root/target/release/ethotype}
+example=$root/examples/owner-check
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 cd "$work"
 echo 0102 > runtime.hex
-"$root/author" "$example/OwnerCheck.lean" rule.expr storage:0 wallet:owner
-test "$("$root/export" rule.expr runtime.hex "$example/Proof.lean" proof.pcc)" = CHECKED
+"$ethotype" lean-export --author "$example/OwnerCheck.lean" rule.expr storage:0 wallet:owner
+test "$("$ethotype" lean-export rule.expr runtime.hex "$example/Proof.lean" proof.pcc)" = CHECKED
 python3 -I - <<'PY'
 from pathlib import Path
 lines = Path("proof.pcc").read_text().splitlines()
@@ -24,7 +25,7 @@ check() {
     want=$1
     shift
     status=0
-    out=$("$root/check" verify rule.expr runtime.hex "$@" 2>diagnostic) || status=$?
+    out=$("$ethotype" lean-check verify rule.expr runtime.hex "$@" 2>diagnostic) || status=$?
     case "$want:$status:$out" in
       PASS:0:PASS|FAIL:1:FAIL|UNKNOWN:2:) ;;
       *) cat diagnostic >&2; echo "Expected $want, got $status '$out'" >&2; exit 1 ;;

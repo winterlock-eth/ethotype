@@ -42,7 +42,7 @@ flowchart TD
 
 The [Lean property](SoleSigner.lean) requires a nonzero expected signer in slot 0. For every possible signature recovery result, the payment guard must admit it exactly when it equals that signer. The [single](Single.lean) and [shared](Shared.lean) certificates prove equivalent tests over the two slots and the wallet's signer. The second test also requires slot 1 to be empty or equal to the expected signer.
 
-The developer publishes both proofs **before the mnemonic exists**. The reader discovers them by rule CID and runtime through IPFS. The property uses a 99-byte root and a 2,926-byte predicate with the shared model. The two compressed proofs weigh 2,559 and 3,922 bytes. The wallet build uses `ethotype prepare` to produce two pinned files of 324 and 332 bytes. The exercise shuts down IPFS and blocks subprocess launches during recovery. The wallet checks fresh observations with the [offline interpreter](../../src/ethotype/predicate.py).
+The developer publishes both proofs **before the mnemonic exists**. The reader discovers them by rule CID and runtime through IPFS. The property uses a 99-byte root and a 2,926-byte predicate with the shared model. The two compressed proofs weigh 2,559 and 3,922 bytes. The wallet build uses `ethotype prepare` to produce two pinned files of 324 and 332 bytes. The exercise shuts down IPFS before recovery. The wallet then checks fresh observations with `ethotype evaluate`, in an environment without Lean, a home folder or other programs.
 
 [Keep the files and run both verdicts yourself](../../docs/runtime.md) with `./tools/examples recovery --out wallet-build`.
 

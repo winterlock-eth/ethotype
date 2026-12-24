@@ -3,21 +3,15 @@ import argparse
 from concurrent.futures import ThreadPoolExecutor
 from hashlib import sha256
 import json
-import os
 from pathlib import Path
-import sys
 import tempfile
 import tomllib
 import zlib
-from unittest.mock import patch
 
 from chain import anvil, receipt_of, rpc
 from flow import PUBLISHER, expect_proof, cli, received, size
-from install_wallet import REPO, ROOT, install, validate
-from local import run, swarm
-
-sys.path.insert(0, str(ROOT))
-from ethotype import ipfs
+from formats import ROOT, unpack
+from local import announce, discover, get, put, run, swarm, wallet
 
 # Proxy delegates to slot 1. Both guards compare CALLER with slot 0, in opposite
 # operand orders. The last implementation pays the entire balance to anyone.
@@ -26,7 +20,7 @@ A = "335f5414600857005b5f5f5f5f47335af100"
 B = "5f543314600857005b5f5f5f5f47335af100"
 OPEN = "5f5f5f5f47335af100"
 PAYMENT = 10**15
-EXAMPLE = REPO / "examples/composition"
+EXAMPLE = ROOT / "examples/composition"
 
 
 def digest(code):
@@ -142,10 +136,9 @@ def expect_graph(line, verdict, block, link, url, codes, components):
 
 
 def run_flow():
-    with tempfile.TemporaryDirectory(prefix="ethotype-composition-") as tmp, anvil(Path(tmp)) as url, \
-            swarm(publishers=4) as nodes:
+    with tempfile.TemporaryDirectory(prefix="ethotype-composition-") as tmp, wallet(Path(tmp) / "wallet") as reader, \
+            anvil(Path(tmp)) as url, swarm(publishers=4) as nodes:
         community, router, developer, architect, client = nodes
-        wallet = install(Path(tmp) / "wallet")
         client["ETH_RPC_URL"] = url
         with ThreadPoolExecutor(max_workers=1) as pool:
             sources = dict.fromkeys(("delegates", "owner-only", "guarded"), EXAMPLE)
@@ -170,10 +163,10 @@ def run_flow():
             block = rpc(url, "eth_blockNumber")
             args = ("check", rules["owner-only"], addresses[0], "--input", f"owner={signer}", *more)
             if more and expected == "PASS":
-                output = run(wallet / "ethotype/__main__.py", *args, env=client, cwd=client["HOME"], timeout=600)
+                output = run(reader, *args, env=client, cwd=client["HOME"], timeout=600)
             else:
                 status = 1 if "FAIL" in verdicts else 2 if "UNKNOWN" in verdicts else 0
-                output = cli(client, wallet / "ethotype/__main__.py", *args, status=status)
+                output = cli(client, reader, *args, status=status)
             lines = output.splitlines()
             for address, line, verdict in zip(addresses, lines, verdicts, strict=True):
                 if more:
@@ -203,7 +196,7 @@ def run_flow():
 
         set_implementation(url, target, implementations["B"])
         check("Same proxy after slot 1 changes to B", [target], owner, "PASS", "B", proof_b)
-        mixed = cli(client, wallet / "ethotype/__main__.py", "check", rules["owner-only"], target,
+        mixed = cli(client, reader, "check", rules["owner-only"], target,
                     "--input", f"owner={owner}", "--also", accounts[1], status=2)
         if not mixed.startswith("UNKNOWN ") or len(mixed.splitlines()) != 1:
             raise RuntimeError(f"Expected rejection of mixed A/B batch, got {mixed}")
@@ -214,24 +207,19 @@ def run_flow():
         # Confirm the outsider can now withdraw and advertise a valid
         # certificate for the wrong bytes. Confirm discovery independently.
         payment(url, target, other, PAYMENT)
-        with patch.dict(os.environ, developer, clear=True):
-            ipfs.announce(rules["guarded"], digest(OPEN), proof_a)
-        with patch.dict(os.environ, client, clear=True):
-            if proof_a not in ipfs.discover(rules["guarded"], digest(OPEN)):
-                raise RuntimeError("Mislabelled proof was not discoverable")
+        announce(developer, rules["guarded"], digest(OPEN), proof_a)
+        if proof_a not in discover(client, rules["guarded"], digest(OPEN)):
+            raise RuntimeError("Mislabelled proof was not discoverable")
         check("A's proof advertised for unrestricted code", [target], owner, "UNKNOWN")
         # A provider can also rewrite the digest and size in the header. The
         # certificate body must still prove the claim for the observed bytes.
-        with patch.dict(os.environ, developer, clear=True):
-            _, body = zlib.decompress(ipfs.get(proof_a)).split(b"\n", 1)
-            header = f"proof-v2 PASS {len(OPEN)//2} {digest(OPEN)}\n".encode()
-            forged = ipfs.put(zlib.compress(header + body))
-            ipfs.announce(rules["guarded"], digest(OPEN), forged)
-        with patch.dict(os.environ, client, clear=True):
-            if forged not in ipfs.discover(rules["guarded"], digest(OPEN)):
-                raise RuntimeError("Rewritten proof was not discoverable")
+        _, body = unpack(get(developer, proof_a)).split(b"\n", 1)
+        header = f"proof-v2 PASS {len(OPEN)//2} {digest(OPEN)}\n".encode()
+        forged = put(developer, zlib.compress(header + body))
+        announce(developer, rules["guarded"], digest(OPEN), forged)
+        if forged not in discover(client, rules["guarded"], digest(OPEN)):
+            raise RuntimeError("Rewritten proof was not discoverable")
         check("Rewritten header, unrelated proof body", [target], owner, "UNKNOWN")
-        validate(wallet)
 
 
 if __name__ == "__main__":
