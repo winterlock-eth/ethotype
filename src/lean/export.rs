@@ -117,7 +117,8 @@ pub fn define(source: &Path, log: &mut Log, limit: Limit) -> Result<Vec<u8>> {
     let listed = shop.produce(&["definitions".into(), name.into()])?;
     let listed = String::from_utf8(listed).map_err(|_| invalid!("Invalid names in {name}.lean"))?;
     let mut command = toolchain::command("leanexport")?;
-    command.env("LEAN_PATH", shop.work.path()).current_dir(shop.work.path());
+    super::imports(&mut command, shop.work.path())?;
+    command.current_dir(shop.work.path());
     command.args([name, "Bytecode", "--"]).args(listed.split_whitespace());
     let (status, output) = shop.log.run(&mut command, limit, Limits::default(), true)?;
     if status.success() { Ok(output) } else { Err(printed()) }

@@ -1,8 +1,9 @@
 //! Files, processes and signals. The only module with unsafe code.
 #![allow(unsafe_code)]
 use crate::{
+    display::harmless,
     error::{Error, Kind, Result},
-    invalid,
+    invalid, need,
 };
 use std::{
     ffi::{CString, OsStr, OsString},
@@ -10,6 +11,7 @@ use std::{
     io::{IsTerminal, Read, Write},
     os::unix::{
         ffi::{OsStrExt, OsStringExt},
+        fs::MetadataExt,
         process::CommandExt,
     },
     path::{Path, PathBuf},
@@ -63,13 +65,30 @@ pub fn setting(name: &str) -> Option<String> {
         .map(|value| value.to_string_lossy().into_owned())
 }
 
+/// Where private folders belong. Whoever can rename one could give Lean other files.
+pub fn temp_dir() -> Result<PathBuf> {
+    let folder = std::env::temp_dir();
+    shared(&fs::canonicalize(&folder).map_err(|err| Error::file(&folder, err))?)
+}
+
+fn shared(folder: &Path) -> Result<PathBuf> {
+    let colon = folder.as_os_str().as_bytes().contains(&b':');
+    need!(!colon, "Lean cannot use {}, because the path has a colon. Set TMPDIR to another folder", folder.display());
+    for path in folder.ancestors() {
+        let mode = fs::metadata(path).map_err(|err| Error::file(path, err))?.mode();
+        // The sticky bit of /tmp keeps others from renaming what is not theirs.
+        need!(mode & 0o1002 != 0o002, "Others can replace files in {}. Set TMPDIR to a private folder", path.display());
+    }
+    Ok(folder.into())
+}
+
 /// A private folder that disappears with this value, and when the command is interrupted.
 #[derive(Debug)]
 pub struct TempDir(PathBuf);
 
 impl TempDir {
     pub fn new() -> Result<Self> {
-        Self::within(&std::env::temp_dir(), "ethotype-")
+        Self::within(&temp_dir()?, "ethotype-")
     }
 
     pub fn within(folder: &Path, prefix: &str) -> Result<Self> {
@@ -111,6 +130,10 @@ pub fn handle_signals(report: impl Fn(i32) + Send + 'static) {
     let set = unsafe {
         let mut set = std::mem::zeroed();
         libc::sigemptyset(&mut set);
+        // Whoever starts this program can ignore SIGCHLD. The status of every child would be lost.
+        libc::signal(libc::SIGCHLD, libc::SIG_DFL);
+        // A file over the size limit is an error to report, no reason to die without cleaning up.
+        libc::signal(libc::SIGXFSZ, libc::SIG_IGN);
         for signal in ENDINGS {
             let mut before: libc::sigaction = std::mem::zeroed();
             libc::sigaction(signal, std::ptr::null(), &mut before);
@@ -193,6 +216,7 @@ pub fn run_with(
             let mut set = std::mem::zeroed();
             libc::sigemptyset(&mut set);
             libc::sigprocmask(libc::SIG_SETMASK, &set, std::ptr::null_mut());
+            libc::signal(libc::SIGXFSZ, libc::SIG_DFL);
             for (kind, value) in [
                 (libc::RLIMIT_CPU, limits.cpu_seconds),
                 (libc::RLIMIT_AS, limits.memory.filter(|_| cfg!(target_os = "linux"))),
@@ -231,21 +255,28 @@ pub fn run_with(
 
 /// Read both pipes until they close, which is when the child ends.
 fn finish(child: &mut Child, input: &[u8], timeout: Duration) -> std::result::Result<(Vec<u8>, Vec<u8>), Kind> {
-    fn collect(pipe: Option<impl Read + Send + 'static>) -> mpsc::Receiver<std::io::Result<Vec<u8>>> {
+    // Without a thread the caller must still end the child.
+    fn start(work: impl FnOnce() + Send + 'static) -> std::result::Result<(), Kind> {
+        thread::Builder::new().spawn(work).map(|_| ()).map_err(|_| Kind::Os)
+    }
+    type Reader = mpsc::Receiver<std::io::Result<Vec<u8>>>;
+    fn collect(pipe: Option<impl Read + Send + 'static>) -> std::result::Result<Reader, Kind> {
         let (done, result) = mpsc::channel();
-        thread::spawn(move || {
+        start(move || {
             let mut data = Vec::new();
             let _ = done.send(pipe.map_or(Ok(0), |mut pipe| pipe.read_to_end(&mut data)).map(|_| data));
-        });
-        result
+        })?;
+        Ok(result)
     }
     let deadline = std::time::Instant::now() + timeout;
-    let (out, err) = (collect(child.stdout.take()), collect(child.stderr.take()));
+    let (out, err) = (collect(child.stdout.take())?, collect(child.stderr.take())?);
     if let Some(mut pipe) = child.stdin.take() {
         let data = input.to_vec();
-        thread::spawn(move || pipe.write_all(&data)); // A child may end without reading everything.
+        start(move || {
+            let _ = pipe.write_all(&data); // A child may end without reading everything.
+        })?;
     }
-    let wait = |pipe: mpsc::Receiver<std::io::Result<Vec<u8>>>| {
+    let wait = |pipe: Reader| {
         pipe.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
             .map_err(|_| Kind::Timeout)?
             .map_err(|_| Kind::Os)
@@ -272,10 +303,13 @@ fn exited(id: u32) -> bool {
     }
 }
 
-/// Find a program like a shell does.
+/// Find a program like a shell does, but never in the current folder. That one can come from anybody.
 pub fn which(name: &str) -> Option<PathBuf> {
-    let path = std::env::var_os("PATH")?;
-    std::env::split_paths(&path).map(|folder| folder.join(name)).find(|file| {
+    find(name, &std::env::var_os("PATH")?)
+}
+
+fn find(name: &str, path: &OsStr) -> Option<PathBuf> {
+    std::env::split_paths(path).filter(|folder| folder.is_absolute()).map(|folder| folder.join(name)).find(|file| {
         let Ok(text) = CString::new(file.as_os_str().as_bytes()) else { return false };
         // SAFETY: text is a null-terminated string.
         file.is_file() && unsafe { libc::access(text.as_ptr(), libc::X_OK) } == 0
@@ -310,17 +344,18 @@ pub fn create_new(path: &Path, data: &[u8]) -> Result {
         .map_err(|err| Error::file(path, err))
 }
 
-/// Whether the program was started without stdout.
+/// Whether the program was started without a stdout that it can write to. Rust would hide that the output is lost.
 static CLOSED: AtomicBool = AtomicBool::new(false);
 
-/// Runs before Rust replaces a closed stdout with /dev/null, which would hide that the output is lost.
+/// Runs before Rust replaces a closed stdout with /dev/null.
 #[used]
 #[cfg_attr(target_os = "linux", unsafe(link_section = ".init_array"))]
 #[cfg_attr(target_os = "macos", unsafe(link_section = "__DATA,__mod_init_func"))]
 static LOOK: extern "C" fn() = {
     extern "C" fn look() {
         // SAFETY: a closed descriptor only returns an error.
-        CLOSED.store(unsafe { libc::fcntl(1, libc::F_GETFD) } == -1, Ordering::Relaxed);
+        let flags = unsafe { libc::fcntl(1, libc::F_GETFL) };
+        CLOSED.store(flags == -1 || flags & libc::O_ACCMODE == libc::O_RDONLY, Ordering::Relaxed);
     }
     look
 };
@@ -347,7 +382,7 @@ pub fn out_bytes(data: &[u8]) -> Result {
 
 /// Tell the user on stderr what is going on. Losing this is no failure.
 pub fn progress(text: &str) {
-    let _ = writeln!(std::io::stderr(), "{text}");
+    let _ = writeln!(std::io::stderr(), "{}", harmless(text));
 }
 
 /// Print one formatted line to stdout.
@@ -389,6 +424,43 @@ mod tests {
         let limits = Limits { cpu_seconds: Some(1), memory: None };
         assert!(!sh("while :; do :; done", b"", 9000, limits).unwrap().status.success());
         assert!(mess().children.is_empty() || mess().children.len() < 8);
+    }
+
+    #[test]
+    fn only_folders_that_others_cannot_change() {
+        let folder = TempDir::new().unwrap();
+        let inner = folder.path().join("inner");
+        fs::create_dir(&inner).unwrap();
+        let mode = |path: &Path, mode| fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+        for (path, open, good) in
+            [(&inner, 0o1777, true), (&inner, 0o775, true), (&inner, 0o777, false), (&inner, 0o702, false)]
+        {
+            mode(path, open);
+            assert_eq!(shared(&inner).is_ok(), good, "{open:o}");
+        }
+        mode(&inner, 0o700);
+        // Whoever can rename a parent can replace everything below it.
+        mode(folder.path(), 0o777);
+        assert!(shared(&inner).unwrap_err().text.ends_with("Set TMPDIR to a private folder"));
+        mode(folder.path(), 0o700);
+        let colon = folder.path().join("a:b");
+        fs::create_dir(&colon).unwrap();
+        assert!(shared(&colon).unwrap_err().text.contains("has a colon"));
+    }
+
+    #[test]
+    fn programs() {
+        let folder = TempDir::new().unwrap();
+        let file = folder.path().join("tool");
+        fs::write(&file, "").unwrap();
+        let path = std::env::join_paths([Path::new("/absent"), folder.path()]).unwrap();
+        assert_eq!(find("tool", &path), None, "not executable");
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(find("tool", &path), Some(file));
+        // Tests run in the folder of the package.
+        for relative in ["", ".", "tools", ":tools:."] {
+            assert_eq!(find("test", OsStr::new(relative)), None, "{relative:?}");
+        }
     }
 
     #[test]

@@ -6,7 +6,7 @@ use super::{
     runtime::read_runtime,
 };
 use crate::{
-    composition,
+    composition, display,
     error::Result,
     invalid,
     models::{self, Rule},
@@ -63,7 +63,7 @@ fn check(args: &[String]) -> Result<i32> {
     need!(definitions.is_none_or(Path::is_file), "Expected a file with Lean definitions");
     let words: Vec<&str> = args.iter().map(String::as_str).collect();
     let ask = |question| check::ask(question, definitions, &mut Log::Live, Limit::none());
-    let answer = match words[..] {
+    let mut answer = match words[..] {
         [action @ ("link-check" | "link-validate"), folder] => {
             need!(definitions.is_none(), "Linked proofs use the installed definitions");
             ask(Question::Link { action, folder: &std::path::absolute(folder)? })?
@@ -79,6 +79,9 @@ fn check(args: &[String]) -> Result<i32> {
         }
         _ => return Err(invalid!("{CHECK}")),
     };
+    if words[0] == "inspect" {
+        answer = display::quoted(&answer);
+    }
     sys::out(&format!("{answer}\n"))?;
     Ok(i32::from(answer == "FAIL" && matches!(words[0], "verify" | "validate")))
 }

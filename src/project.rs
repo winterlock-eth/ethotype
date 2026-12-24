@@ -3,6 +3,7 @@ use crate::{
     cache,
     catalog::{self, Catalog},
     content::{Codec, cid, hex, sha256},
+    display,
     error::{Error, Kind, Result},
     identity, inputs, invalid, ipfs, json,
     lean::{
@@ -236,7 +237,7 @@ fn compile(here: &Path, sources: &Sources, own: Option<&Path>, quiet: bool) -> R
         if !quiet {
             let raw = identity::predicate(&rule)?;
             // Show what Lean understood. Authors compare it with what they meant.
-            progress(&found.text);
+            progress(&display::quoted(&found.text));
             progress(&format!("{name} {} ({} + {} bytes)", cid(&raw, Codec::Dag), raw.len(), rule.len()));
         }
         terms.insert(name.clone(), rule);

@@ -210,7 +210,7 @@ impl<'a> Question<'a> {
     fn candidates(&self, codes: &[Vec<u8>], visit: &mut dyn FnMut(Vec<Claim>) -> Result<bool>) -> Result {
         if let ([code], None) = (codes, self.given.proof) {
             for (path, proof) in self.world.saved(self.given.reference.unwrap_or(self.prop), code) {
-                self.world.progress(&format!("Checking {} with Lean…", path.display()));
+                self.world.progress(&format!("Checking {} with Lean…", display::filename(&path)));
                 if !visit(vec![Claim { positions: vec![0], rule: self.rule.clone(), proof }])? {
                     return Ok(());
                 }
@@ -477,7 +477,8 @@ fn publish_catalog(
 fn render(world: &dyn World, key: &str, rule: &Rule, definition: Option<&str>) -> Result<String> {
     world.require()?;
     world.progress("Checking the rule with Lean…");
-    let text = world.inspect(rule, definition)?;
+    // The author chooses the names in a rule, even PASS.
+    let text = quoted(&world.inspect(rule, definition)?);
     Ok(format!("{text}\n\nProperty     {key}\nDefinitions  {}", identity::model_cid(&models::select(rule)?)))
 }
 

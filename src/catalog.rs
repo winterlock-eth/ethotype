@@ -188,6 +188,7 @@ pub fn lookup(world: &dyn World, reference: &str, browse: bool) -> Result<String
 
 /// Read a local TOML file with its size limit.
 pub fn read_text(path: &Path) -> Result<String> {
+    need!(!path.exists() || path.is_file(), "Expected a regular file at {}", path.display());
     let data = sys::read_limited(path, LOCAL_LIMIT)?.ok_or_else(|| invalid!("Local TOML exceeds 256 KiB"))?;
     let text = String::from_utf8(data).map_err(|_| invalid!("{} is no valid UTF-8", path.display()))?;
     Ok(text.replace("\r\n", "\n"))

@@ -12,7 +12,7 @@ use crate::{
     world::World,
 };
 use serde_json::json;
-use std::fmt::Write;
+use std::{fmt::Write, path::Path};
 
 /// ethotype --version. The digest covers every file that decides about a verdict.
 pub fn version() -> String {
@@ -51,6 +51,14 @@ pub fn harmless(text: &str) -> String {
 /// The same for a text that starts a line itself.
 pub fn quoted(text: &str) -> String {
     harmless(&format!("\n{text}")).split_off(1)
+}
+
+/// A file name can hold anything, even line breaks.
+pub fn filename(path: &Path) -> String {
+    match path.to_str() {
+        Some(text) if text.chars().all(printable) => text.into(),
+        _ => escaped(&path.to_string_lossy()),
+    }
 }
 
 /// One word for a shell, like shlex.quote in Python.
@@ -248,6 +256,13 @@ pub fn library_overview(data: &Overview) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn file_names_stay_in_their_line() {
+        assert_eq!(filename(Path::new("a b.pcc")), "a b.pcc");
+        assert_eq!(filename(Path::new("a\nPASS \u{1b}[2J.pcc")), "'a\\nPASS \\x1b[2J.pcc'");
+        assert_eq!(filename(Path::new("\u{202e}.pcc")), "'\\u202e.pcc'");
+    }
+
     use super::*;
     use std::collections::BTreeMap;
 

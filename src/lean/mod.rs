@@ -129,10 +129,19 @@ impl Log {
     }
 }
 
+/// Let Lean import the modules in this folder. LEAN_PATH is a list, so a colon would add a folder of somebody else.
+fn imports(command: &mut Command, modules: &Path) -> Result {
+    let colon = modules.as_os_str().as_encoded_bytes().contains(&b':');
+    need!(!colon, "Lean cannot use {}, because the path has a colon", modules.display());
+    command.env("LEAN_PATH", modules);
+    Ok(())
+}
+
 /// Lean as authors run it. modules is the folder with the compiled modules that a file can import.
 fn compiler(modules: &Path) -> Result<Command> {
     let mut command = toolchain::command("lean")?;
-    command.env("LEAN_PATH", modules).args(["-j1", "-s", "65536"]);
+    imports(&mut command, modules)?;
+    command.args(["-j1", "-s", "65536"]);
     Ok(command)
 }
 
@@ -239,6 +248,14 @@ mod tests {
         for (name, data, digest) in PINNED {
             assert_eq!(crate::content::hex(&crate::content::sha256(data)), digest, "{name}");
         }
+    }
+
+    #[test]
+    fn a_colon_adds_no_folder() {
+        let mut command = Command::new("lean");
+        assert!(imports(&mut command, Path::new("/tmp/a:b/c")).is_err());
+        assert_eq!(command.get_envs().count(), 0);
+        assert!(imports(&mut command, Path::new("/tmp/a b/c")).is_ok());
     }
 
     #[test]

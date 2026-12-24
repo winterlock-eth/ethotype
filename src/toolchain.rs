@@ -124,6 +124,7 @@ fn environment(command: &mut Command) -> Result {
 
 /// Make sure that Lean is there. Installs it if needed.
 pub fn require() -> Result {
+    sys::temp_dir()?; // Lean gets its files there. A check would hide the reason.
     if !installed()? {
         prepare()?;
     }

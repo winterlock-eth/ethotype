@@ -21,8 +21,8 @@ fn main() {
             sys::report(status)
         }
     };
-    sys::handle_signals(report);
     let status = catch_unwind(|| {
+        sys::handle_signals(report);
         let args: Result<Vec<String>, _> = std::env::args_os().skip(1).map(|arg| arg.into_string()).collect();
         match args {
             Ok(args) => cli::run(&args),

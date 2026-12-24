@@ -63,7 +63,8 @@ pub fn ask(question: Question, definitions: Option<&Path>, log: &mut Log, limit:
     // and for the kernel. The model must come first. -t0 is the default of importModules.
     let program = file("Check.lean", format!("import {module}\nimport Verify\nexample := keepImports%\n").as_bytes())?;
     let mut command = toolchain::command("lean")?;
-    command.env("LEAN_PATH", work.path()).current_dir(work.path());
+    super::imports(&mut command, work.path())?;
+    command.current_dir(work.path());
     command.args(["-t0", "-M", "3072", "-j1", "-s", "65536", "--run"]).arg(program);
     if let Some(definitions) = own {
         command.arg("--model").arg(definitions);

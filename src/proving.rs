@@ -2,6 +2,7 @@
 use crate::{
     composition,
     content::{self, Codec, cid, hex, sha256},
+    display,
     error::{Error, Kind, Result},
     identity, inputs, invalid, ipfs,
     lean::{self, runtime::read_runtime},
@@ -171,7 +172,7 @@ pub fn prove(
     reference: &str,
 ) -> Result {
     let request = Request { here: Path::new(""), prop, rule, runtime, source, out, reference };
-    say!("{}", request.answer(&mut lean::prove)?);
+    say!("{}", display::harmless(&request.answer(&mut lean::prove)?));
     Ok(())
 }
 
@@ -241,6 +242,7 @@ impl Request<'_> {
                         source.display()
                     ));
                 }
+                need!(source.is_file(), "Expected a Lean proof in a regular file at {}", source.display());
                 let same = fs::read(&source).map_err(|err| Error::file(&source, err))? == first.as_bytes();
                 (source, scalars.is_empty() && same)
             }
