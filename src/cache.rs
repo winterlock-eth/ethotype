@@ -1,5 +1,6 @@
 //! Private files under the user's cache directory. Losing them only costs time.
 use crate::{
+    content::{Codec, valid},
     error::{Error, Result},
     sys,
 };
@@ -21,11 +22,15 @@ pub fn directory(name: &str) -> Option<PathBuf> {
 }
 
 fn private(root: PathBuf) -> Option<PathBuf> {
-    if root.is_symlink() || root.parent()?.is_symlink() {
+    let parent = root.parent()?;
+    if root.is_symlink() || parent.is_symlink() {
         return None;
     }
-    let safe = |info: fs::Metadata| info.uid() == sys::uid() && info.mode() & 0o077 == 0;
-    fs::metadata(&root).map_or(true, safe).then_some(root)
+    // Who controls the parent can replace the folder at any time. A private group may write to it.
+    let safe = |path: &Path, others| {
+        fs::metadata(path).map_or(true, |info| info.uid() == sys::uid() && info.mode() & others == 0)
+    };
+    (safe(parent, 0o002) && safe(&root, 0o077)).then_some(root)
 }
 
 /// One atomic file per item. Concurrent commands never see a partial one.
@@ -83,7 +88,9 @@ fn trim(root: &Path, limit: u64) -> std::io::Result<()> {
     for entry in fs::read_dir(root)? {
         let entry = entry?;
         let info = entry.metadata()?; // Of a link itself.
-        if info.is_file() {
+        // Never delete anything else, wherever this path leads by now.
+        let block = entry.file_name().to_str().is_some_and(|name| valid(name, Codec::Raw) || valid(name, Codec::Dag));
+        if block && info.is_file() {
             files.push((info.modified()?, info.len(), entry.path()));
         }
     }
@@ -102,7 +109,7 @@ fn trim(root: &Path, limit: u64) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sys::TempDir;
+    use crate::{content::cid, sys::TempDir};
     use std::{
         fs::Permissions,
         os::unix::fs::{PermissionsExt, symlink},
@@ -130,6 +137,12 @@ mod tests {
             assert_eq!(private(root.clone()), None, "{open:o}");
         }
         fs::set_permissions(&root, Permissions::from_mode(0o700)).unwrap();
+        let parent = root.parent().unwrap();
+        for (open, good) in [(0o777, false), (0o1777, false), (0o775, true), (0o755, true)] {
+            fs::set_permissions(parent, Permissions::from_mode(open)).unwrap();
+            assert_eq!(private(root.clone()).is_some(), good, "{open:o}");
+        }
+        assert!(sys::uid() == 0 || private("/usr/ethotype".into()).is_none());
         for (link, folder) in [("one", "two"), ("two", "blocks")] {
             fs::create_dir_all(home.path().join(link)).unwrap();
             symlink(&root, home.path().join(link).join(folder)).unwrap();
@@ -155,20 +168,19 @@ mod tests {
     #[test]
     fn oldest_blocks_go_first() {
         let home = TempDir::new().unwrap();
-        for (age, name) in ["a", "b", "c"].iter().enumerate() {
+        let blocks = [b"a", b"b", b"c"].map(|data| cid(data, Codec::Raw));
+        for (age, name) in ["letter.txt", &blocks[0], &blocks[1], &blocks[2]].iter().enumerate() {
             write(home.path(), name, &[0; 100]).unwrap();
             let time = SystemTime::UNIX_EPOCH + Duration::from_secs(age as u64);
             fs::File::options().write(true).open(home.path().join(name)).unwrap().set_modified(time).unwrap();
         }
-        let names = || {
-            let mut names: Vec<_> =
-                fs::read_dir(home.path()).unwrap().map(|entry| entry.unwrap().file_name()).collect();
-            names.sort();
-            names
-        };
+        let left = || blocks.each_ref().map(|name| home.path().join(name).exists());
         trim(home.path(), 300).unwrap();
-        assert_eq!(names(), ["a", "b", "c"]);
+        assert_eq!(left(), [true, true, true]);
         trim(home.path(), 250).unwrap();
-        assert_eq!(names(), ["b", "c"]);
+        assert_eq!(left(), [false, true, true]);
+        trim(home.path(), 0).unwrap();
+        assert_eq!(left(), [false; 3]);
+        assert!(home.path().join("letter.txt").exists());
     }
 }

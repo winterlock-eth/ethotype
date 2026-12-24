@@ -99,7 +99,8 @@ fn delv(query: &str, server: Option<&str>) -> Option<(bool, String)> {
     command.args(server.map(|server| format!("@{server}")));
     command.args(["+nottl", "+noclass", "+nodnssec", "+trust", "-q", query, "-t", "TXT"]);
     let output = sys::run(&mut command, b"", TIMEOUT, sys::Limits::default()).ok()?;
-    Some((output.status.success(), String::from_utf8_lossy(&output.stdout).into_owned()))
+    // delv escapes everything else, so other bytes are no answer of delv.
+    Some((output.status.success(), String::from_utf8(output.stdout).ok().filter(|text| text.is_ascii())?))
 }
 
 /// Separate the first word from the rest.

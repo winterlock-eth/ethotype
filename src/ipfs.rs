@@ -8,6 +8,7 @@ use crate::{
 use ring::rand::{SecureRandom, SystemRandom};
 use serde_json::{Map, Value, json};
 use std::{
+    os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
     process::Command,
     time::Duration,
@@ -228,7 +229,12 @@ fn lock(folder: &Path, name: &str) -> Result<std::fs::File> {
     let path = folder.join(format!("{name}.lock"));
     let open = || {
         cache::make(folder)?;
-        let file = std::fs::File::options().append(true).create(true).open(&path)?;
+        // Never follow a link or wait on a pipe.
+        let flags = libc::O_NOFOLLOW | libc::O_NONBLOCK;
+        let file = std::fs::File::options().append(true).create(true).custom_flags(flags).open(&path)?;
+        if !file.metadata()?.is_file() {
+            return Err(std::io::Error::other("not an ordinary file"));
+        }
         file.lock()?;
         Ok(file)
     };
@@ -557,6 +563,8 @@ mod tests {
     #[test]
     fn concurrent_announcements_wait() {
         let folder = TempDir::new().unwrap();
+        assert!(Command::new("mkfifo").arg(folder.path().join("pipe.lock")).status().unwrap().success());
+        assert!(lock(folder.path(), "pipe").is_err());
         let held = lock(folder.path(), "k51").unwrap();
         let path = folder.path().join("k51.lock");
         let other = std::fs::File::open(&path).unwrap();

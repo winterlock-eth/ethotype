@@ -17,7 +17,7 @@ use std::{
 };
 use ureq::{
     Agent, Body, Proxy,
-    http::Response,
+    http::{Response, Uri},
     unversioned::{
         resolver::DefaultResolver,
         transport::{
@@ -29,21 +29,24 @@ use ureq::{
 
 /// Follow at most this many redirects, like most programs do.
 const REDIRECTS: u32 = 10;
+/// A server that never stops sending must not hold a command, or keep a forgotten thread busy.
+const TOTAL: Duration = Duration::from_secs(75);
 
 /// GET without redirects. Returns the body and the value of one response header.
 pub fn get(url: &str, headers: &[(&str, &str)], header: &str, limit: usize) -> Result<(Vec<u8>, String)> {
-    get_with(agent()?, url, headers, header, limit)
+    get_with(&agent(url)?, TOTAL, url, headers, header, limit)
 }
 
 fn get_with(
     agent: &Agent,
+    total: Duration,
     url: &str,
     headers: &[(&str, &str)],
     header: &str,
     limit: usize,
 ) -> Result<(Vec<u8>, String)> {
     let request = headers.iter().fold(agent.get(url), |request, (name, value)| request.header(*name, *value));
-    let response = timed(request, 15).max_redirects(0).build().call().map_err(failure)?;
+    let response = timed(request, 15).timeout_global(Some(total)).max_redirects(0).build().call().map_err(failure)?;
     need!(response.status() == 200, "HTTP {}", response.status().as_u16());
     // Two values are as wrong as none.
     let values = response.headers().get_all(header).iter().map(|value| value.to_str().unwrap_or("?"));
@@ -53,12 +56,14 @@ fn get_with(
 
 /// POST one JSON value and return the body of a successful answer.
 pub fn post(url: &str, value: &Value, limit: usize) -> Result<Vec<u8>> {
-    post_with(agent()?, url, value, limit)
+    post_with(&agent(url)?, TOTAL, url, value, limit)
 }
 
-fn post_with(agent: &Agent, url: &str, value: &Value, limit: usize) -> Result<Vec<u8>> {
+fn post_with(agent: &Agent, total: Duration, url: &str, value: &Value, limit: usize) -> Result<Vec<u8>> {
     let request = agent.post(url).header("Content-Type", "application/json").header("Accept-Encoding", "identity");
-    let response = timed(request, 10).max_redirects(REDIRECTS).build().send(value.to_string()).map_err(failure)?;
+    // A redirect would turn the question into a GET, for an address that the server chooses.
+    let request = timed(request, 10).timeout_global(Some(total)).max_redirects(0).build();
+    let response = request.send(value.to_string()).map_err(failure)?;
     need!(response.status().is_success(), "HTTP {}", response.status().as_u16());
     body(response, limit, "Oversized RPC response")
 }
@@ -66,7 +71,7 @@ fn post_with(agent: &Agent, url: &str, value: &Value, limit: usize) -> Result<Ve
 /// Stream a file of any size over HTTPS. progress receives the bytes so far and the expected total.
 /// The caller must check a digest.
 pub fn download(url: &str, sink: &mut dyn Write, progress: &mut dyn FnMut(u64, Option<u64>)) -> Result {
-    download_with(agent()?, true, url, sink, progress)
+    download_with(&agent(url)?, true, url, sink, progress)
 }
 
 fn download_with(
@@ -123,10 +128,19 @@ fn failure(err: ureq::Error) -> Error {
         ureq::Error::Http(_) | ureq::Error::BadUri(_) => "invalid address".into(),
         ureq::Error::RequireHttpsOnly(_) => "redirect to an address without HTTPS".into(),
         ureq::Error::Timeout(_) => "timed out".into(),
+        ureq::Error::Io(err) if err.get_ref().and_then(|err| err.downcast_ref()).is_some_and(other_host) => {
+            "the certificate belongs to another host".into()
+        }
         ureq::Error::Io(err) => err.to_string(),
         err => err.to_string(),
     };
     Error::new(Kind::Os, escaped(&text, 200))
+}
+
+/// The text of this error repeats the host.
+fn other_host(err: &rustls::Error) -> bool {
+    use rustls::CertificateError::{NotValidForName, NotValidForNameContext};
+    matches!(err, rustls::Error::InvalidCertificate(NotValidForName | NotValidForNameContext { .. }))
 }
 
 /// A text from outside for the terminal, escaped like ascii() in Python and bounded.
@@ -148,15 +162,44 @@ pub fn escaped(text: &str, limit: usize) -> String {
     out
 }
 
-fn agent() -> Result<&'static Agent> {
-    static AGENT: OnceLock<Result<Agent>> = OnceLock::new();
-    AGENT
-        .get_or_init(|| {
-            let extra = std::env::var_os("SSL_CERT_FILE").filter(|path| !path.is_empty());
-            build(extra.as_ref().map(Path::new), Proxy::try_from_env())
-        })
-        .as_ref()
-        .map_err(Clone::clone)
+fn agent(url: &str) -> Result<Agent> {
+    static DIRECT: OnceLock<Result<Agent>> = OnceLock::new();
+    let extra = std::env::var_os("SSL_CERT_FILE").filter(|path| !path.is_empty());
+    let extra = extra.as_ref().map(Path::new);
+    match proxy(url, &|name| std::env::var(name).ok())? {
+        Some(proxy) => build(extra, Some(proxy)),
+        None => DIRECT.get_or_init(|| build(extra, None)).clone(),
+    }
+}
+
+/// The proxy for this address. Like in Python and curl, the scheme selects the setting, and NO_PROXY lists hosts,
+/// domains and host:port. A local node must stay local, and the address of a service can hold a key.
+fn proxy(url: &str, setting: &dyn Fn(&str) -> Option<String>) -> Result<Option<Proxy>> {
+    let bad = || Error::new(Kind::Os, "invalid address");
+    let uri: Uri = url.parse().map_err(|_| bad())?;
+    let (scheme, address) = uri.scheme_str().zip(uri.authority()).ok_or_else(bad)?;
+    let host = address.host();
+    let port = address.as_str().rsplit('@').next().and_then(|text| text.strip_prefix(host)).unwrap_or_default();
+    // ureq would use the usual port instead of a wrong one, and so ask another service.
+    if port.len() > 1 && address.port_u16().is_none_or(|port| port == 0) {
+        return Err(bad());
+    }
+    let read = |name: &str| setting(name).or_else(|| setting(&name.to_uppercase())).filter(|text| !text.is_empty());
+    // An IPv6 address can stand in brackets or not.
+    let plain = |text: &str| text.replace(['[', ']'], "").to_ascii_lowercase();
+    let (host, whole) = (plain(host), plain(&format!("{host}{port}")));
+    let direct = |entry: &str| {
+        let entry = plain(entry.trim().trim_start_matches('.'));
+        let covers = |name: &str| name.strip_suffix(&entry).is_some_and(|rest| rest.is_empty() || rest.ends_with('.'));
+        entry == "*" || !entry.is_empty() && (covers(&host) || covers(&whole))
+    };
+    if read("no_proxy").is_some_and(|list| list.split(',').any(direct)) {
+        return Ok(None);
+    }
+    let chosen = read(&format!("{scheme}_proxy")).or_else(|| read("all_proxy"));
+    // Do not go around a proxy that the user wants. Its address can hold a password.
+    let parsed = chosen.map(|text| Proxy::new(&text).map_err(|_| invalid!("invalid proxy setting for {scheme}")));
+    parsed.transpose()
 }
 
 /// rustls marks ring as deprecated because it has no post-quantum key exchange, and the alternative needs
@@ -336,7 +379,7 @@ mod tests {
             b"PASS\r\n\r\n".to_vec(),
         ]);
         let agent = plain();
-        let read = || get_with(&agent, &format!("http://{address}/a?b"), &[("Accept", "x/y")], "X-Root", 8);
+        let read = || get_with(&agent, TOTAL, &format!("http://{address}/a?b"), &[("Accept", "x/y")], "X-Root", 8);
         assert_eq!(read().unwrap(), (b"12345678".to_vec(), "a".into()));
         assert_eq!(read().unwrap(), (vec![], "a, b".into()));
         for _ in 0..3 {
@@ -363,12 +406,14 @@ mod tests {
             answer("200 OK", "", b"{}"),
             answer("429 Too Many Requests", "", b"{}"),
             answer("200 OK", "", b"123"),
+            answer("302 Found", "Location: /secret-key/%zz bad\r\n", b""),
         ]);
         let agent = plain();
-        let send = || post_with(&agent, &format!("http://{address}/secret-key"), &json!({"id": 1}), 2);
+        let send = || post_with(&agent, TOTAL, &format!("http://{address}/secret-key"), &json!({"id": 1}), 2);
         assert_eq!(send().unwrap(), b"{}");
         assert_eq!(text(send()), "HTTP 429");
         assert_eq!(text(send()), "Oversized RPC response");
+        assert_eq!(text(send()), "HTTP 302");
         let first = asked.recv().unwrap();
         assert!(first.starts_with("POST /secret-key ") && first.ends_with("\r\n\r\n{\"id\":1}"), "{first}");
         assert!(first.to_lowercase().contains("content-type: application/json\r\n"), "{first}");
@@ -376,7 +421,7 @@ mod tests {
         for bad in
             ["https://secret-key:x:y/", "http://secret key/", "http:///secret-key", "http://127.0.0.1:1/secret-key"]
         {
-            let text = text(post_with(&agent, bad, &json!({}), 2));
+            let text = text(post_with(&agent, TOTAL, bad, &json!({}), 2));
             assert!(!text.contains("secret"), "{text}");
         }
     }
@@ -400,11 +445,74 @@ mod tests {
         assert!(download_with(&agent, true, &format!("http://{target}/"), &mut vec![], &mut |_, _| ()).is_err());
     }
 
+    /// Each part arrives in time, but the answer never ends.
+    #[test]
+    fn endless_answers() {
+        for (start, more) in [
+            ("", "HTTP/1.1 103 Early Hints\r\n\r\n"),
+            ("HTTP/1.1 200 OK\r\nX: ", "x"),
+            ("HTTP/1.1 200 OK\r\nContent-Length: 8\r\n\r\n", ""),
+            ("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n", "a: b\r\n"),
+            ("HTTP/1.1 302 Found\r\nLocation: /\r\nTransfer-Encoding: chunked\r\n\r\n", "1\r\nx\r\n"),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = format!("http://{}/", listener.local_addr().unwrap());
+            thread::spawn(move || {
+                for stream in listener.incoming() {
+                    let mut stream = stream.unwrap();
+                    request(&mut stream);
+                    let _ = stream.write_all(start.as_bytes());
+                    while stream.write_all(more.as_bytes()).is_ok() {
+                        thread::sleep(Duration::from_millis(1));
+                    }
+                }
+            });
+            let (began, total) = (std::time::Instant::now(), Duration::from_millis(300));
+            assert!(get_with(&plain(), total, &url, &[], "X", 8).is_err(), "{start}");
+            assert!(post_with(&plain(), total, &url, &json!({"id": 1}), 8).is_err(), "{start}");
+            assert!(began.elapsed() < Duration::from_secs(5), "{start}");
+        }
+    }
+
+    #[test]
+    fn proxy_settings() {
+        let choose = |url: &str, settings: &[(&str, &str)]| {
+            let read =
+                |name: &str| settings.iter().find(|(known, _)| *known == name).map(|(_, value)| value.to_string());
+            proxy(url, &read).map(|proxy| proxy.map(|proxy| proxy.host().to_string())).map_err(|err| err.text)
+        };
+        let some = |host: &str| Ok(Some(host.to_string()));
+        let both = [("https_proxy", "http://s:1"), ("HTTP_PROXY", "h:2")];
+        assert_eq!((choose("https://a.b/", &both), choose("http://a.b/", &both)), (some("s"), some("h")));
+        // A local node over HTTP is not the business of the proxy for HTTPS.
+        assert_eq!(choose("http://127.0.0.1:8545/secret", &both[..1]), Ok(None));
+        assert_eq!(choose("http://a/", &[("ALL_PROXY", "socks5h://x:1")]), some("x"));
+        assert_eq!(choose("http://a/", &[("http_proxy", ""), ("HTTP_PROXY", "h:2")]), Ok(None));
+        for list in ["x, 127.0.0.1", "127.0.0.1:8545", "*", "x,.0.0.1", "0.0.1 "] {
+            assert_eq!(choose("http://127.0.0.1:8545/", &[both[1], ("NO_PROXY", list)]), Ok(None), "{list}");
+        }
+        assert_eq!(choose("http://Node.Corp.example/", &[both[1], ("no_proxy", "corp.EXAMPLE")]), Ok(None));
+        for list in ["::1", "[::1]", "[::1]:8545"] {
+            assert_eq!(choose("http://[::1]:8545/", &[both[1], ("no_proxy", list)]), Ok(None), "{list}");
+        }
+        for list in ["", ",", "7.0.0.1", "127.0.0.1:1", "evil.127.0.0.1", "."] {
+            assert_eq!(choose("http://127.0.0.1:8545/", &[both[1], ("NO_PROXY", list)]), some("h"), "{list}");
+        }
+        let refused = choose("http://a/", &[("http_proxy", "bogus://user:secret@h")]);
+        assert_eq!(refused, Err("invalid proxy setting for http".into()));
+        for bad in ["http://a:85450/", "http://a:8545x/", "http://a:0/", "http://secret key/", "a", "/a", ""] {
+            assert_eq!(choose(bad, &both), Err("invalid address".into()), "{bad}");
+        }
+        for good in ["http://a:/", "http://a", "http://user:secret@a:65535/?b:c@d"] {
+            assert_eq!(choose(good, &both), some("h"), "{good}");
+        }
+    }
+
     #[test]
     fn a_proxy_sees_only_the_host() {
         let (address, asked) = serve(vec![answer("403 Forbidden", "", b"\x1b[31m")]);
         let agent = build(None, Some(Proxy::new(&format!("http://{address}")).unwrap())).unwrap();
-        assert!(get_with(&agent, "https://one.test/secret", &[], "X", 8).is_err());
+        assert!(get_with(&agent, TOTAL, "https://one.test/secret", &[], "X", 8).is_err());
         let first = asked.recv().unwrap();
         assert!(first.starts_with("CONNECT one.test:443 HTTP/1.1\r\n") && !first.contains("secret"), "{first}");
     }
@@ -439,10 +547,11 @@ mod tests {
                 }
             }
         });
-        let read = |agent: &Agent, host: &str| get_with(agent, &format!("https://{host}:{port}/"), &[], "X", 8);
+        let read = |agent: &Agent, host: &str| get_with(agent, TOTAL, &format!("https://{host}:{port}/"), &[], "X", 8);
         let own = build(Some(&file("ca.pem")), None).unwrap();
         assert_eq!(read(&own, "localhost").unwrap().0, b"safe");
-        assert!(text(read(&own, "127.0.0.1")).contains("certificate"));
+        // The name of a host can hold a key too.
+        assert_eq!(text(read(&own, "127.0.0.1")), "the certificate belongs to another host");
         assert!(text(read(&plain(), "localhost")).contains("certificate"));
         for bad in ["ext", "absent"] {
             assert!(text(build(Some(&file(bad)), None)).contains(bad));
