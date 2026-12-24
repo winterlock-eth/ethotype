@@ -50,6 +50,15 @@ pub fn base(name: &str, fallback: &str) -> Result<PathBuf> {
     }
 }
 
+/// A setting of Ethotype. Its name from the PCC preview still works, because ignoring that could send a
+/// private lookup to public gateways.
+pub fn setting(name: &str) -> Option<String> {
+    ["ETHOTYPE_", "PCC_"]
+        .iter()
+        .find_map(|prefix| std::env::var_os(format!("{prefix}{name}")))
+        .map(|value| value.to_string_lossy().into_owned())
+}
+
 /// A private folder that disappears with this value, and when the command is interrupted.
 #[derive(Debug)]
 pub struct TempDir(PathBuf);

@@ -93,7 +93,7 @@ fn folder(home: &Path) -> Result<PathBuf> {
 }
 
 fn cache(log: &mut Log) -> Option<PathBuf> {
-    if std::env::var_os("ETHOTYPE_NO_CACHE").is_some_and(|value| value == "1") {
+    if sys::setting("NO_CACHE").as_deref() == Some("1") {
         return None;
     }
     sys::home().and_then(|home| folder(&home)).map_err(|err| refuse(&err.text, log)).ok()
