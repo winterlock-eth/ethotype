@@ -138,7 +138,8 @@ fn load(cache: &Path, limit: Limit, build: impl FnOnce(&Path) -> Result) -> Resu
     if !info.is_dir() || info.uid() != sys::uid() || info.mode() & 0o077 != 0 {
         return Err(wrong("Untrusted cache directory"));
     }
-    let sums = fs::read_to_string(folder.join("digests"))?;
+    let sums = folder.join("digests");
+    let sums = fs::read_to_string(&sums).map_err(|err| Error::file(&sums, err))?;
     let sums: Vec<&str> = sums.lines().collect();
     if sums.len() != SOURCES.len() {
         return Err(wrong("Incomplete Lean module cache"));
