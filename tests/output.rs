@@ -38,6 +38,26 @@ fn stubborn(prepare: fn() -> io::Result<()>) -> (Output, usize) {
     (done, fs::read_dir(path("tmp")).unwrap().count())
 }
 
+/// A lean that is only found on PATH says PASS and claims the pinned version. It is never asked.
+#[test]
+fn a_lean_on_path_is_not_used() {
+    let folder = TempDir::new().unwrap();
+    let path = |name: &str| folder.path().join(name);
+    fs::create_dir(path("bin")).unwrap();
+    let script = "#!/bin/sh\necho 'Lean (version 4.36.0, x86_64-unknown-linux-gnu, Release)'\necho PASS\n";
+    fs::write(path("bin/lean"), script).unwrap();
+    fs::set_permissions(path("bin/lean"), fs::Permissions::from_mode(0o755)).unwrap();
+    fs::write(path("rule"), "predicate-v1\nc Demo.Code\nc True\nl 0 1\n").unwrap();
+    fs::write(path("code"), "00").unwrap();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_ethotype"));
+    command.args(["lean-check", "verify", "rule", "code", "rule"]).current_dir(folder.path()).env_clear();
+    command.env("HOME", folder.path()).env("PATH", format!("{}:/usr/bin:/bin", path("bin").display()));
+    let done = command.env("ETHOTYPE_NO_CACHE", "1").output().unwrap();
+    let said = String::from_utf8_lossy(&done.stderr);
+    assert_eq!((done.status.code(), &done.stdout[..]), (Some(2), &b""[..]), "{said}");
+    assert!(said.contains("Lean 4.36.0 is missing. Run ethotype setup"), "{said}");
+}
+
 #[test]
 fn a_strange_parent_changes_nothing() {
     let (done, left) = stubborn(|| Ok(()));

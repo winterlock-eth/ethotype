@@ -79,32 +79,11 @@ fn pinned() -> Result<Option<PathBuf>> {
     Ok(places()?.into_iter().find(|folder| folder.join("lean").exists()))
 }
 
-/// A lean on PATH counts only if it is exactly the pinned version. Elan's proxy would download the toolchain now.
-fn other() -> Option<PathBuf> {
-    static FOUND: OnceLock<Option<PathBuf>> = OnceLock::new();
-    FOUND.get_or_init(|| sys::which("lean").filter(|lean| sys::which("elan").is_none() && exact(lean))).clone()
-}
-
-fn exact(lean: &Path) -> bool {
-    let limit = Duration::from_secs(60);
-    sys::run(Command::new(lean).arg("--version"), b"", limit, Limits::default())
-        .is_ok_and(|done| String::from_utf8_lossy(&done.stdout).contains(&format!("version {VERSION},")))
-}
-
-fn installed() -> Result<bool> {
-    Ok(pinned()?.is_some() || other().is_some())
-}
-
-/// A program of the pinned Lean, by its full path. Another lean on PATH must never produce a verdict.
+/// A program of the pinned Lean, by its full path. A lean that is only found on PATH is never used:
+/// its word about its version is all there is to go by, and it would produce the verdict.
 pub fn command(name: &str) -> Result<Command> {
-    let program = match pinned()? {
-        Some(folder) => folder.join(name),
-        None => {
-            let lean = other().ok_or_else(|| invalid!("Lean {VERSION} is missing. Run ethotype setup"))?;
-            if name == "lean" { lean } else { fs::canonicalize(lean)?.with_file_name(name) }
-        }
-    };
-    let mut command = Command::new(program);
+    let folder = pinned()?.ok_or_else(|| invalid!("Lean {VERSION} is missing. Run ethotype setup"))?;
+    let mut command = Command::new(folder.join(name));
     environment(&mut command)?;
     Ok(command)
 }
@@ -119,13 +98,16 @@ fn environment(command: &mut Command) -> Result {
     // Lean asks Linux for huge pages. Once memory is fragmented, the kernel spends
     // seconds of every start looking for them.
     command.env("PATH", path).env("ELAN_TOOLCHAIN", pin()).env("MIMALLOC_ALLOW_THP", "0");
+    // Lake sets this for the Lean of another project. The programs that build proofs would take
+    // the library from there.
+    command.env_remove("LEAN_SYSROOT");
     Ok(())
 }
 
 /// Make sure that Lean is there. Installs it if needed.
 pub fn require() -> Result {
     sys::temp_dir()?; // Lean gets its files there. A check would hide the reason.
-    if !installed()? {
+    if pinned()?.is_none() {
         prepare()?;
     }
     modules::private_cache(); // Says why if it can't be used. Most commands hide the output of Lean.
@@ -502,23 +484,18 @@ mod tests {
     }
 
     #[test]
-    fn only_the_exact_version_counts() {
+    fn one_version_everywhere() {
         assert_eq!(pin(), format!("leanprover/lean4:v{VERSION}"));
         assert!(RELEASE.contains(VERSION) && ARCHIVES.iter().all(|(_, _, name, _)| name.contains(VERSION)));
-        let folder = TempDir::new().unwrap();
-        let lean = folder.path().join("lean");
-        for (script, want) in [
-            ("echo 'Lean (version 4.36.0, x86_64-unknown-linux-gnu, Release)'", true),
-            ("echo 'Lean (version 4.22.0, x)'", false),
-            ("echo 'Lean (version 4.36.0-rc1, x)'", false),
-            ("echo PASS", false),
-            ("exit 1", false),
-        ] {
-            fs::write(&lean, format!("#!/bin/sh\n{script}\n")).unwrap();
-            fs::set_permissions(&lean, fs::Permissions::from_mode(0o755)).unwrap();
-            assert_eq!(exact(&lean), want, "{script}");
-        }
-        assert!(!exact(&folder.path().join("absent")));
+    }
+
+    #[test]
+    fn the_library_of_another_lean_is_not_used() {
+        let mut command = Command::new("lean");
+        environment(&mut command).unwrap();
+        assert!(command.get_envs().any(|(name, value)| name == "LEAN_SYSROOT" && value.is_none()));
+        let path = command.get_envs().find(|(name, _)| *name == "PATH").unwrap().1.unwrap();
+        assert_eq!(env::split_paths(path).take(2).collect::<Vec<_>>(), places().unwrap());
     }
 
     #[test]

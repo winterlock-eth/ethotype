@@ -9,7 +9,7 @@ ethotype --version
 
 The npm package has no third-party npm dependencies and runs no install scripts. It brings one program for your platform, inside the package folder. The first command that needs Lean downloads its official release, compares it with a checksum that is part of Ethotype, and unpacks the part that Ethotype needs in `~/.local/share/ethotype`. Then it compiles the models that every check uses and adds the manual page. This is a download of about 600 MB and takes 1.2 GB on disk, 2 GB while unpacking. To do it at a time that suits you, for example before going offline or while building an image, run `ethotype setup`.
 
-If [Elan](https://github.com/leanprover/elan) already has this Lean version, Ethotype uses that and downloads nothing. Install it with `elan toolchain install leanprover/lean4:v4.36.0` if you want `import Lean` for your own tactics, Lake or an editor. Ethotype's own copy leaves those out.
+If [Elan](https://github.com/leanprover/elan) already has this Lean version, Ethotype uses that and downloads nothing. Install it with `elan toolchain install leanprover/lean4:v4.36.0` if you want `import Lean` for your own tactics, Lake or an editor. Ethotype's own copy leaves those out. Ethotype never uses another `lean` that is on your `PATH`, because that program would produce the verdicts. To use a Lean 4.36.0 that you built yourself, for example on a system without glibc, link its folder as `~/.elan/toolchains/leanprover--lean4---v4.36.0`.
 
 For the offline reference, run `man ethotype`. For a local proof from an empty directory, run `ethotype help tutorial`.
 
