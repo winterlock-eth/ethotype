@@ -17,9 +17,9 @@ use std::fmt::Write;
 /// ethotype --version. The digest covers every file that decides about a verdict.
 pub fn version() -> String {
     let pin = lean_source!("lean-toolchain");
-    let files: [&[u8]; 12] = [
+    let files: [&[u8]; 13] = [
         include_bytes!("verifier.rs"),
-        // Add include_bytes!("lean/check.rs") as soon as that file exists.
+        include_bytes!("lean/check.rs"),
         include_bytes!("models.rs"),
         include_bytes!("identity.rs"),
         include_bytes!("composition.rs"),
