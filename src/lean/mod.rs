@@ -220,7 +220,8 @@ fn shorten(text: &str) -> String {
     out.trim().to_string()
 }
 
-/// ethotype env lean FILE. Type-check one trusted local source. Returns the exit status.
+/// ethotype env lean FILE. Type-check one trusted local source. Returns the exit status: 0, or 2 for
+/// whatever Lean reports. Lean ends with 1 for an error, which stands for FAIL in Ethotype.
 /// It can import Bytecode, ExitModel and the project's own model.
 pub fn env(source: &Path) -> Result<i32> {
     need!(source.extension() == Some(OsStr::new("lean")) && source.is_file(), "Expected a trusted local .lean file");
@@ -236,7 +237,7 @@ pub fn env(source: &Path) -> Result<i32> {
         let done = run(compiler(work.path())?.arg("-o").arg(module).arg(std::path::absolute(&own)?))?;
         need!(done.status.success(), "Lean did not accept {}", own.display());
     }
-    Ok(run(compiler(work.path())?.arg(source))?.status.code().unwrap_or(2))
+    Ok(if run(compiler(work.path())?.arg(source))?.status.success() { 0 } else { 2 })
 }
 
 #[cfg(test)]

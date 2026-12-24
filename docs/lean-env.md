@@ -48,7 +48,7 @@ Run it from the directory containing the file.
 ethotype env lean Review.lean
 ```
 
-Ethotype checks the model sources and toolchain pin, prepares the installed modules in a temporary directory, then runs Lean with that module path. Your default toolchain and editor configuration stay unchanged. `ExitModel` imports `Bytecode`. A file that uses only `Demo.Code` can start with `import Bytecode`.
+Ethotype checks the model sources and toolchain pin, prepares the installed modules in a temporary directory, then runs Lean with that module path. Your default toolchain and editor configuration stay unchanged. The command ends with 0 if Lean accepts the file and with 2 if it reports an error, never with 1, which stands for FAIL. `ExitModel` imports `Bytecode`. A file that uses only `Demo.Code` can start with `import Bytecode`.
 
 Ethotype can reuse compiled copies of its Lean modules in the user's private `~/.cache/ethotype-lean` directory. The cache key covers the installed sources and toolchain pin. Ethotype checks the file digests before reuse. This cache holds only installed modules. Proofs and verdicts are checked on each run. Set `ETHOTYPE_NO_CACHE=1` to compile the modules afresh.
 

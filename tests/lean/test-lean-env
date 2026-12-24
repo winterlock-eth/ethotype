@@ -23,7 +23,10 @@ grep -q 'Demo.Code.read' review
 [ ! -e ExitModel.olean ]
 [ ! -e Review.olean ]
 printf 'import Bytecode\n#check UnknownDeclaration\n' > Broken.lean
-if "$ethotype" env lean Broken.lean > diagnostic 2>&1; then exit 1; fi
+# Lean ends with 1 for an error. Here 1 stands for FAIL, so the command ends with 2.
+status=0
+"$ethotype" env lean Broken.lean > diagnostic 2>&1 || status=$?
+[ "$status" = 2 ]
 grep -q 'UnknownDeclaration' diagnostic
 
 # Print definitions of a published rule and of a new one, each in the model of the rule.

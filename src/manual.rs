@@ -139,7 +139,7 @@ ethotype check \-\-json accepts one property and one target. A verified result r
     page.paragraph("130", "Interrupted by the user.");
     page.raw(
         ".PP
-For catalog or batch checks, FAIL takes precedence over UNKNOWN, then PASS. ethotype env lean passes through the Lean process status.
+For catalog or batch checks, FAIL takes precedence over UNKNOWN, then PASS. ethotype env lean ends with 2 when Lean reports an error.
 .SH ENVIRONMENT",
     );
     page.paragraph(
