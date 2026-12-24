@@ -49,6 +49,12 @@ For a domain name such as `winterlock.app`, Ethotype asks DNS which rules the do
 
 For a deployed address or a name such as `johba37.eth`, Ethotype asks a public Ethereum mainnet service and names it in the result. It tries four operators in a fixed order and uses the first that answers. That service sees which address you check, and a wrong answer from it can lead to a wrong verdict. Set `ETH_RPC_URL` to an endpoint you trust, or to one for another chain, and Ethotype uses only that. To check code from your build, give a file with its runtime bytecode instead of an address. That works for rules that need no chain state.
 
+## Behind a proxy
+
+Ethotype uses the proxy in `HTTPS_PROXY`, `HTTP_PROXY` or `ALL_PROXY`, in capital or small letters. `NO_PROXY` lists the hosts to reach directly. For an Ethereum node on your own machine, set `NO_PROXY=localhost,127.0.0.1`. DNS queries do not go through the proxy.
+
+Ethotype trusts the certificate authorities that Mozilla trusts, not those of your system. If your network has its own authority, set `SSL_CERT_FILE` to a PEM file with its certificate.
+
 ## Publishing and private networks
 
 You need no IPFS node to read or check anything. Ethotype uses HTTPS gateways and never touches a node on your machine unless you tell it to.
