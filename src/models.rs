@@ -193,3 +193,43 @@ pub fn select(rule: &Rule) -> Result<Model> {
     let exits = rule.split(|&c| c == b'\n').any(|row| row.starts_with(b"c Exit.") || row.starts_with(b"j Exit."));
     Ok(if exits { exit() } else { bytecode() })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bounded_decompression() {
+        let data = b"definitions\n".repeat(100);
+        let block = deflate(&data, 9);
+        assert_eq!(inflate(&block, data.len()).as_deref(), Some(&data[..]));
+        assert_eq!(inflate(&block, data.len() - 1), None);
+        // 64 MiB of zeros in 64 KiB. Stop at the limit instead of unpacking everything.
+        let bomb = deflate(&vec![0; 64 << 20], 9);
+        assert!(bomb.len() < 1 << 17 && inflate(&bomb, 1 << 20).is_none());
+        // One complete stream and nothing else.
+        for bad in [&block[..block.len() - 1], &block[..2], b"", &data, &[&block[..], b"x"].concat(), &block.repeat(2)]
+        {
+            assert_eq!(inflate(bad, 1 << 20), None);
+        }
+        assert_eq!(inflate(&deflate(b"", 9), 10), None);
+    }
+
+    #[test]
+    fn the_cid_of_a_model_covers_its_blocks() {
+        let own = |blocks: &[&[u8]]| pin(*b"rule", blocks.iter().map(|data| deflate(data, 9)).collect());
+        let (one, other) = (own(&[b"a\n"]).unwrap(), own(&[b"b\n"]).unwrap());
+        assert_eq!(one.own().unwrap().definitions().unwrap(), b"a\n");
+        assert_ne!(one.own().unwrap().parts, other.own().unwrap().parts);
+        assert!(own(&[]).is_err() && own(&[b"a", b"b", b"c"]).is_err());
+        // Two blocks share one limit.
+        let half = vec![b' '; MAX_DEFINITIONS / 2 + 1];
+        assert!(own(&[&half]).is_ok() && own(&[&half, &half]).is_err());
+        // The models of the installation are no models of their own.
+        let blocks = |all: &[&[u8]]| all.iter().map(|block| block.to_vec()).collect();
+        let exit: [&[u8]; 2] = [crate::lean_source!("exit/model.zlib"), crate::lean_source!("exit/tail.zlib")];
+        assert!(pin(*b"rule", blocks(&exit)).unwrap().own().is_none());
+        assert!(pin(*b"rule", blocks(&[crate::lean_source!("bytecode/model.zlib")])).unwrap().own().is_none());
+        assert!(pin(*b"rule", blocks(&exit[..1])).unwrap().own().is_some());
+    }
+}

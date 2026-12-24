@@ -18,7 +18,7 @@ use std::{
 };
 
 const STARTER: &str = "winterlock.app";
-const SNAPSHOT: &str = include_str!("ethotype/winterlock.toml");
+const SNAPSHOT: &str = include_str!("winterlock.toml");
 
 thread_local! {
     /// Catalogs that this command has read, the last one at the end. A command runs in one thread.

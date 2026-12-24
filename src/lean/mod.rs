@@ -27,7 +27,7 @@ pub use tool::tool;
 #[macro_export]
 macro_rules! lean_source {
     ($name:literal) => {
-        include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/ethotype/lean/", $name))
+        include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/lean/", $name))
     };
 }
 
