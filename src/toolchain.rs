@@ -138,6 +138,15 @@ pub fn setup() -> Result {
     Ok(())
 }
 
+/// This program runs on every Linux, but the official Lean needs the loader of glibc.
+fn has_glibc() -> bool {
+    let loader = match env::consts::ARCH {
+        "aarch64" => "/lib/ld-linux-aarch64.so.1",
+        _ => "/lib64/ld-linux-x86-64.so.2",
+    };
+    env::consts::OS != "linux" || Path::new(loader).exists()
+}
+
 fn prepare() -> Result {
     let show = |command: &mut Command| -> Result {
         let time = Duration::from_secs(u32::MAX.into());
@@ -154,6 +163,10 @@ fn prepare() -> Result {
                  and run this command again."
             ));
         }
+        need!(
+            archive.is_none() || has_glibc(),
+            "Lean needs a Linux system with glibc, such as Debian, Ubuntu or Fedora. It does not run on Alpine."
+        );
         let size = match archive {
             Some(_) => "takes 1.2 GB on disk, 2 GB while unpacking",
             None => "takes 3 GB on disk, 4 GB while unpacking",
