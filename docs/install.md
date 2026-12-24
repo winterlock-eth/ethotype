@@ -55,6 +55,10 @@ Ethotype uses the proxy in `HTTPS_PROXY`, `HTTP_PROXY` or `ALL_PROXY`, in capita
 
 Ethotype trusts the certificate authorities that Mozilla trusts, not those of your system. If your network has its own authority, set `SSL_CERT_FILE` to a PEM file with its certificate.
 
+## Temporary files
+
+Lean gets the files for each check in a private folder below `TMPDIR`, normally `/tmp`. Ethotype refuses a place where other users could replace them, such as a folder with mode 777. Empty volumes in Kubernetes are mounted like that. Then set `TMPDIR` to a folder of your own.
+
 ## Publishing and private networks
 
 You need no IPFS node to read or check anything. Ethotype uses HTTPS gateways and never touches a node on your machine unless you tell it to.
