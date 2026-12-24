@@ -133,7 +133,13 @@ pub fn handle_signals(report: impl Fn(i32) + Send + 'static) {
             unsafe { libc::kill(child as libc::pid_t, libc::SIGKILL) };
         }
         for folder in &mess.folders {
-            let _ = fs::remove_dir_all(folder);
+            // Another thread may still be writing into it.
+            for _ in 0..20 {
+                if fs::remove_dir_all(folder).is_ok() || !present(folder) {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
         }
         let status = if signal == libc::SIGINT { 130 } else { 2 };
         if status == 130 {
