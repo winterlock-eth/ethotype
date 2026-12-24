@@ -14,7 +14,11 @@ use std::{
     },
     path::{Path, PathBuf},
     process::{Child, Command, Output, Stdio},
-    sync::{Mutex, MutexGuard, mpsc},
+    sync::{
+        Mutex, MutexGuard,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
     thread,
     time::Duration,
 };
@@ -300,6 +304,21 @@ pub fn create_new(path: &Path, data: &[u8]) -> Result {
         .map_err(|err| Error::file(path, err))
 }
 
+/// Whether the program was started without stdout.
+static CLOSED: AtomicBool = AtomicBool::new(false);
+
+/// Runs before Rust replaces a closed stdout with /dev/null, which would hide that the output is lost.
+#[used]
+#[cfg_attr(target_os = "linux", unsafe(link_section = ".init_array"))]
+#[cfg_attr(target_os = "macos", unsafe(link_section = "__DATA,__mod_init_func"))]
+static LOOK: extern "C" fn() = {
+    extern "C" fn look() {
+        // SAFETY: a closed descriptor only returns an error.
+        CLOSED.store(unsafe { libc::fcntl(1, libc::F_GETFD) } == -1, Ordering::Relaxed);
+    }
+    look
+};
+
 pub fn terminal() -> bool {
     std::io::stdout().is_terminal()
 }
@@ -310,6 +329,9 @@ pub fn out(text: &str) -> Result {
 }
 
 pub fn out_bytes(data: &[u8]) -> Result {
+    if CLOSED.load(Ordering::Relaxed) {
+        return Err(Error::new(Kind::Os, "Could not write the output. It is closed."));
+    }
     let mut stream = std::io::stdout().lock();
     stream
         .write_all(data)
