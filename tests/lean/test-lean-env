@@ -53,4 +53,53 @@ refuse exit "$(printf 'Exit.Policy\n#eval IO.println 1')" 'Expected a model defi
 printf 'predicate-v1\nc True\n' > bad.expr
 if "$ethotype" lean-check inspect bad.expr Demo.Code.read > shown; then exit 1; fi
 [ ! -s shown ]
+
+# `show` repeats a rule in full only if the usual notation leaves out something that changes its meaning.
+# Comparing numbers does not. An instance that gives < another meaning does.
+mkdir display
+cd display
+cat > ethotype.toml <<'TOML'
+model = "Own.lean"
+
+[properties]
+plain = "Plain.lean"
+odd = "Odd.lean"
+printed = "Printed.lean"
+TOML
+cat > Own.lean <<'LEAN'
+import Bytecode
+namespace Own
+structure Size where
+  bytes : Nat
+instance : LT Size := ⟨fun a b => b.bytes < a.bytes⟩
+instance (a b : Size) : Decidable (a < b) := Nat.decLt b.bytes a.bytes
+def holds (p : Prop) (d : Decidable p) : Prop := d.decide = true
+-- A rule may only use what its model uses.
+def other (a b : Size) : Decidable (a < b) := decidable_of_iff (a < b) Iff.rfl
+end Own
+LEAN
+cat > Plain.lean <<'LEAN'
+import Own
+def Plain (code : Demo.Code) : Prop :=
+  (if code.size = 1 ∧ ¬ (code.read 0 1 = 2) then code.size + 1 else 0) = 2 ∧ decide (code.size ≤ 4) = true
+LEAN
+cat > Odd.lean <<'LEAN'
+import Own
+def Odd (code : Demo.Code) : Prop := Own.Size.mk code.size < Own.Size.mk 4
+LEAN
+# A proof of decidability that the notation prints can show the other < to the reader.
+cat > Printed.lean <<'LEAN'
+import Own
+def Printed (code : Demo.Code) : Prop :=
+  Own.holds (4 < code.size) (decidable_of_iff (Own.Size.mk code.size < Own.Size.mk 4) Iff.rfl)
+LEAN
+"$ethotype" show plain > plain 2> diagnostic
+grep -qF 'if code.size = 1' plain
+if grep -q 'leaves out' plain; then exit 1; fi
+"$ethotype" show odd > odd 2> diagnostic
+grep -q 'leaves out' odd
+grep -qF '@LT.lt Own.Size Own.instLTSize' odd
+"$ethotype" show printed > printed 2> diagnostic
+grep -qF '@LT.lt Own.Size Own.instLTSize' printed
+cd ..
 echo 'Lean environment and definition checks passed'

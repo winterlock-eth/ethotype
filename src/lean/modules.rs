@@ -192,9 +192,10 @@ mod tests {
     }
 
     #[test]
-    fn shared_with_the_first_version() {
-        // From key() in modules.py for the same sources.
-        assert_eq!(key(), "91bdb7ec043e2f9dd0de5fafb7a8f0c459b35d5bde377db24140f8563f21e37f");
+    fn one_key_for_these_sources() {
+        // Worked out apart from this program, the way the first version did in modules.py. It changes with
+        // every change to a Lean source, so that a cache from another version is never used.
+        assert_eq!(key(), "217ccf7c489226a1dadfdb91909b60f9481cf9cc5c37f56e5a52ec344910c438");
     }
 
     #[test]

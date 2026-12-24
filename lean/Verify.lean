@@ -255,23 +255,26 @@ private def usual : List Name := [`instLTNat, `instLENat, `instOfNatNat, `instHA
   `instHAndOfAndOp, `Nat.instAndOp, `instHShiftLeftOfShiftLeft, `Nat.instShiftLeft, `instHShiftRightOfShiftRight,
   `Nat.instShiftRight, `instBEqOfDecidableEq, `instDecidableEqNat, `List.instMembership, `List.instGetElemNatLtLength]
 
--- Whether the usual notation leaves out something that could change the meaning. Types and proofs of
--- decidability can't. An instance can, because it decides what a symbol such as < stands for.
+-- Whether the usual notation leaves out something that could change the meaning. Types can't. An instance
+-- can, because it decides what a symbol such as < stands for. A proof of decidability can't either,
+-- because every such proof for one statement gives the same answer. So a proof that the notation
+-- leaves out is not read. One that it prints is read like everything else that a reader sees.
 private partial def hides (env : Environment) (e : Expr) : Bool :=
   match e with
   | .const n _ => isPrivateName n
-  | .app .. => e.withApp fun f args => hides env f || args.any (hides env) || match f with
+  | .app .. => e.withApp fun f args => hides env f || match f with
     | .const n _ => match env.find? n with
       | some info => Id.run do
         let mut type := info.type
         for arg in args do
           let .forallE _ t b bi := type | return true
           let decidable := t.getForallBody.getAppFn matches .const `Decidable _ | .const `DecidableEq _ | .const `DecidablePred _
-          unless bi.isExplicit || decidable || plain arg do return true
+          unless decidable && !bi.isExplicit do
+            if hides env arg || !(bi.isExplicit || plain arg) then return true
           type := b
         return false
       | none => true
-    | _ => false
+    | _ => args.any (hides env)
   | .lam _ t b _ | .forallE _ t b _ => hides env t || hides env b
   | .letE _ t v b _ => hides env t || hides env v || hides env b
   | .mdata _ b | .proj _ _ b => hides env b
