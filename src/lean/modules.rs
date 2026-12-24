@@ -93,7 +93,7 @@ fn folder(home: &Path) -> Result<PathBuf> {
 }
 
 fn cache(log: &mut Log) -> Option<PathBuf> {
-    if std::env::var_os("ETHOTYPE_NO_CACHE").is_some_and(|value| value == "1") {
+    if sys::setting("NO_CACHE").as_deref() == Some("1") {
         return None;
     }
     sys::home().and_then(|home| folder(&home)).map_err(|err| refuse(&err.text, log)).ok()
@@ -138,7 +138,8 @@ fn load(cache: &Path, limit: Limit, build: impl FnOnce(&Path) -> Result) -> Resu
     if !info.is_dir() || info.uid() != sys::uid() || info.mode() & 0o077 != 0 {
         return Err(wrong("Untrusted cache directory"));
     }
-    let sums = fs::read_to_string(folder.join("digests"))?;
+    let sums = folder.join("digests");
+    let sums = fs::read_to_string(&sums).map_err(|err| Error::file(&sums, err))?;
     let sums: Vec<&str> = sums.lines().collect();
     if sums.len() != SOURCES.len() {
         return Err(wrong("Incomplete Lean module cache"));
