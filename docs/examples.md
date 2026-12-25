@@ -16,7 +16,7 @@ From the repository root, run `./tools/examples --help` for the full list. Try t
 
 ## Rules on a full model of the EVM
 
-[Three rules about deployed contracts](../examples/full-model/) are stated and proved in Lean on a complete model of the EVM. A token's `transfer` starts no call, and it moves exactly the amount and changes nothing else, both for WETH9. Only the pool manager can make a callback of a Uniswap v4 hook succeed, for WETHHook. The rules, the model and the proofs are published over IPFS in formats that no release reads yet. A build of the branch [full-model](https://github.com/winterlock-eth/ethotype/tree/full-model) checks them with the ordinary command, and version 0.2.2 answers UNKNOWN.
+[Four rules about contracts](../examples/full-model/) are stated and proved in Lean on a complete model of the EVM. A token's `transfer` starts no call, and it moves exactly the amount and changes nothing else, both for WETH9 and for DAI. Only the pool manager can make a callback of a Uniswap v4 hook succeed, for WETHHook. Every successful call with calldata to a single-signer account carries a signature of its signer. The rules, the model and the proofs are published over IPFS in formats that no release reads yet. A build of the branch [full-model](https://github.com/winterlock-eth/ethotype/tree/full-model) checks them with the ordinary command, and version 0.2.2 answers UNKNOWN.
 
 ## The idea, without the CLI
 
