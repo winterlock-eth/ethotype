@@ -13,11 +13,15 @@ program, no certificate, no proof library, no particular token.
 
 What a reader needs from the model:
 
-* `Exec pc s d out` is an execution of one frame. The code `s.code` runs from program counter
-  `pc` in the machine state `d` and ends with `out`. The frame `s : Sevm` holds what does not
-  change while the frame runs: code, calldata, caller, value, depth, block. The state
-  `d : Devm` holds stack, memory, gas and the world. `out` is `.ok` after STOP, RETURN or
-  SELFDESTRUCT and `.error` after REVERT or an exceptional halt.
+* `Msg` is a message: the code to run, the calldata, caller, value, gas, the remaining call
+  depth, the static flag, the block and the world state.
+* `initSevm msg` and `initDevm msg` are the frame that the machine starts for a message: the
+  part that stays fixed while the frame runs, and the first machine state, with an empty
+  stack, no memory, no return data and the gas of the message. Every frame of the model that
+  runs code starts this way, for a transaction and for a call inside one.
+* `Exec pc s d out` is an execution of one frame: the code `s.code` runs from program counter
+  `pc` in state `d` and ends with `out`. `out` is `.ok` after STOP, RETURN or SELFDESTRUCT and
+  `.error` after REVERT or an exceptional halt.
 * `Evm.step` executes one instruction. Its answer is `.spawn` exactly when CALL, CALLCODE,
   DELEGATECALL, STATICCALL, CREATE or CREATE2 has passed its own checks and starts a message.
 * `Exec.rawNodes run` lists every point at which `Evm.step` was taken during the execution
@@ -52,18 +56,18 @@ def Calls (n : Exec.Deriv) : Prop :=
 end QuietTransfer
 
 open QuietTransfer in
-/-- **quiet-transfer.** Take any frame that runs `code` on calldata that begins with the
-selector of `transfer` or of `transferFrom`, entered as a message enters it: at the first
-instruction, with nothing on the stack and no memory. Caller, value, gas, depth, static or
-not, the account the code runs for, the world state and the block are arbitrary. Take any
-execution of that frame, whatever its outcome. Then no instruction of it starts a message.
+/-- **quiet-transfer.** Take any message that runs `code` and whose calldata begins with the
+selector of `transfer` or of `transferFrom`. Take any execution of the frame that the machine
+starts for it, whatever its outcome. Then no instruction of that execution starts a message.
+
+Caller, value, gas, depth, static or not, the account the code runs for, the world state and
+the block are arbitrary.
 
 The calldata is shorter than 2^256 bytes, as all calldata is. The model's CALLDATASIZE
-wraps at 2^256, so without this bound a frame that cannot exist could reach the code path
+wraps at 2^256, so without this bound a message that cannot exist could reach the code path
 for calldata shorter than four bytes. -/
 def QuietTransfer (code : ByteArray) : Prop :=
-  ∀ (s : Sevm) (b : Devm) (out : Execution) (run : Exec 0 s b out),
-    s.code = code → Covered s.benvStat.fork →
-    b.stack = [] → b.memory = .empty →
-    s.data.length < 2 ^ 256 → Selected s.data →
+  ∀ (msg : Msg) (out : Execution) (run : Exec 0 (initSevm msg) (initDevm msg) out),
+    msg.code = code → Covered msg.benv.stat.fork →
+    msg.data.length < 2 ^ 256 → Selected msg.data →
     ∀ n ∈ Exec.rawNodes run, ¬ Calls n

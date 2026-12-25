@@ -23,17 +23,27 @@ def Enters (n : Exec.Deriv) : Prop :=
 /-- **Candidate B, weaker: no other code runs.** As `QuietTransfer`, but a call that a
 precompiled contract answers is allowed. -/
 def NoForeignCode (code : ByteArray) : Prop :=
-  ∀ (s : Sevm) (b : Devm) (out : Execution) (run : Exec 0 s b out),
-    s.code = code → Covered s.benvStat.fork →
-    b.stack = [] → b.memory = .empty →
-    s.data.length < 2 ^ 256 → Selected s.data →
+  ∀ (msg : Msg) (out : Execution) (run : Exec 0 (initSevm msg) (initDevm msg) out),
+    msg.code = code → Covered msg.benv.stat.fork →
+    msg.data.length < 2 ^ 256 → Selected msg.data →
     ∀ n ∈ Exec.rawNodes run, ¬ Enters n
 
 /-- **Candidate C, weaker: successful executions only.** As `QuietTransfer`, but only for
 executions that end with STOP, RETURN or SELFDESTRUCT. An execution that calls and then
 reverts or runs out of gas is not covered. This is the shape of the sibling sketches. -/
 def OnSuccess (code : ByteArray) : Prop :=
-  ∀ (s : Sevm) (b post : Devm) (run : Exec 0 s b (.ok post)),
+  ∀ (msg : Msg) (post : Devm) (run : Exec 0 (initSevm msg) (initDevm msg) (.ok post)),
+    msg.code = code → Covered msg.benv.stat.fork →
+    msg.data.length < 2 ^ 256 → Selected msg.data →
+    ∀ n ∈ Exec.rawNodes run, ¬ Calls n
+
+/-- **Candidate D, stronger: from any state with an empty stack and no memory.** As
+`QuietTransfer`, but the first state is not the one a message gives. Return data, logs, the
+refund counter and the recorded error may hold anything when the frame starts. No message
+starts a frame so. A token could fail this and still satisfy the rule, if its code reads
+RETURNDATASIZE before its first call and expects zero. -/
+def FromFreshState (code : ByteArray) : Prop :=
+  ∀ (s : Sevm) (b : Devm) (out : Execution) (run : Exec 0 s b out),
     s.code = code → Covered s.benvStat.fork →
     b.stack = [] → b.memory = .empty →
     s.data.length < 2 ^ 256 → Selected s.data →
@@ -53,10 +63,9 @@ def Flat : {pc : Nat} → {s : Sevm} → {d : Devm} → {out : Execution} → Ex
 Equivalent to `QuietTransfer`. It reads off the six constructors of `Exec` and needs neither
 `Exec.rawNodes` nor a statement about `Evm.step`. -/
 def ByShape (code : ByteArray) : Prop :=
-  ∀ (s : Sevm) (b : Devm) (out : Execution) (run : Exec 0 s b out),
-    s.code = code → Covered s.benvStat.fork →
-    b.stack = [] → b.memory = .empty →
-    s.data.length < 2 ^ 256 → Selected s.data →
+  ∀ (msg : Msg) (out : Execution) (run : Exec 0 (initSevm msg) (initDevm msg) out),
+    msg.code = code → Covered msg.benv.stat.fork →
+    msg.data.length < 2 ^ 256 → Selected msg.data →
     Flat run
 
 end QuietTransfer
