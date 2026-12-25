@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import platform
+import re
 import shutil
 import signal
 import subprocess
@@ -169,6 +170,32 @@ class Release(unittest.TestCase):
         with self.assertRaisesRegex(SystemExit, "is missing"):
             self.publish()
         self.assertEqual(self.uploads, [])
+
+    def test_the_page_links_into_its_own_release(self):
+        """The page of a package has no files beside it, so its links name the repository at the release."""
+        page, base = self.tool.page, "https://github.com/winterlock-eth/ethotype/blob/v9.9.9/"
+        text = page((ROOT / "README.md").read_text(), "9.9.9")
+        targets = re.findall(r"\]\(([^)\s]+)\)", text)
+        self.assertIn(base + "docs/install.md", targets)
+        self.assertIn(base + "LICENSE", targets)
+        self.assertEqual([t for t in targets if not t.startswith(("https://", "#"))], [])
+        self.assertEqual([t for t in targets if "/blob/main/" in t or "/blob/HEAD/" in t], [])
+        own = [t for t in targets if t.startswith(base)]
+        self.assertEqual([t for t in own if not (ROOT / t[len(base):].partition("#")[0]).exists()], [])
+        self.assertNotIn("cargo build", text, "Building the program is for contributors, not for the npm page")
+        self.assertEqual(page("[a](docs/README.md#x) [b](#here) [c](mailto:a@b.example) ![d](docs/README.md)", "9.9.9"),
+                         f"[a]({base}docs/README.md#x) [b](#here) [c](mailto:a@b.example) "
+                         f"![d]({base.replace('/blob/', '/raw/')}docs/README.md)")
+        code = "`[a](docs/README.md)` and `f[i](x)`\n```sh\necho '[a](docs/README.md)' handlers[name](event)\n```\n"
+        self.assertEqual(page(code, "9.9.9"), code, "Code is no link")
+        with self.assertRaisesRegex(SystemExit, "does not exist"):
+            page("[gone](docs/no-such-file.md)", "9.9.9")
+        for other in ('[a](docs/README.md "title")', "[a](docs/a(b).md)", "[a][b]\n\n[b]: docs/README.md\n",
+                      '<a href="docs/README.md">a</a>', "<img src='docs/a.png'>"):
+            with self.assertRaisesRegex(SystemExit, "cannot rewrite", msg=other):
+                page(other, "9.9.9")
+        fine = '[a](https://example.org "title") <a href="https://example.org">a</a>\n\n[b]: https://example.org\n'
+        self.assertEqual(page(fine, "9.9.9"), fine)
 
     def refused(self, errors, **env):
         """Publish with a stand-in for npm that prints these lines and fails."""

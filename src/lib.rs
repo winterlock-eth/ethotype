@@ -1,4 +1,4 @@
-//! Check what a smart contract can do, from its bytecode, with a proof anyone can verify.
+//! Check a rule about a smart contract's bytecode with a published proof, on your own machine.
 #![deny(unsafe_code)]
 
 pub mod bundle;

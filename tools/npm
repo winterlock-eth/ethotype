@@ -42,6 +42,9 @@ TARGETS = {
     "darwin-x64": "x86_64-apple-darwin",
     "darwin-arm64": "aarch64-apple-darwin",
 }
+DESCRIPTION = "Check a rule about a smart contract's bytecode with a published proof, on your own machine."
+KEYWORDS = ["ethereum", "evm", "smart-contracts", "solidity", "bytecode", "formal-verification", "proof", "lean",
+            "lean4", "security", "wallet", "cli"]
 COMMON = {
     "license": "AGPL-3.0-or-later",
     "repository": {"type": "git", "url": "git+https://github.com/winterlock-eth/ethotype.git"},
@@ -123,6 +126,36 @@ def notices():
         f"\n{'=' * 80}\n{part}\n" for part in sorted(parts))
 
 
+def page(text, release):
+    """The README as npm shows it. A link to a file of the repository leads to that file as it is in this release,
+    because the page of a package has no files beside it. Code is left as it is."""
+    home = COMMON["homepage"].partition("#")[0]
+
+    def absolute(found):
+        if found["code"]:
+            return found[0]
+        target = found["target"]
+        if re.match(r"[A-Za-z][A-Za-z0-9+.-]*:|#", target):
+            return found[0]
+        if not (ROOT / target.partition("#")[0]).exists():
+            sys.exit(f"README.md links to {target}, which does not exist.")
+        # A picture needs the file itself, a link the page that shows it.
+        return f"{found['text']}({home}/{'raw' if found['text'].startswith('!') else 'blob'}/v{release}/{target})"
+
+    code = r"(?P<code>^```.*?^```[^\n]*$|`[^`\n]*`)"
+    link = r"(?P<text>!?\[[^\]\n]*\])\((?P<target>[^()\s]+)\)"
+    done = re.sub(f"{code}|{link}", absolute, text, flags=re.S | re.M)
+    # Other ways to write a link would stay as they are and lead nowhere on the page. Refuse them.
+    plain = re.sub(code, "", done, flags=re.S | re.M)
+    there = r"(?![A-Za-z][A-Za-z0-9+.-]*:|#)"  # not a complete address already
+    other = (re.search(rf"\]\({there}[^)\n]*[\s(][^)\n]*\)", plain)  # with a title, or with brackets in its target
+             or re.search(rf"^ {{0,3}}\[[^\]\n]+\]:[ \t]*{there}\S", plain, re.M)  # defined on a line of its own
+             or re.search(rf"<[^>\n]*\b(?:href|src)=[\"']{there}", plain))  # written as HTML
+    if other:
+        sys.exit(f"README.md has a link that tools/npm cannot rewrite for the npm page: {other[0]!r}")
+    return done
+
+
 def package(folder, manifest, source):
     (folder / "package.json").write_text(json.dumps(manifest | COMMON | {"gitHead": source}, indent=2) + "\n")
     done = subprocess.run(["npm", "pack", "--json", "--ignore-scripts", "--pack-destination", OUT, folder],
@@ -166,12 +199,11 @@ def pack():
         (folder / "bin").mkdir(parents=True)
         shutil.copy2(ROOT / "npm/ethotype.cjs", folder / "bin/ethotype.cjs")
         (folder / "bin/ethotype.cjs").chmod(0o755)
-        for name in ("README.md", "LICENSE"):
-            shutil.copy2(ROOT / name, folder)
+        shutil.copy2(ROOT / "LICENSE", folder)
+        (folder / "README.md").write_text(page((ROOT / "README.md").read_text(), release))
         package(folder, {
             "name": "ethotype", "version": release,
-            "description": "Check what a smart contract can do, from its bytecode, with a proof anyone can verify.",
-            "keywords": ["ethereum", "smart-contracts", "formal-verification", "lean", "wallet", "cli"],
+            "description": DESCRIPTION, "keywords": KEYWORDS,
             "bin": {"ethotype": "bin/ethotype.cjs"}, "files": ["bin"], "engines": {"node": ">=18"},
             "optionalDependencies": {f"ethotype-{t}": f"npm:ethotype@{release}-{t}" for t in TARGETS}}, commit())
     if missing := [target for target in TARGETS if target not in found]:
@@ -258,6 +290,9 @@ def trial(image=None):
             run(0, "added", "npm", "install", "-g", "ethotype", "--no-audit", "--no-fund",
                 "--registry", f"http://127.0.0.1:{server.server_port}")
             run(0, f"Ethotype {version()}", "ethotype", "--version")
+            # The page that npm shows is the README of the package. Its links must not need files beside it.
+            run(0, "1\n", "sh", "-c", 'page="$(npm root -g)/ethotype/README.md"; ! grep "](docs/" "$page" && '
+                f'grep -c "/blob/v{version()}/docs/install.md" "$page"')
             run(0, "winterlock.app/right-to-exit", "ethotype", "list", "winterlock.app")
             # This needs no Lean. The predicate says that slot 0 holds the expected owner.
             prop, inputs = cid(b"any rule", DAG), ["storage:0", "wallet:owner"]
