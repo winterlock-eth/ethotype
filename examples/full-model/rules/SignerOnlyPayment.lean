@@ -4,12 +4,15 @@ import Jaune.ExecChronology
 # signer-only-payment
 
 "Every successful call with calldata carries a signature of the signer in storage slot 0 over
-this account, this chain, the next nonce, a recipient and an amount, and hands exactly that
-payment to the recipient."
+this account, this chain, the nonce, a recipient and an amount. It ends in a world that a
+message of that amount to that recipient leaves."
 
 A wallet asks this of a single-signer account before it shows the account as the user's own:
-is my key the one that this account obeys, and is every payment out of it one that my key
-signed, for this account, this chain, this nonce, this recipient and this amount?
+is my key the one that this account obeys, and does every call that changes anything need a
+signature of my key, for this account, this chain, this nonce, a recipient and an amount?
+
+The first part is the strong one. The second part, `Sent`, says less than "the account sends
+exactly that payment and does nothing else": see its comment.
 
 The rule uses the definitions of Jaune, the model of the EVM, and nothing else: no lifted
 program, no certificate, no proof library, no particular account.
@@ -95,20 +98,23 @@ code that address 1 delegates to in place of ECRECOVER. Setting one takes a sign
 key of address 1. -/
 def Direct (msg : Msg) : Prop := getDelegatedCodeAddress ((initDevm msg).getCode 1) = none
 
-/-- The payment was handed over and came back with success. There is a machine state `parent`
-in which storage slot 2 of the account holds the nonce plus one, as a number. From the world
-state of `parent` the machine processed a message from the account to the address in the first
+/-- What the rule says about the payment itself. There is a machine state `parent` in which
+storage slot 2 of the account holds the nonce plus one, as a number. From the world state of
+`parent` the machine processes a message from the account to the address in the first
 calldata word, with the second calldata word as value, with no calldata, and with the value to
-be moved. The result recorded no error, and the world state at the end of the frame is the
-world state that this message left.
+be moved. The result records no error, and the world state at the end of the frame is the
+world state that this message leaves.
 
 The address is the low 160 bits of the first calldata word. The gas of the message, the code
-that ran for it, the address that code was taken from and whether precompiled contracts were
-switched off for it are not said: some exist.
+that runs for it, the address that code is taken from and whether precompiled contracts are
+switched off for it are not said: some exist. So this does not say that the code of the
+recipient is what ran.
 
-Of `parent` this says the word in slot 2 and nothing else. It does not say that the balances,
-the code and the other storage words are in `parent` what they were when the frame started.
-`Tied` in `rules/SignerOnlyPaymentCandidates.lean` adds that. -/
+Of `parent` this says the word in slot 2 and nothing else. It does not say that the frame was
+ever in that state, and it does not say that the balances, the code and the other storage
+words are in `parent` what they were when the frame started. So this is less than "the account
+handed the payment over and did nothing before". `Tied` in
+`rules/SignerOnlyPaymentCandidates.lean` says more and is not proved for any account. -/
 def Sent (msg : Msg) (post : Devm) : Prop :=
   ∃ (parent child : Devm) (slot : Xlot) (gas : Nat) (codeAddress : Adr) (code : ByteArray)
       (noPrecompiles : Bool),
@@ -122,7 +128,7 @@ def Sent (msg : Msg) (post : Devm) : Prop :=
 
 /-- What a successful call with calldata is. The calldata has exactly 160 bytes: recipient,
 amount, `v`, `r`, `s`. The signer is not zero. ECRECOVER answers for the request with exactly
-the 32 bytes of the signer's word. And the payment was sent. -/
+the 32 bytes of the signer's word. And `Sent` holds, with what it leaves unsaid. -/
 def Authorized (msg : Msg) (post : Devm) : Prop :=
   msg.data.length = 160 ∧ signer msg ≠ 0 ∧
     recovered (request msg) = (signer msg).toBytes ∧ Sent msg post
@@ -142,8 +148,9 @@ the machine starts for it and that ends without an error. If the calldata is emp
 accounts of the world are at the end what they were at the start: the account keeps what it
 was sent. If the calldata is not empty, the call is `Authorized`: 160 bytes of calldata, a
 signature that ECRECOVER resolves to the signer, over this account, this chain, the nonce in
-slot 2, the recipient word and the amount, and that payment handed over at a point where
-slot 2 holds the next nonce.
+slot 2, the recipient word and the amount, and `Sent`: the world at the end is one that a
+message of that amount to the recipient leaves, from some state in which slot 2 holds the
+next nonce.
 
 Caller, value, gas, depth, static or not, the rest of the world state and the block are
 arbitrary. The frame can be the first of a transaction or a call inside one. A DELEGATECALL
