@@ -39,7 +39,9 @@ pub fn version() -> String {
 /// Text from a catalog, a file or a service must never look like a verdict. Move such a line by a space.
 pub fn harmless(text: &str) -> String {
     let mut out = String::new();
-    for (index, line) in text.split_inclusive(['\n', '\r']).enumerate() {
+    // Every character that ends a line for some reader, such as a form feed or the Unicode line separator.
+    let ends = ['\n', '\r', '\u{b}', '\u{c}', '\u{1c}', '\u{1d}', '\u{1e}', '\u{85}', '\u{2028}', '\u{2029}'];
+    for (index, line) in text.split_inclusive(ends).enumerate() {
         if index > 0 && ["PASS", "FAIL"].iter().any(|word| line.starts_with(word)) {
             out.push(' ');
         }
@@ -275,6 +277,10 @@ mod tests {
     fn foreign_lines_are_no_verdicts() {
         assert_eq!(harmless("PASS a"), "PASS a");
         assert_eq!(harmless("x\nPASS a\nFAIL\r\nPASSED\nok\rFAIL"), "x\n PASS a\n FAIL\r\n PASSED\nok\r FAIL");
+        // Python's splitlines and other readers end a line at these too.
+        for end in ['\u{b}', '\u{c}', '\u{1c}', '\u{1d}', '\u{1e}', '\u{85}', '\u{2028}', '\u{2029}'] {
+            assert_eq!(harmless(&format!("x{end}PASS a")), format!("x{end} PASS a"));
+        }
         assert_eq!(quoted("PASS a\nb\n"), " PASS a\nb\n");
         assert_eq!(quoted(""), "");
     }
