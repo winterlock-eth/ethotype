@@ -5,10 +5,11 @@ import lib.Paid
 import rules.ExactTransferCandidates
 
 /-!
-# WETH9 and exact-transfer: what is proved so far
+# WETH9 and exact-transfer: what `balanceOf` answers, and the `require` of `transfer`
 
-`ExactTransfer Weth9.code` is not proved. The rule has two parts, and this file holds what is
-proved of each.
+`Weth9.exact_transfer : ExactTransfer Weth9.code` is in `weth9/ExactTransfer.lean`. The rule
+has two parts. This file holds the first, and a fact about the second that stands on its
+own.
 
 **`Reads`, proved: `Weth9.reads`.** `balanceOf` answers with the word of the holder in the
 mapping at slot 3. The walk passes 110 instructions in three trees, 35 of them the
@@ -19,7 +20,7 @@ comparisons of the dispatcher:
                then writes the word at the free memory pointer and returns 32 bytes
     entry 14   the getter of the mapping: hashes the holder's key, loads its word
 
-**`Moves`, proved up to the `require`: `Weth9.transfer_requires`.** A successful `transfer`
+**`Moves` up to the `require`: `Weth9.transfer_requires`.** A successful `transfer`
 carries no ether, and the caller's word in the mapping at slot 3 covers the amount. The walk
 passes 127 instructions in four trees, 45 of them the comparisons of the dispatcher:
 
@@ -32,7 +33,7 @@ passes 127 instructions in four trees, 45 of them the comparisons of the dispatc
 The first fact is the candidate `Unpaid` for WETH9. The second is the first half of `Paid`:
 it is why the caller's word can be lowered by the amount as a number.
 
-The steps that a proof of `Moves` adds are in the README.
+`Moves` itself is `Weth9.moves` in `weth9/ExactTransfer.lean`.
 -/
 
 open Jaune Blanc Blanc.Lift

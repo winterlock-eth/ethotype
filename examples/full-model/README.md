@@ -12,9 +12,8 @@ The second rule is `manager-only-entry` for hooks of Uniswap v4. It is stated in
 `wethhook/ManagerOnlyEntry.lean`.
 
 The third rule is `exact-transfer` for ERC-20 tokens. It is stated in
-`rules/ExactTransfer.lean` and checked on four small contracts. It is **not proved** for a
-deployed token. For WETH9 one of its two parts is proved and the other is proved up to the
-first branch: `weth9/ExactTransferFacts.lean`.
+`rules/ExactTransfer.lean` and proved for WETH9:
+`Weth9.exact_transfer : ExactTransfer Weth9.code` in `weth9/ExactTransfer.lean`.
 
 ## What is here
 
@@ -50,13 +49,15 @@ first branch: `weth9/ExactTransferFacts.lean`.
 | `rules/ManagerOnlyEntry.lean` | The rule `ManagerOnlyEntry (code : ByteArray) (manager : Nat) : Prop` and its form for Ethereum mainnet. Imports the model only. |
 | `rules/ManagerOnlyEntryCandidates.lean` | The statements the rule was weighed against, and four ways to give it to a checker. Imports the model only. |
 | `rules/ManagerOnlyEntrySanity.lean` | How the statements relate, and contracts for which the rule fails, holds for every manager, and holds for exactly one. |
-| `rules/ExactTransfer.lean` | The rule `ExactTransfer (code : ByteArray) : Prop`. Imports the model only. Stated, not proved for a deployed token. |
+| `rules/ExactTransfer.lean` | The rule `ExactTransfer (code : ByteArray) : Prop`. Imports the model only. |
 | `rules/ExactTransferCandidates.lean` | The statements the rule was weighed against and how each relates to it. Imports the model only. |
 | `rules/ExactTransferSanity.lean` | Contracts for which the rule fails, holds for lack of successes, and holds: a token of 164 bytes written by hand, with its certificate and its proof. |
-| `lib/Stored.lean` | What SLOAD, SSTORE, STOP and RETURN leave of the world, as two relations that a walk can chain. For any code. |
+| `lib/Stored.lean` | What SLOAD, SSTORE, a log entry, STOP and RETURN leave of the world, as two relations that a walk can chain. For any code. |
 | `lib/Paid.lean` | A debit and a credit in those terms give what `exact-transfer` says about a frame. For any code. |
-| `weth9/ExactTransferFacts.lean` | What is proved of `exact-transfer` for WETH9: what `balanceOf` answers, and the walk of `transfer` up to the `require` on the caller's balance. |
-| `weth9/ExactTransferAudit.lean` | Runs the audit on those two facts and on the checks of the statement. |
+| `lib/Scratch.lean` | The offsets that solc 0.4 computes before it hashes a mapping key, and the address it masks twice, as the constants that Blanc's lemma for such a hash takes. |
+| `weth9/ExactTransferFacts.lean` | The first part of the proof for WETH9: what `balanceOf` answers. Also the walk of `transfer` up to the `require` on the caller's balance, as a theorem of its own. |
+| `weth9/ExactTransfer.lean` | The proof that WETH9 satisfies the rule: what `transfer` writes, tree by tree, and the theorem. |
+| `weth9/ExactTransferAudit.lean` | Runs the audit on the theorem, on the facts about WETH9 and on the checks of the statement. |
 
 ## The model
 
@@ -559,8 +560,6 @@ the model.
 
 ## exact-transfer
 
-**Stated. Not proved for a deployed token.**
-
 "After a successful `transfer`, the caller's balance is lower by exactly the amount, the
 recipient's balance is higher by exactly the amount when it has room for it, and nothing else
 in the world state has changed."
@@ -738,16 +737,64 @@ No theorem in the sanity file shows a successful `transfer` of `tiny`. Lean's ev
 the model on one, outside the kernel: with 100 and 5 in the two words, a transfer of 30
 leaves 70 and 35.
 
-## WETH9 and exact-transfer
+## WETH9 satisfies exact-transfer
 
-**Not proved.** `ExactTransfer Weth9.code` needs `Reads Weth9.code 3` and
-`Moves Weth9.code 3`. The first is proved. The second is proved up to the `require`.
+```lean
+theorem Weth9.exact_transfer : ExactTransfer Weth9.code
+```
 
-| Theorem in `weth9/ExactTransferFacts.lean` | Says |
+`'Weth9.exact_transfer' depends on axioms: [propext, Classical.choice, Quot.sound]`
+
+The slot is 3. The theorem is `⟨3, Weth9.reads, Weth9.moves⟩`:
+
+| Theorem | Says |
 | --- | --- |
 | `Weth9.reads : ExactTransfer.Reads Weth9.code balances` | `balanceOf` answers with the holder's word in the mapping at slot 3. |
-| `Weth9.transfer_requires` | A successful `transfer` carries no ether, and the caller's word covers the amount. |
-| `Weth9.unpaid : ExactTransfer.Unpaid Weth9.code` | The first half of the line above, as the candidate. |
+| `Weth9.moves : ExactTransfer.Moves Weth9.code balances` | A successful `transfer` lowers the caller's word by the amount, raises the recipient's by the amount, and leaves every other part of the world state. |
+
+The proof has a part for any token, in `lib/`, and a part for WETH9.
+
+For any token:
+
+1. `Success.run_of_exec`, as for `manager-only-entry`: a successful execution is a run of
+   the lifted program from its first tree to an end of the frame, with the state at each
+   node. It rests on Blanc's `lift_sound`.
+2. `lib/Stored.lean`. Two relations between machine states. `Kept d d'`: the same accounts,
+   the same transient storage, the same accounts marked for removal. `Stored owner key value
+   d d'`: one word written in the storage of `owner`, and the rest as `Kept` says. SLOAD
+   keeps the world (`kept_afterSload`), a log entry keeps it (`kept_addLog`), RETURN ends a
+   run in the world it is reached in (`halted_return`), and SSTORE stores
+   (`stored_afterSstore`). Each clause of `Untouched` comes from these four. `accounts`
+   rests on Blanc's `afterSstore_getAcct`: SSTORE changes the storage field of one account
+   and no other field of any. `deletions` rests on Blanc's lemmas that SSTORE and SLOAD leave
+   the accounts marked for removal. `transient` is by unfolding what the two do to the
+   state. For a log entry and for RETURN the three hold by computation.
+3. `ExactTransfer.paid_of_stored` in `lib/Paid.lean`. A write of the caller's word minus the
+   amount, which that word covers, and then a write of the recipient's word plus the amount,
+   as read after the first write, give `Paid` and `Untouched`: for two keys and for one.
+4. Blanc's `keccak_scratch`: the hash of 64 bytes of memory that hold a key and a slot is
+   Solidity's key, whatever the memory was. `lib/Scratch.lean` brings the offsets that
+   solc 0.4 computes with ADD, and the address it masks twice, into the form the lemma takes.
+
+For WETH9:
+
+5. `Weth9.reads`, in `weth9/ExactTransferFacts.lean`. The walk of `balanceOf`: the
+   dispatcher, entry 28, the getter of the mapping in entry 14 with its KECCAK256 and SLOAD,
+   and back in entry 28 the RETURN of 32 bytes from the free memory pointer. This is the one
+   place where the memory matters. Blanc's `FpMem` carries what is needed: the word at 0x40
+   is 0x60 through the writes at 0 and 0x20.
+6. `Weth9.entry5`, in `weth9/ExactTransfer.lean`. The tree that writes, for any source,
+   recipient and amount on the stack: KECCAK256, SLOAD, SUB, SSTORE for the source, then
+   KECCAK256, SLOAD, ADD, SSTORE for the recipient, then LOG3. A run that returns has done
+   the two writes in the terms of step 2 and has left `true` on the stack. 98 instructions.
+   `transferFrom` goes through the same tree.
+7. `Weth9.entry11`. The body of `transferFrom` with the caller as the source: the `require`
+   on the caller's word, the branch on `src != msg.sender` that goes to entry 4 with a zero,
+   and entry 4 that goes to entry 5. The two trees that read and lower the allowance are not
+   entered.
+8. `Weth9.entry17`. `transfer` pushes the caller as the source and calls entry 11.
+9. `Weth9.moves`. The dispatcher, entry 30 up to its call of entry 17, and after the return
+   22 nodes that write `true` to memory and RETURN. Then step 3.
 
 A successful `transfer` passes six trees of the certificate:
 
@@ -760,33 +807,47 @@ A successful `transfer` passes six trees of the certificate:
 | 4 | Jumps to entry 5: the allowance is not looked at. | |
 | 5 | Lowers the source's balance, raises the recipient's, logs Transfer. | KECCAK256, SLOAD, SSTORE, KECCAK256, SLOAD, SSTORE, LOG3 |
 
-`Weth9.transfer_requires` walks entries 0, 30, 17 and 11 up to the `require`. In scratch the
-same walk goes on through entries 4 and 5 to the state after the first SSTORE. It needs
-three seconds and 2 GB.
+The proof uses the bound on the calldata length: with fewer than four bytes the dispatcher
+calls the fallback, which is `deposit` and can succeed.
 
-What a proof of `Moves Weth9.code 3` adds:
+`Weth9.transfer_requires` in `weth9/ExactTransferFacts.lean` is the walk up to the `require`
+as a theorem of its own: a successful `transfer` carries no ether, and the caller's word
+covers the amount. `Weth9.unpaid` is the first half: the candidate `Unpaid` holds for WETH9.
 
-1. **Entry 5 as a lemma.** For any source, recipient and amount on the stack: a run of
-   entry 5 that returns has written the source's word minus the amount and then the
-   recipient's word plus the amount, in the terms of `lib/Stored.lean`, and has logged once.
-   About 90 instructions. LOG3 needs one small lemma: a log entry keeps the world. About 120
-   lines.
-2. **Entries 11 and 4 as a lemma.** With the source equal to the caller the two jumps are
-   taken. The walk exists in `transfer_requires`; it has to keep the run instead of ending
-   at the `require`. About 60 lines.
-3. **The two returns.** Entry 17 after its call, entry 30 after its call, and RETURN, which
-   `Storage.halted_return` covers. The memory does not matter here. About 60 lines.
-4. **The theorem.** `ExactTransfer.paid_of_stored` from the two writes. About 30 lines.
+`weth9/ExactTransferAudit.lean` walks everything the theorem depends on: 11,718 constants in
+289 modules, 45 of them in Blanc, 17 in Jaune and 66 in Mathlib. The statement of the rule
+alone reaches 7,291. Of the 11,718, `Weth9.quiet_transfer` reaches 10,827 and
+`Wethhook.manager_only_entry` 11,124. The three theorems together reach 12,660.
 
-`Strict Weth9.code` is false. Lean's evaluator runs the model on the state that breaks it,
-outside the kernel: the caller's word is 1, the recipient's is 2^256 − 1, the amount is 1.
-The frame succeeds and both words are 0. A kernel proof of this needs a successful execution
-built step by step with Blanc's `rx_` lemmas, about 300 steps. On the same state DAI's code
-ends with an error.
+What is not a theorem here. `Strict Weth9.code` is false by a run of the model in Lean's
+evaluator, outside the kernel: the caller's word is 1, the recipient's is 2^256 − 1, the
+amount is 1; the frame succeeds and both words are 0. On the same state DAI's code ends with
+an error, by the same kind of run. A kernel proof that `Strict` fails for WETH9 needs a
+successful execution built step by step with Blanc's `rx_` lemmas, about 300 steps. That a
+`transfer` of WETH9 can succeed at all is not proved either, for the same reason.
 
 ### Another token
 
-DAI is the token to prove `Strict` for: it adds with a check. Its `balanceOf` is at slot 2.
-Its bytes are not lifted yet. A second token reuses the rule, `lib/Stored.lean`,
-`lib/Paid.lean`, `build.py` and the audit as they are, and needs its own certificate and its
-own walk.
+A second token reuses the rule, `lib/Stored.lean`, `lib/Paid.lean`, `lib/Success.lean`,
+`lib/Selector.lean`, `lib/CutRoute.lean`, `build.py` and the audit as they are. It needs:
+
+- its bytes, and a certificate that the kernel accepts: one more entry in `LIFTS` in
+  `build.py`;
+- the walk through its own dispatcher and through `balanceOf` to the RETURN, as in
+  `Weth9.reads`. The memory lemma depends on the compiler: Blanc's `FpMem` is for code that
+  sets the free memory pointer to 0x60 and leaves it there;
+- the walk of `transfer` with one lemma for each tree entered by an internal call, as in
+  `Weth9.entry5`, `entry11` and `entry17`, ending in two `Stored` facts.
+
+DAI is the token to prove `Strict` for. Its bytes are not lifted, and nothing about it is
+proved here. What its bytes show when they are read as instructions:
+
+- `balanceOf` is at slot 2, by a run of the model in Lean's evaluator;
+- it adds with a check. The walk has one more branch, and that branch should give the room
+  that `Strict` asks for;
+- the dispatcher rejects ether first, reads the selector with `PUSH1 0xe0 SHR`, which
+  `Selector.word_shr` covers, and splits with GT, which `lib/CutRoute.lean` covers;
+- it hashes a key as WETH9 does, with offsets computed by ADD and the address masked twice:
+  `lib/Scratch.lean` applies as it is;
+- it sets the free memory pointer to 0x80, so `FpMem` does not apply and the RETURN of
+  `balanceOf` needs its own lemma about the memory.
