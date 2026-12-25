@@ -4,7 +4,7 @@ For this [Ethereum account](../../examples/recovery/account.py), a wallet can ch
 
 ## Run it
 
-From a Linux checkout with [the program built](../../README.md#work-on-ethotype), Python 3.11+, Git, uv, Elan and Foundry’s Anvil, run
+From a Linux checkout with [the program built](../../CONTRIBUTING.md), Python 3.11+, Git, uv, Elan and Foundry’s Anvil, run
 
 ```sh
 ./tools/examples lifecycle --out lifecycle-checked

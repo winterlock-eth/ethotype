@@ -173,7 +173,7 @@ The compact `proof-v2` format requires rebuilding and reannouncing earlier proof
 
 ## Run the whole exchange locally
 
-Use a reviewed checkout on Linux with [the program built](../README.md#work-on-ethotype), Python 3.11+, Kubo (`ipfs`) and Foundry (`forge` and `anvil`). Run `(cd tests/contracts && forge build)` once to cache Solidity 0.8.33 for offline compilation. Tested with Kubo 0.43.1 and Foundry 1.9.0.
+Use a reviewed checkout on Linux with [the program built](../CONTRIBUTING.md), Python 3.11+, Kubo (`ipfs`) and Foundry (`forge` and `anvil`). Run `(cd tests/contracts && forge build)` once to cache Solidity 0.8.33 for offline compilation. Tested with Kubo 0.43.1 and Foundry 1.9.0.
 
 The test starts a fresh Anvil chain and three temporary Kubo nodes with separate identities, homes and blockstores. They connect only over loopback with a fresh private swarm key. No public bootstrap peers or existing IPFS repositories are used.
 

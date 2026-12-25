@@ -1,28 +1,31 @@
 # Ethotype
 
-**Check what a smart contract can do, from its bytecode, with a proof anyone can verify.**
+**Check a rule about a smart contract's bytecode with a published proof, on your own machine.**
 
 Pick a rule, such as "the owner can leave within 48 hours without the vendor". Point Ethotype at a contract. It finds a published proof for that exact bytecode and checks it on your machine with [Lean](https://lean-lang.org/). You don't need to trust the developer, the server that delivered the proof, or an allowlist.
 
 ## Install
 
-You need [Node.js](https://nodejs.org/) 18 or later, on Linux or macOS.
+You need [Node.js](https://nodejs.org/) 18 or later, on Linux or macOS. On Windows, use WSL.
 
 ```sh
 npm install -g ethotype
 ```
 
-The first check also installs the pinned version of Lean, once. That is a download of about 600 MB, and 1.2 GB on disk. [More about installation](https://github.com/winterlock-eth/ethotype/blob/main/docs/install.md)
+The first check also installs the pinned version of Lean, once. That is a download of about 600 MB, and 1.2 GB on disk. [More about installation](docs/install.md)
 
 ## Check a contract
 
 ```sh
 ethotype list winterlock.app
-ethotype show winterlock.app/right-to-exit
-ethotype check winterlock.app/right-to-exit wallet.hex
+ethotype show winterlock.app/safe-implementation
+ethotype check winterlock.app/safe-implementation 0x4f29aA4c299e17176b48c41D67ee97aE673d29bC \
+  --input implementation=0x41675C099F32341bf84BFc5382aF534df5C7461a
 ```
 
-`wallet.hex` holds the runtime bytecode of the contract. For a contract on Ethereum, give its address instead. Set `ETH_RPC_URL` to use your own node or another chain. Add `--json` for scripts.
+The last command asks about one Safe account on Ethereum mainnet: does it run the implementation that you expect? The expected address goes in `--input`, here the released Safe 1.4.1. Ethotype reads the account from the chain, finds the proof and checks it. The answer is PASS while the account points at that implementation. [More about this example](examples/safe/README.md)
+
+For a contract that is not on a chain, give a file with its runtime bytecode as hex in place of the address. Set `ETH_RPC_URL` to use your own node or another chain. Add `--json` for scripts.
 
 | Verdict | Meaning | Exit code |
 |---|---|---|
@@ -49,21 +52,7 @@ Then [write a proof for a real contract](docs/local-proofs.md), [define your own
 
 - [Documentation](docs/README.md) and [worked examples](docs/examples.md)
 - [Proof-carrying contracts](https://github.com/johba37/proof-carrying-contracts), the idea behind this tool
-
-## Work on Ethotype
-
-You need [Rust](https://rustup.rs/) and a C compiler. The tests and tools also use Python 3.11 or later.
-
-```sh
-cargo build --release    # the program, at target/release/ethotype
-tools/test               # unit, Lean and contract tests, in parallel
-tools/test --flows       # also private IPFS and Anvil runs
-tools/npm build          # the program for this machine as npm ships it
-tools/npm pack           # the npm packages, into dist/npm
-tools/npm trial          # install them from there into an empty home and check a contract
-```
-
-`src` holds the program. `lean` holds the checker and its models, which the program contains. Published property IDs depend on `Bytecode.lean` and `ExitModel.lean`, so a changed byte there makes the program refuse to run.
+- [Work on Ethotype](CONTRIBUTING.md): build it and run its tests
 
 ## License
 
