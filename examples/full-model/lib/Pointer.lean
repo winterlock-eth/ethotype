@@ -9,11 +9,12 @@ entry. Where a proof has to say what a RETURN gives back, it has to know that th
 still holds what the start wrote.
 
 `Held p n M` says that the memory `M` has `n` bytes and that its word at 0x40 is `p`. Writes
-of a word below 0x40 and from 0x60 on keep it. Blanc has this for `p = 0x60`, the pointer of
-solc 0.4, as `FpMem`. solc 0.5 and later start with `p = 0x80`. The lemmas here follow
-Blanc's, for any `p`.
+of a word below 0x40 and from 0x60 on keep it. Blanc has this as `FpMem` for `p = 0x60`,
+which the solc 0.4 of WETH9 writes, with the one growing write at 96. The solc 0.5 of DAI
+writes `p = 0x80`. The lemmas here follow Blanc's, for any `p` and for a growing write at any
+multiple of 32.
 
-Nothing here mentions a contract.
+No definition and no statement here mentions a contract.
 -/
 
 open Jaune Blanc Blanc.Lift
