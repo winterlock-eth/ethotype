@@ -17,6 +17,9 @@ The pilot is `quiet-transfer` for WETH9. The rule is stated. Its proof for WETH9
 | `weth9/Check.lean` | Lean's kernel decides `Cert.check Weth9.code cert = true`. Generated. |
 | `weth9/Lifted.lean` | What Blanc's soundness theorems give for these bytes. Written by hand. |
 | `weth9/Audit.lean` | Walks everything the theorems depend on and reports axioms, opaque and unsafe constants. |
+| `rules/QuietTransfer.lean` | The rule `QuietTransfer (code : ByteArray) : Prop`. Imports the model only. |
+| `rules/QuietTransferCandidates.lean` | The statements the rule was weighed against. Imports the model only. |
+| `rules/QuietTransferSanity.lean` | How the statements relate, and a contract for which the rule holds and one for which it fails. |
 
 ## The model
 
@@ -32,6 +35,10 @@ to 4.36. It sets the toolchain and a Mathlib pin in the `owner-evm` Lake project
 proofs, eleven in Jaune and four in Blanc, it renames the case of `Nat.strong_induction_on`
 from `h` to `ind`. No definition and no statement changes. The last part of the patch touches
 two files of `experiments/evm-lift` and is not needed here.
+
+The model build holds the modules that an earlier experiment needed: 74 of the 226 files in
+`Blanc/Lift`. `Blanc.Lift.SelectorRoute`, `Blanc.Lift.ReachDispatch` and
+`Blanc.Lift.InvWalkDispatch` are not built. `Blanc.Lift.BalSilent` is not built either.
 
 `build.py` expects the built model in `~/.cache/ethotype-full-model/owner-evm`: a Lake project
 whose `.lake/packages` hold Blanc, Jaune and Mathlib with their `.olean` files. Set
@@ -55,8 +62,11 @@ To compile one file by hand, with `M` the model folder and `O` an output folder:
 ```sh
 export LEAN_PATH=$O:$(ls -d $M/.lake/packages/*/.lake/build/lib/lean | tr '\n' ':')$M/.lake/build/lib/lean
 export ELAN_TOOLCHAIN=leanprover/lean4:v4.36.0
-mkdir -p $O/weth9
-for m in Code Cert Check Lifted Audit; do lean -j1 -o $O/weth9/$m.olean weth9/$m.lean; done
+mkdir -p $O/weth9 $O/rules
+for m in weth9/Code weth9/Cert weth9/Check weth9/Lifted weth9/Audit \
+    rules/QuietTransfer rules/QuietTransferCandidates rules/QuietTransferSanity; do
+  lean -j1 -o $O/$m.olean $m.lean
+done
 ```
 
 To replay the compiled modules through the kernel once more, without the elaborator:
@@ -94,5 +104,71 @@ The lifter reports 33 entries, 1,736 nodes, 4 loops and one external call, in `w
 - `Weth9.lifted_prefix`: for an execution with any outcome, every node on the frame's own chain
   is reached by steps of the lifted program (`Blanc.Lift.reach_of_parentPrefix_noStateGas`).
 
+Measured on a shared machine with `LEAN_NUM_THREADS=4` and `lean -j1`: the kernel check in
+`weth9/Check.lean` takes 25 to 55 seconds and 2.3 GB. A build of the whole folder from nothing
+takes 50 seconds and 2.5 GB.
+
 The bytes in `weth9/weth9.hex` were copied from another working folder. They were not compared
 with the chain here. Their SHA-256 is in the command above.
+
+## quiet-transfer
+
+"`transfer` and `transferFrom` execute no call to another contract."
+
+```lean
+def QuietTransfer (code : ByteArray) : Prop :=
+  ∀ (msg : Msg) (out : Execution) (run : Exec 0 (initSevm msg) (initDevm msg) out),
+    msg.code = code → Covered msg.benv.stat.fork →
+    msg.data.length < 2 ^ 256 → Selected msg.data →
+    ∀ n ∈ Exec.rawNodes run, ¬ Calls n
+```
+
+Take any message that runs `code` and whose calldata begins with `a9059cbb` or `23b872dd`.
+Take any execution of the frame that the machine starts for it: one that returns, one that
+reverts, one that runs out of gas. No instruction of that execution starts a message.
+Caller, value, gas, depth, the static flag, the account the code runs for, the world state and
+the block are arbitrary.
+
+`Calls n` holds when `Evm.step` at the point `n` answers `.spawn`. That is a CALL, CALLCODE,
+DELEGATECALL, STATICCALL, CREATE or CREATE2 that has passed its own checks.
+
+What the rule counts as a call:
+
+- a call to a precompiled contract;
+- a call of the contract to itself;
+- a call to an account without code, with or without value;
+- a creation.
+
+What it does not count:
+
+- CALL or CREATE that fails its own checks and pushes zero: the depth is used up, the balance
+  is too small, the nonce is at its limit, or the new address is taken. No message starts;
+- SELFDESTRUCT. It moves ether and runs no code.
+
+What the rule does not say:
+
+- nothing about the other functions of the contract, and nothing about what `transfer` does;
+- nothing about forks before Prague or about Amsterdam;
+- nothing about a state. It speaks about the bytes with any storage. A token with a transfer
+  hook that is switched off in its storage fails the rule. A proxy fails it, because a proxy
+  calls its implementation. The bytes of the implementation can satisfy it;
+- nothing about calldata of 2^256 bytes or more. No such calldata exists.
+
+`rules/QuietTransferCandidates.lean` holds four more statements, and
+`rules/QuietTransferSanity.lean` proves how they relate to the rule:
+
+| Statement | Relation | Difference |
+| --- | --- | --- |
+| `ByShape` | equivalent (`byShape_iff`) | Reads off the constructors of `Exec`. |
+| `NoForeignCode` | weaker (`noForeignCode_of_quiet`) | Allows calls that a precompiled contract answers. |
+| `OnSuccess` | weaker (`onSuccess_of_quiet`) | Covers only executions that end without an error. |
+| `FromFreshState` | stronger (`quiet_of_fresh`) | Starts from any state with an empty stack and no memory. |
+
+The same file proves that the rule is neither empty nor trivial:
+
+- `entry_exists`: for any code there is a message that meets every hypothesis, and its frame
+  has an execution;
+- `quiet_child`: the rule applies to every frame that the machine enters at a call site;
+- `still_quiet`: the rule holds for the contract `00`, a lone STOP;
+- `loud_not_quiet`: the rule fails for `6000 6000 6000 6000 6000 6000 6000 f1 00`, seven
+  pushes of zero and a CALL.
