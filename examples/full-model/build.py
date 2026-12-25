@@ -68,16 +68,25 @@ LIFTS = {
         "weth9", "Weth9", "5566bf50796faf93c9b6f6adacd3b32c70bfe16b48ffc59db6cd144cbdc89739"),
     "wethhook": lift_spec(
         "wethhook", "Wethhook", "91c081a7c4a440e2cfaf44e4d515b6620d21376de3f726dd3dd9080e2c77ae72"),
+    "dai": lift_spec(
+        "dai", "Dai", "5ce810033426a017721777f241665c27bdd4663ca8a1c27558b4b372a1731f4e"),
 }
+
+
+# Lean's default recursion depth carries a literal of 6,257 bytes and not one of 6,400. A longer
+# literal gets a depth of its own. 100000 carried 24,576 bytes, the most a contract can have.
+PLAIN_LITERAL = 6257
+LITERAL_DEPTH = 100000
 
 
 def code_module(namespace, digest, data):
     """The bytes as a Lean literal, 16 to a line. The module imports nothing."""
     rows = [", ".join(f"0x{byte:02x}" for byte in data[i:i + 16]) for i in range(0, len(data), 16)]
+    depth = [f"set_option maxRecDepth {LITERAL_DEPTH} in"] if len(data) > PLAIN_LITERAL else []
     return "\n".join([
         "/-! GENERATED from the hex file beside it by examples/full-model/build.py --lift. Do not edit. -/",
         "", f"namespace {namespace}", "",
-        f"-- {len(data)} bytes, SHA-256 {digest}",
+        f"-- {len(data)} bytes, SHA-256 {digest}", *depth,
         "def code : ByteArray := ⟨#[", ",\n".join("  " + row for row in rows), "]⟩", "",
         f"end {namespace}", ""])
 
