@@ -72,8 +72,15 @@ done
 To replay the compiled modules through the kernel once more, without the elaborator:
 
 ```sh
-leanchecker -v weth9.Code weth9.Cert weth9.Check weth9.Lifted
+for m in weth9.Code weth9.Cert weth9.Check weth9.Lifted \
+    rules.QuietTransfer rules.QuietTransferCandidates rules.QuietTransferSanity; do
+  leanchecker -v $m
+done
 ```
+
+Give `leanchecker` one module per call. With several modules in one call it replays them as
+parallel tasks in one process, and that crashed here with a segmentation fault before any
+module was replayed.
 
 ## The certificate for WETH9
 
