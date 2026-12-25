@@ -18,6 +18,7 @@ Like the rule, it uses the definitions of the model and nothing else.
 | `WhenAccepted` | follows from it | Speaks only about frames that do not answer `false`. |
 | `Sketch` | follows from `Strict` if Keccak-256 never maps two addresses to one key | The first sketch: it tells cases apart by addresses, not by keys. |
 | `Unpaid` | independent | A successful `transfer` carries no ether. |
+| `At` | the rule is "`At` for some slot" | The slot is an input of the rule. |
 
 `seen_sender` and `seen_receiver` say what the rule means for somebody who calls `balanceOf`
 before and after.
@@ -236,6 +237,25 @@ that the frame moves no ether, and the ether of the message has moved before the
 starts. Neither statement follows from the other. -/
 def Unpaid (code : ByteArray) : Prop :=
   ∀ msg post, Sent code msg post → msg.value = 0
+
+/-! ## 8. The slot as an input -/
+
+/-- **At.** The rule with the slot as an input, a number. A proof for a token shows `At` for
+its slot, and that is more than the rule: it names the mapping. But a checker cannot be given
+`At` as "holds exactly for this slot". For another slot `At` is false only if Keccak-256
+gives some address two different keys under the two slots, and for a slot that is not known
+that is a fact about Keccak-256 that has no proof. So the rule keeps the slot inside. -/
+def At (code : ByteArray) (base : Nat) : Prop := Reads code base.toB256 ∧ Moves code base.toB256
+
+theorem rule_iff_at {code : ByteArray} : ExactTransfer code ↔ ∃ base : Nat, At code base := by
+  constructor
+  · intro ⟨base, reads, moves⟩
+    refine ⟨base.toNat, ?_⟩
+    unfold At
+    rw [toB256_toNat]
+    exact ⟨reads, moves⟩
+  · intro ⟨base, reads, moves⟩
+    exact ⟨base.toB256, reads, moves⟩
 
 /-! ## What a reader of `balanceOf` sees -/
 

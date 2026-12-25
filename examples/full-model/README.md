@@ -714,6 +714,12 @@ The candidates, in `rules/ExactTransferCandidates.lean`:
 | `WhenAccepted` | follows from it (`whenAccepted_of_rule`) | Only frames that do not answer `false`. |
 | `Sketch` | follows from `Strict` if no two addresses have one key (`sketch_of_strictly`) | The first sketch. It says nothing about a transfer to oneself, other storage or ether. |
 | `Unpaid` | independent | A successful `transfer` carries no ether. |
+| `At` | the rule is "`At` for some slot" (`rule_iff_at`) | The slot is an input, a number. |
+
+A proof for a token shows `At` for its slot. A checker cannot be given `At` as "holds exactly
+for this slot": for another slot `At` is false only if some address has two different keys
+under the two slots, and for a slot that is not known that is a fact about Keccak-256
+without a proof. So the rule keeps the slot inside, and a checker proves it outright.
 
 The checks, in `rules/ExactTransferSanity.lean`:
 
