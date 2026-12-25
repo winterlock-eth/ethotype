@@ -100,7 +100,9 @@ fn graph(codes: &[Vec<u8>], rows: &[Vec<U256>], claims: &[Claim], ask: Ask) -> R
     let (mut rules, mut known, mut graph) = (BTreeMap::new(), BTreeMap::new(), String::new());
     for (i, Claim { positions, rule, proof }) in claims.iter().enumerate() {
         let (paths, scalars) = inputs::split(&inputs::names(rule)?);
+        // A linked proof hands contracts on as Demo.Code, so no rule about plain bytes is part of one.
         if models::select(rule)? != models::bytecode()
+            || inputs::plain_bytes(rule)
             || positions.len() != 1 + paths.len()
             || positions.iter().enumerate().any(|(at, j)| *j >= codes.len() || positions[..at].contains(j))
             || !scalars.is_empty() && i + 1 != claims.len()
@@ -300,6 +302,23 @@ mod tests {
         }
         let mut ask = |_: Question| Err(Error::new(Kind::Timeout, ""));
         assert!(replay(&id(RULE), &codes(), &rows, &[fact(), link()], &mut ask).is_err());
+    }
+
+    #[test]
+    fn plain_bytes_are_no_part_of_a_linked_proof() {
+        let leaf = "predicate-v2\n";
+        let fact = claim(&[1], leaf, &format!("{}\n", header(CHILD, "PASS")));
+        let link = claim(&[0, 1], RULE, &format!("{} 0 1:{}\n", header(CODE, "LINK"), id(leaf)));
+        assert!(replay(&id(RULE), &codes(), &[row(&[42, 42])], &[fact, link], &mut never).is_err());
+        // On its own, such a rule is asked like any other.
+        let rule = "predicate-v2 storage:0\n";
+        let single = claim(&[0], rule, "proof");
+        let mut ask = |question: Question| {
+            assert!(matches!(question, Question::Proof { action: "verify", code: CODE, .. }), "{question:?}");
+            Ok("FAIL".into())
+        };
+        let found = replay(&id(rule), &[CODE.to_vec()], &[row(&[7])], std::slice::from_ref(&single), &mut ask);
+        assert_eq!(found, Ok(vec![Verdict::Fail]));
     }
 
     #[test]

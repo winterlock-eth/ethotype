@@ -197,11 +197,19 @@ fn premises(shop: &Workshop, rule: &Rule, components: &[(usize, Rule)]) -> Resul
 
 /// The module that a proof imports. It holds the rule and the exact runtime. The author's model takes the place of
 /// ExitModel, like in the verifier.
-fn target(model: &str, declarations: &str, arguments: usize) -> String {
+fn target(model: &str, declarations: &str, arguments: usize, bytes: bool) -> String {
     let import = if model.is_empty() { "ExitModel" } else { model };
+    // Plain bytes are one list with a term for each byte. Lean reads it to the depth that the verifier allows, and
+    // does not compile it into a program, which no proof needs.
+    let runtime = if bytes {
+        "set_option maxRecDepth 8192 in\nnoncomputable def runtime : ByteArray := runtimeBytes%"
+    } else {
+        "def runtime : Demo.Code := runtimeCode%"
+    };
     format!(
         "import Predicate\nimport Bytecode\nimport {import}\nnamespace Target\n\
-         def runtime : Demo.Code := runtimeCode%\n{declarations}def property : Demo.Code → {}Prop := predicate% {model}\nend Target\n",
+         {runtime}\n{declarations}def property : {} → {}Prop := predicate% {model}\nend Target\n",
+        if bytes { "ByteArray" } else { "Demo.Code" },
         "Nat → ".repeat(arguments)
     )
 }
@@ -232,9 +240,11 @@ pub fn proof(
     let (paths, scalars) = inputs::split(&inputs::names(rule)?);
     need!(paths.is_empty() || !components.is_empty(), "code:SLOT rules require --using INDEX:PROPERTY ...");
     let linked = !components.is_empty();
+    let bytes = inputs::plain_bytes(rule);
+    need!(!(bytes && linked), "A rule about plain bytes cannot use premises yet");
     let (refs, declarations) = if linked { premises(&shop, rule, components)? } else { Default::default() };
     let arguments = 2 * paths.len() + scalars.len();
-    sources.push(shop.write("Target.lean", target(name, &declarations, arguments).as_bytes())?);
+    sources.push(shop.write("Target.lean", target(name, &declarations, arguments, bytes).as_bytes())?);
     sources.push(shop.copy(source, "Proof.lean")?);
     shop.compile(source, &sources)?;
     let result = shop.path("evidence.pcc");
@@ -272,15 +282,21 @@ mod tests {
     #[test]
     fn generated_module() {
         assert_eq!(
-            target("", "", 0),
+            target("", "", 0, false),
             "import Predicate\nimport Bytecode\nimport ExitModel\nnamespace Target\n\
              def runtime : Demo.Code := runtimeCode%\ndef property : Demo.Code → Prop := predicate% \nend Target\n"
         );
         assert_eq!(
-            target("Own", "def p0 : Demo.Code → Prop := premise% 0\n", 2),
+            target("Own", "def p0 : Demo.Code → Prop := premise% 0\n", 2, false),
             "import Predicate\nimport Bytecode\nimport Own\nnamespace Target\n\
              def runtime : Demo.Code := runtimeCode%\ndef p0 : Demo.Code → Prop := premise% 0\n\
              def property : Demo.Code → Nat → Nat → Prop := predicate% Own\nend Target\n"
+        );
+        assert_eq!(
+            target("Own", "", 1, true),
+            "import Predicate\nimport Bytecode\nimport Own\nnamespace Target\n\
+             set_option maxRecDepth 8192 in\nnoncomputable def runtime : ByteArray := runtimeBytes%\n\
+             def property : ByteArray → Nat → Prop := predicate% Own\nend Target\n"
         );
     }
 
@@ -302,5 +318,8 @@ mod tests {
         }
         let exit = Rule::plain("predicate-v1 code:1\nc Exit.State\n");
         assert!(premises(&shop, &exit, &[(1, Rule::plain("predicate-v1\n"))]).is_err());
+        // A premise is about a Demo.Code, so a rule about plain bytes is none.
+        let refused = premises(&shop, &rule, &[(1, Rule::plain("predicate-v2\n"))]).unwrap_err();
+        assert_eq!(refused.text, "A rule about plain bytes cannot be a premise yet");
     }
 }

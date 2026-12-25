@@ -9,46 +9,84 @@ namespace PCC
 -- separately so that leading zero bytes are part of the checked target.
 def maxRuntimeBytes := 24576
 
--- The two fields of Demo.Code. The checker builds every term of the model by name and uses none of its
--- types, so it compiles without a model.
+-- The two fields of Demo.Code, and the same bytes one by one. The checker builds every term of the model by
+-- name and uses none of its types, so it compiles without a model.
 structure Runtime where
   size : Nat
   bytes : Nat
+  data : ByteArray
 
-def readRuntime (path : String) : IO Runtime := do
+-- Only a rule that takes plain bytes can be about a contract without any.
+def readRuntime (path : String) (empty := false) : IO Runtime := do
   let limit := 2 * maxRuntimeBytes + 4  -- optional 0x and CRLF
   let data ← IO.FS.withFile path .read fun handle => handle.read (limit + 1).toUSize
   if data.size > limit then throw <| IO.userError "runtime file too large"
   let some text := String.fromUTF8? data | throw <| IO.userError "invalid UTF-8 runtime"
   let hex := (text.trimAscii.dropPrefix "0x").toString
   let n := hex.utf8ByteSize
-  unless n > 0 && n ≤ 2 * maxRuntimeBytes && n % 2 == 0 do
-    throw <| IO.userError "expected 1–24576 bytes of runtime hex"
+  unless (n > 0 || empty) && n ≤ 2 * maxRuntimeBytes && n % 2 == 0 do
+    throw <| IO.userError s!"expected {if empty then 0 else 1}–24576 bytes of runtime hex"
   let mut value := 0
+  let mut bytes := ByteArray.empty
+  let mut high := none
   for c in hex do
     unless c.isHexDigit do throw <| IO.userError "invalid runtime hex"
     let digit := if c.isDigit then c.toNat - 48 else c.toLower.toNat - 87
     value := value * 16 + digit
-  return ⟨n / 2, value⟩
+    match high with
+    | none => high := some digit
+    | some first =>
+      bytes := bytes.push (first * 16 + digit).toUInt8
+      high := none
+  return ⟨n / 2, value, bytes⟩
 
 -- The generated Target module and independent verifier use the same decoder.
 elab "runtimeCode%" : term => do
   let code ← readRuntime "runtime.hex"
   return mkApp2 (mkConst `Demo.Code.mk) (mkNatLit code.size) (mkNatLit code.bytes)
 
-def predicateType (count : Nat) :=
-  mkForall .anonymous .default (mkConst `Demo.Code) (bindInputs count (mkSort .zero))
+/- A predicate-v2 rule takes the contract as Lean's own ByteArray. The checker gives it this closed term, the
+   one that Lean itself writes for such bytes (`toExpr`):
+
+     ByteArray.mk (@List.toArray UInt8 [b₀, b₁, …])   with   bᵢ = @OfNat.ofNat UInt8 n (@UInt8.instOfNat n)
+
+   The list is made of List.cons and List.nil, and n is the byte as a literal. Every byte is there, leading
+   zeros too, and the contract without bytes is ByteArray.mk (@List.toArray UInt8 []). -/
+def bytesTerm (code : Runtime) : Expr := Id.run do
+  let uint8 := mkConst ``UInt8
+  let byte := (Array.range 256).map fun n =>
+    mkApp3 (mkConst ``OfNat.ofNat [.zero]) uint8 (mkRawNatLit n) (mkApp (mkConst ``UInt8.instOfNat) (mkRawNatLit n))
+  let mut list := mkApp (mkConst ``List.nil [.zero]) uint8
+  for i in [:code.data.size] do
+    list := mkApp3 (mkConst ``List.cons [.zero]) uint8 byte[code.data[code.data.size - 1 - i]!.toNat]! list
+  return mkApp (mkConst ``ByteArray.mk) (mkApp2 (mkConst ``List.toArray [.zero]) uint8 list)
+
+/-- What that term names. Definitions that arrive as data must declare all of it, like everything that a
+    rule uses. -/
+def bytesNames : List Name :=
+  [``ByteArray, ``ByteArray.mk, ``List.toArray, ``List.cons, ``List.nil, ``UInt8, ``OfNat.ofNat, ``UInt8.instOfNat]
+
+-- The same term for the generated Target module of a rule about bytes.
+elab "runtimeBytes%" : term => do
+  return bytesTerm (← readRuntime "runtime.hex" (empty := true))
+
+def predicateType (count : Nat) (bytes := false) :=
+  mkForall .anonymous .default (mkConst (if bytes then ``ByteArray else `Demo.Code)) (bindInputs count (mkSort .zero))
 
 -- A linked implementation occupies one source but contributes two arguments.
 -- Its size and bytes are supplied by the kernel instantiation, never by a user.
 structure Inputs where
   codes : Nat
   count : Nat  -- remaining uint256 arguments
+  -- predicate-v2: the contract is a ByteArray, and no input is the code of another contract.
+  bytes : Bool := false
 
 def Inputs.arity (inputs : Inputs) : Nat := inputs.count + 2 * inputs.codes
 
 def inputShape (header : String) : IO Inputs := do
-  let "predicate-v1" :: names := header.splitOn " " | throw <| IO.userError "invalid predicate header"
+  let version :: names := header.splitOn " " | throw <| IO.userError "invalid predicate header"
+  unless version == "predicate-v1" || version == "predicate-v2" do throw <| IO.userError "invalid predicate header"
+  let bytes := version == "predicate-v2"
   let codes := names.takeWhile (·.startsWith "code:")
   let scalars := names.drop codes.length
   unless names.length ≤ 8 &&
@@ -60,7 +98,8 @@ def inputShape (header : String) : IO Inputs := do
     for slot in slots do
       unless slot.utf8ByteSize ≤ 78 && (nat slot).any (· < 2^256) do
         throw <| IO.userError "invalid code slot"
-  return ⟨codes.length, scalars.length⟩
+  if bytes && !codes.isEmpty then throw <| IO.userError "A predicate-v2 rule cannot take code:SLOT inputs yet"
+  return ⟨codes.length, scalars.length, bytes⟩
 
 -- All indexes are canonical decimals. A premise names its own runtime first,
 -- followed by its code inputs, all relative to the parent theorem.
@@ -121,15 +160,22 @@ def readPredicate (env : Kernel.Environment) (path : String) : IO (Expr × Input
   let inputs ← inputShape header
   let some body := (decode rows).bind (·.back?) | throw <| IO.userError "invalid predicate table"
   let decl := Declaration.defnDecl {
-    name := `_pcc.predicate, levelParams := [], type := predicateType inputs.arity,
+    name := `_pcc.predicate, levelParams := [], type := predicateType inputs.arity inputs.bytes,
     value := body, hints := .abbrev, safety := .safe }
   let .ok checked := env.addDeclCore 5000000 8192 decl none
     | throw <| IO.userError "kernel rejected predicate"
   discard <| (audit checked `_pcc.predicate).run {}
   return (body, inputs)
 
-def readPremise (env : Kernel.Environment) (path : String) : IO (Expr × Inputs) := do
+-- A linked proof hands contracts on as Demo.Code. So a rule about plain bytes has no such proof and is no
+-- premise of one.
+def readLinked (env : Kernel.Environment) (path : String) : IO (Expr × Inputs) := do
   let (rule, inputs) ← readPredicate env path
+  if inputs.bytes then throw <| IO.userError "A predicate-v2 rule cannot have or be part of a linked proof yet"
+  return (rule, inputs)
+
+def readPremise (env : Kernel.Environment) (path : String) : IO (Expr × Inputs) := do
+  let (rule, inputs) ← readLinked env path
   unless inputs.count == 0 do throw <| IO.userError "premises cannot have scalar inputs"
   return (rule, inputs)
 

@@ -25,6 +25,7 @@ pub fn header(code: &[u8], kind: &str) -> String {
 /// Resolve the premise's relative paths within the parent's declared subjects.
 pub fn bind(paths: &[String], index: usize, term: &Rule) -> Result<Vec<usize>> {
     let (child, scalars) = inputs::split(&inputs::names(term)?);
+    need!(!inputs::plain_bytes(term), "A rule about plain bytes cannot be a premise yet");
     need!(
         scalars.is_empty() && models::select(term)? == models::bytecode(),
         "Premises must be Bytecode properties without scalar inputs"

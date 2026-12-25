@@ -3,7 +3,7 @@ use super::{
     Limit, Log,
     check::{self, Question},
     export::{self, Own},
-    runtime::read_runtime,
+    runtime::{read_bytes, read_runtime},
 };
 use crate::{
     composition, display,
@@ -45,6 +45,11 @@ fn rule(path: &str) -> Result<Rule> {
     Ok(Rule::plain(read(path, models::MAX_EXPR)?))
 }
 
+/// The contract that a rule is asked about. Only a rule about plain bytes can be asked about one without bytes.
+fn runtime(rule: &Rule, path: &str) -> Result<Vec<u8>> {
+    if crate::inputs::plain_bytes(rule) { read_bytes(Path::new(path)) } else { read_runtime(Path::new(path)) }
+}
+
 /// Take --model and its values from the front. The verifier runs in another folder, so the paths become absolute.
 /// --large is the same for the definitions of a model in several parts, which leave out Init and Std.
 fn model<const N: usize>(args: &[String]) -> Result<(Option<Paths<N>>, &[String])> {
@@ -80,7 +85,8 @@ fn check(args: &[String]) -> Result<i32> {
         [action @ ("verify" | "validate" | "prepare"), path, code, proof, ..]
             if args.len() == 4 || action == "verify" && args.len() <= 12 =>
         {
-            let (rule, code) = (rule(path)?, read_runtime(Path::new(code))?);
+            let rule = rule(path)?;
+            let code = runtime(&rule, code)?;
             let proof = read(proof, composition::MAX_PROOF)?;
             ask(Question::Proof { action, rule: &rule, code: &code, proof: &proof, values: &args[4..] })?
         }
@@ -133,8 +139,9 @@ fn export(args: &[String]) -> Result<i32> {
         }
         [path, code, source, output] if !path.starts_with("--") => {
             fresh(output)?;
-            let code = read_runtime(Path::new(code))?;
-            let (table, answer) = export::proof(&rule(path)?, &code, Path::new(source), &[], own, log, limit)?;
+            let rule = rule(path)?;
+            let code = runtime(&rule, code)?;
+            let (table, answer) = export::proof(&rule, &code, Path::new(source), &[], own, log, limit)?;
             (output, table, Some(answer), false)
         }
         _ => return Err(invalid!("{EXPORT}")),

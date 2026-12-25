@@ -40,18 +40,20 @@ def defined (env : Environment) (model : Name) : IO (List ConstantInfo) := do
   if own.isEmpty then throw <| IO.userError s!"{model}.lean defines nothing"
   return own
 
-partial def pack (base producer : Environment) (runtime : Option Nat) (e : Expr) : Pack Nat := do
+/-- `runtime` is the contract of a proof: the number that holds its bytes, or the ByteArray of a rule about
+    plain bytes. A table names it with the row `r` and does not spell it out. -/
+partial def pack (base producer : Environment) (runtime : Option Expr) (e : Expr) : Pack Nat := do
   if let some i := (← get).ids[e]? then return i
   let sub := pack base producer runtime
   let row ← match e with
-    | .app f x => pure s!"a {← sub f} {← sub x}"
+    | .app f x => if runtime == some e then pure "r" else pure s!"a {← sub f} {← sub x}"
     | .lam _ t b _ => pure s!"l {← sub t} {← sub b}"
     | .forallE _ t b _ => pure s!"p {← sub t} {← sub b}"
     | .letE _ t v b _ => pure s!"d {← sub t} {← sub v} {← sub b}"
     | .bvar i => pure s!"b {i}"
     | .lit (.natVal n) =>
       -- Keep small constants literal even if they coincide with the runtime.
-      if n > 255 && runtime == some n then pure "r" else pure s!"n {n}"
+      if n > 255 && runtime == some e then pure "r" else pure s!"n {n}"
     | .proj n i x =>
       unless ← shared base producer n do throw <| IO.userError s!"missing {n}"
       pure s!"j {n.toString false} {i} {← sub x}"

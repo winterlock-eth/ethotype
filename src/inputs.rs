@@ -3,10 +3,19 @@ use crate::{content, error::Result, invalid, need, uint::U256};
 use std::collections::BTreeMap;
 
 pub const MAX_INPUTS: usize = 8;
-const MAX_HEADER: usize = "predicate-v1".len() + MAX_INPUTS * (6 + 79 * MAX_INPUTS);
+/// The first argument of such a rule is the contract as Demo.Code.
+const CODE: &str = "predicate-v1";
+/// The first argument of such a rule is the contract as plain bytes, Lean's ByteArray.
+const BYTES: &str = "predicate-v2";
+const MAX_HEADER: usize = CODE.len() + MAX_INPUTS * (6 + 79 * MAX_INPUTS);
 
-/// Encode the first line without a newline. Order determines argument order.
+/// Encode the first line without a newline. Order determines argument order. Lean writes the other first word if
+/// the rule that it compiles takes plain bytes.
 pub fn header(names: &[String]) -> Result<Vec<u8>> {
+    line(CODE, names)
+}
+
+fn line(version: &str, names: &[String]) -> Result<Vec<u8>> {
     need!(names.len() <= MAX_INPUTS, "Expected a list of at most eight input sources");
     for (index, name) in names.iter().enumerate() {
         if let Some(path) = name.strip_prefix("code:") {
@@ -27,7 +36,7 @@ pub fn header(names: &[String]) -> Result<Vec<u8>> {
         }
         need!(!names[..index].contains(name), "Duplicate input source");
     }
-    let mut line = b"predicate-v1".to_vec();
+    let mut line = version.as_bytes().to_vec();
     for name in names {
         line.push(b' ');
         line.extend(name.as_bytes());
@@ -43,9 +52,21 @@ pub fn names(table: &[u8]) -> Result<Vec<String>> {
         .position(|&c| c == b'\n')
         .ok_or_else(|| invalid!("Missing or oversized predicate header"))?;
     let line = std::str::from_utf8(&table[..end]).map_err(|_| invalid!("Invalid predicate header"))?;
-    let sources: Vec<String> = line.split(' ').skip(1).map(String::from).collect();
-    need!(header(&sources)? == line.as_bytes(), "Invalid predicate header");
+    let mut words = line.split(' ');
+    let version = words.next().filter(|word| [CODE, BYTES].contains(word));
+    let version = version.ok_or_else(|| invalid!("Invalid predicate header"))?;
+    let sources: Vec<String> = words.map(String::from).collect();
+    need!(self::line(version, &sources)? == line.as_bytes(), "Invalid predicate header");
+    need!(
+        version == CODE || !sources.iter().any(|name| name.starts_with("code:")),
+        "A rule about plain bytes cannot take code:SLOT inputs yet"
+    );
     Ok(sources)
+}
+
+/// Whether a rule takes the contract as plain bytes. Only for a table that `names` accepts.
+pub fn plain_bytes(table: &[u8]) -> bool {
+    table.starts_with(BYTES.as_bytes())
 }
 
 /// Code paths form a prefix. Each expands to two Nat arguments. Returns the paths without code: and the scalars.
@@ -121,11 +142,28 @@ mod tests {
         ] {
             assert!(header(&list(bad)).is_err(), "{bad}");
         }
-        for bad in ["predicate-v1", "predicate-v2\n", "predicate-v1 \n", "predicate-v1  address\n", "x\n", "\n"] {
+        for bad in ["predicate-v1", "predicate-v3\n", "predicate-v1 \n", "predicate-v1  address\n", "x\n", "\n"] {
             assert!(names(bad.as_bytes()).is_err(), "{bad:?}");
         }
         let (paths, scalars) = split(&list("code:0 code:0/1 address"));
         assert_eq!((paths, scalars), (list("0 0/1"), list("address")));
+    }
+
+    #[test]
+    fn plain_bytes_take_no_other_code() {
+        for (table, sources) in [
+            ("predicate-v2\n", ""),
+            ("predicate-v2 storage:7 wallet:owner address\n", "storage:7 wallet:owner address"),
+        ] {
+            assert_eq!(names(table.as_bytes()).unwrap(), list(sources));
+            assert!(plain_bytes(table.as_bytes()));
+        }
+        assert!(!plain_bytes(b"predicate-v1 address\n"));
+        let refused = names(b"predicate-v2 code:0 address\n").unwrap_err();
+        assert_eq!(refused.text, "A rule about plain bytes cannot take code:SLOT inputs yet");
+        for bad in ["predicate-v2", "predicate-v2 \n", "predicate-v2 storage:01\n", "predicate-v2 address address\n"] {
+            assert!(names(bad.as_bytes()).is_err(), "{bad:?}");
+        }
     }
 
     #[test]

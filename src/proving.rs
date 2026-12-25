@@ -66,7 +66,9 @@ fn compile(
     Ok((code, models::deflate(&raw, 6)))
 }
 
-fn starter(scalars: &[String], holds: bool) -> String {
+/// bytes: the rule takes plain bytes. Then the runtime is a list with a term for each byte, which the first proof
+/// leaves folded, so that only the kernel walks through it.
+fn starter(scalars: &[String], holds: bool, bytes: bool) -> String {
     if scalars.is_empty() {
         return format!(
             "import Target
@@ -75,10 +77,11 @@ fn starter(scalars: &[String], holds: bool) -> String {
 -- To prove that the rule does not hold, put ¬ before Target.property.
 -- As long as you leave this file as it is, ethotype prove tries both.
 theorem certificate : {}Target.property Target.runtime := by
-  unfold Target.property Target.runtime
+  unfold Target.property{}
   decide +kernel
 ",
-            if holds { "" } else { "¬ " }
+            if holds { "" } else { "¬ " },
+            if bytes { "" } else { " Target.runtime" }
         );
     }
     let args = (0..scalars.len()).map(|i| format!("x{i}")).collect::<Vec<_>>().join(" ");
@@ -230,7 +233,8 @@ impl Request<'_> {
     }
 
     fn compile(&self, label: &str, scalars: &[String], prover: Prover) -> Result<(Vec<u8>, Vec<u8>)> {
-        let first = starter(scalars, true);
+        let bytes = inputs::plain_bytes(self.rule);
+        let first = starter(scalars, true, bytes);
         let (source, untouched) = match self.source {
             Some(source) => (source.to_path_buf(), false),
             None => {
@@ -262,7 +266,7 @@ impl Request<'_> {
             // As long as nobody has changed the first proof, try the opposite claim too.
             let work = TempDir::new()?;
             let opposite = work.path().join(source.file_name().unwrap_or_default());
-            sys::create_new(&opposite, starter(scalars, false).as_bytes())?;
+            sys::create_new(&opposite, starter(scalars, false, bytes).as_bytes())?;
             run(&opposite).map_err(|other| if other.kind == Kind::Invalid { failed } else { other })
         })
     }
@@ -423,6 +427,20 @@ mod tests {
         };
         assert_eq!(desk.prove(RULE, None, None, &mut slow).unwrap_err().text, "slow");
         assert_eq!(calls, 1);
+    }
+
+    #[test]
+    fn the_first_proof_leaves_plain_bytes_folded() {
+        let code = starter(&[], true, false);
+        assert!(code.ends_with(
+            ": Target.property Target.runtime := by\n  unfold Target.property Target.runtime\n  decide +kernel\n"
+        ));
+        let bytes = starter(&[], false, true);
+        assert!(
+            bytes.ends_with(": ¬ Target.property Target.runtime := by\n  unfold Target.property\n  decide +kernel\n")
+        );
+        let names = ["wallet:owner".to_string()];
+        assert_eq!(starter(&names, true, true), starter(&names, true, false));
     }
 
     #[test]

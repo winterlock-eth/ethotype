@@ -20,8 +20,9 @@ private structure Evidence where
   terms : Array Expr
   proof : Expr
 
+-- `subject` is what the row `r` of the table stands for, if it is not the bytes as one number.
 private def readEvidence (path : String) (code : Runtime) (digest : String)
-    (linked := false) : IO Evidence := do
+    (linked := false) (subject : Option Expr := none) : IO Evidence := do
   let (header, rows) ← readTable path proofBytes
   -- Each of up to eight references adds a selector and a predicate CID.
   unless header.utf8ByteSize ≤ (if linked then 714 else 90) do
@@ -30,7 +31,8 @@ private def readEvidence (path : String) (code : Runtime) (digest : String)
     | throw <| IO.userError "invalid proof header"
   unless size == toString code.size && hash == digest do
     throw <| IO.userError "invalid proof header"
-  let some terms := decode rows (some code.bytes) proofRows | throw <| IO.userError "invalid expression table"
+  let some terms := decode rows (some (subject.getD (mkRawNatLit code.bytes))) proofRows
+    | throw <| IO.userError "invalid expression table"
   let some proof := terms.back? | throw <| IO.userError "missing proof"
   return ⟨sign, extra, terms, proof⟩
 
@@ -72,9 +74,11 @@ private def verify (base : Kernel.Environment) (args : List String) : IO Unit :=
   unless action == "verify" || action == "validate" || action == "prepare" do throw <| IO.userError "invalid operation"
   let (rule, inputs) ← readPredicate base predicate
   if inputs.codes > 0 then throw <| IO.userError "code:SLOT requires link verification"
-  let code ← readRuntime runtime
-  let data ← readEvidence path code digest
-  let policy := mkApp rule (codeTerm code)
+  let code ← readRuntime runtime (empty := inputs.bytes)
+  -- A rule about plain bytes gets them as one closed term, and its proof names that term with `r`.
+  let subject := if inputs.bytes then some (bytesTerm code) else none
+  let data ← readEvidence path code digest (subject := subject)
+  let policy := mkApp rule (subject.getD (codeTerm code))
   if inputs.count == 0 then
     unless action != "prepare" && data.extra.isEmpty && values.isEmpty && (data.sign == "PASS" || data.sign == "FAIL") do
       throw <| IO.userError "unexpected inputs or proof type"
@@ -111,7 +115,7 @@ private def linkInfo (base : Kernel.Environment) (inputs : Inputs) (data : Evide
 
 -- Publishing checks only the general theorem. No observed subject is required.
 private def validateLink (base : Kernel.Environment) (file : String → String) : IO Unit := do
-  let (rule, inputs) ← readPredicate base (file "predicate.expr")
+  let (rule, inputs) ← readLinked base (file "predicate.expr")
   let code ← readRuntime (file "runtime.hex")
   let data ← readEvidence (file "evidence.pcc") code (← readDigest (file "digest")) true
   let (evaluator, refs) ← linkInfo base inputs data
@@ -187,7 +191,7 @@ private def checkGraph (base : Kernel.Environment) (file : String → String) : 
   let mut derived := base
   let mut result := none
   for node in nodes, i in [0:nodes.length] do
-    let (rule, inputs) ← readPredicate base (file s!"n{i}.expr")
+    let (rule, inputs) ← readLinked base (file s!"n{i}.expr")
     unless node.subjects.length == inputs.codes + 1 do
       throw <| IO.userError "wrong number of subject codes"
     if i + 1 < nodes.length && inputs.count > 0 then
@@ -339,6 +343,11 @@ def main (args : List String) : IO Unit := do
       | none =>
         let (loaded, declared) ← Model.load env.toKernelEnv path
         Model.covers declared predicate
+        -- The checker itself writes the bytes of a contract for such a rule. The model declares that too.
+        if (← inputShape (← readTable predicate).1).bytes then
+          if let some n := bytesNames.find? (!declared.contains ·) then
+            throw <| IO.userError <| s!"The rule takes plain bytes, but its model does not declare {n}. " ++
+              "Use ByteArray in a definition of the model file too"
         pure <| Environment.ofKernelEnv loaded
     | none => pure env
   let base := env.toKernelEnv

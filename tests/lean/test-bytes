@@ -1,0 +1,252 @@
+#!/usr/bin/env -S python3 -IB
+"""A rule can take the contract as plain bytes, Lean's ByteArray. Its table begins with predicate-v2.
+
+Prove and check such rules for both verdicts: in a project whose model is of the first kind, with the commands of
+an author, and on a model in several parts, from a saved copy like a wallet. The contracts include one with
+leading zero bytes, the largest one that Ethereum allows and the one without bytes. A proof for other bytes and
+a table whose first word does not fit its argument are UNKNOWN with status 2.
+"""
+from concurrent.futures import ThreadPoolExecutor
+from hashlib import sha256
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import zlib
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "tests/integration"))
+from formats import large_blocks, save_copy  # noqa: E402
+
+ETHOTYPE = os.path.abspath(os.environ.get("ETHOTYPE") or ROOT / "target/release/ethotype")
+MODEL = """namespace Plain
+
+/-- The contract has this many bytes, and this byte at this place. -/
+def Has (code : ByteArray) (size place byte : Nat) : Prop :=
+  code.size = size ∧ code[place]!.toNat = byte
+
+end Plain
+"""
+# A definition that reads bytes and names neither their type nor what the checker writes them with.
+BARE = "namespace Bare\ndef none : Nat := ByteArray.empty.size\nend Bare\n"
+RULES = {
+    "Four": "import Plain\ndef Four (code : ByteArray) : Prop := Plain.Has code 4 2 42\n",
+    "Full": "import Plain\ndef Full (code : ByteArray) : Prop := Plain.Has code 24576 3 128\n",
+    "Nothing": "import Plain\ndef Nothing (code : ByteArray) : Prop := Plain.Has code 0 0 0\n",
+    "Owned": "import Plain\ndef Owned (code : ByteArray) (owner expected : Nat) : Prop :=\n"
+             "  Plain.Has code 4 2 42 ∧ owner = expected\n",
+    # On the definitions that come with the program: the same question about Demo.Code and about bytes.
+    "Small": "import Bytecode\ndef Small (code : Demo.Code) : Prop := code.size = 4\n",
+    "Short": "def Short (code : ByteArray) : Prop := code.size = 4\n",
+    "Bared": "import Bare\ndef Bared (code : ByteArray) : Prop := code.size = Bare.none\n",
+}
+PROOFS = {
+    "Pass": "import Target\ntheorem certificate : Target.property Target.runtime := by\n"
+            "  unfold Target.property Plain.Has\n  decide +kernel\n",
+    "Fail": "import Target\ntheorem certificate : ¬ Target.property Target.runtime := by\n"
+            "  unfold Target.property Plain.Has\n  decide +kernel\n",
+    "Owner": "import Target\ndef evaluate (owner expected : Nat) : Bool := owner == expected\n"
+             "theorem certificate (owner expected : Nat) :\n"
+             "    Target.property Target.runtime owner expected ↔ evaluate owner expected = true := by\n"
+             "  change Plain.Has Target.runtime 4 2 42 ∧ owner = expected ↔ (owner == expected) = true\n"
+             "  have has : Plain.Has Target.runtime 4 2 42 := by unfold Plain.Has; decide +kernel\n"
+             "  simp [has]\n",
+    "Sized": "import Target\ntheorem certificate : Target.property Target.runtime := (by decide : Target.runtime.size = 4)\n",
+}
+FULL = bytes([0, 0, 0x60, 0x80]) + bytes((7 * i + 1) % 256 for i in range(24576 - 4))
+# The second one is the first without its leading zero bytes. As a number they are the same.
+CODES = {"four": "00002a01", "two": "2a01", "other": "00002b01", "full": FULL.hex(), "empty": ""}
+PROJECT = """model = "Plain.lean"
+
+[properties]
+four = "Four.lean"
+full = "Full.lean"
+owned = { file = "Owned.lean", inputs = ["wallet:owner", "wallet:expected"] }
+short = "Short.lean"
+"""
+
+
+def run(*args, cwd, status=(0,)):
+    env = dict(os.environ, XDG_CACHE_HOME=str(Path(cwd) / "cache"))
+    done = subprocess.run([ETHOTYPE, *args], cwd=cwd, env=env, capture_output=True, text=True, timeout=600)
+    assert done.returncode in status, (args, done.returncode, done.stdout[-500:], done.stderr[-1500:])
+    return done
+
+
+def check(folder, rule, code, proof, verdict, *more, reason=""):
+    """The answer of ethotype check, which must be this verdict with its status."""
+    status = ("PASS", "FAIL", "UNKNOWN").index(verdict)
+    done = run("check", rule, code, "--proof", proof, *more, cwd=folder, status=(status,))
+    assert done.stdout.startswith(verdict) and reason in done.stdout + done.stderr, (verdict, reason, done)
+
+
+def together(*jobs):
+    with ThreadPoolExecutor(3) as pool:
+        return [job.result() for job in [pool.submit(*job) for job in jobs]]
+
+
+def project(work, code):
+    """What an author does: build the rules, prove them for a contract, and check the proofs."""
+    folder = work / "project"
+    folder.mkdir()
+    (folder / "ethotype.toml").write_text(PROJECT)
+    for name in ("Plain", "Four", "Full", "Owned", "Short"):
+        (folder / f"{name}.lean").write_text(MODEL if name == "Plain" else RULES[name])
+    run("build", cwd=folder)
+    tables = {name: run("fetch", "--predicate", name, cwd=folder).stdout.encode()
+              for name in ("four", "full", "owned", "short")}
+    assert tables["four"].startswith(b"predicate-v2\nc ByteArray\n"), tables["four"]
+    assert tables["owned"].startswith(b"predicate-v2 wallet:owner wallet:expected\n"), tables["owned"]
+    assert "Plain.Has code 4 2 42" in run("show", "four", cwd=folder).stdout
+
+    def prove(rule, runtime, source):
+        out = folder / f"{rule}-{runtime}-{source}.pcc"
+        run("prove", rule, code[runtime], "--lean", work / f"{source}.lean", "--out", out, cwd=folder)
+        return out
+
+    passes, fails, full, owner = together(
+        (prove, "four", "four", "Pass"), (prove, "four", "two", "Fail"), (prove, "full", "full", "Pass"),
+        (prove, "owned", "four", "Owner"))
+    values = ("--input", "owner=12", "--input", "expected=12")
+    together(
+        (check, folder, "four", code["four"], passes, "PASS"),
+        (check, folder, "four", code["two"], fails, "FAIL"),
+        # A proof says nothing about other bytes, also if they are the same number.
+        (check, folder, "four", code["two"], passes, "UNKNOWN"),
+        (check, folder, "four", code["four"], fails, "UNKNOWN"),
+        (check, folder, "four", code["other"], passes, "UNKNOWN"),
+        (check, folder, "full", code["full"], full, "PASS"),
+        (check, folder, "owned", code["four"], owner, "PASS", *values),
+        (check, folder, "owned", code["four"], owner, "FAIL", *values[:3], "expected=13"))
+    # The commands of a wallet ask about no contract without bytes, whatever the rule takes.
+    done = run("check", "four", code["empty"], "--proof", passes, cwd=folder, status=(2,))
+    assert done.stdout == "UNKNOWN expected 1–24576 bytes of runtime hex\n", done
+    # The first proof, which ethotype prove writes itself. It leaves the bytes folded, and it is tried for the
+    # opposite claim too.
+    run("prove", "short", code["four"], cwd=folder)
+    first = (folder / "Short.proof.lean").read_text()
+    assert first.endswith(": Target.property Target.runtime := by\n  unfold Target.property\n  decide +kernel\n"), first
+    run("prove", "short", code["two"], cwd=folder)
+    together((check, folder, "short", code["four"], folder / "four.short.pcc", "PASS"),
+             (check, folder, "short", code["two"], folder / "two.short.pcc", "FAIL"),
+             (check, folder, "short", code["two"], folder / "four.short.pcc", "UNKNOWN"))
+    return tables["four"], tables["short"], folder / "four.short.pcc"
+
+
+def packed(work, name):
+    """A proof as the block that a wallet gets."""
+    path = work / f"{name}.zlib"
+    path.write_bytes(zlib.compress((work / f"{name}.pcc").read_bytes(), 9))
+    return path
+
+
+def parts(work, code):
+    """The same rules on the same definitions as a model in several parts, checked from saved copies."""
+    def tool(*args, status=(0,)):
+        return run(*args, cwd=work, status=status)
+
+    export = ("lean-export", "--large", "Plain.lean", "plain.ndjson")
+    tool("lean-export", "--define-large", "Plain.lean", "plain.ndjson")
+    together(*((tool, *export, "--author", f"{name}.lean", f"{name}.expr") for name in ("Four", "Full", "Nothing")))
+    four = (work / "Four.expr").read_bytes()
+    assert (work / "Four.expr.model").exists()
+    answers = together(*((tool, *export, f"{rule}.expr", code[runtime], f"{source}.lean", f"{name}.pcc")
+                         for name, rule, runtime, source in (
+        ("pass", "Four", "four", "Pass"), ("fail", "Four", "two", "Fail"), ("none", "Four", "empty", "Fail"),
+        ("full", "Full", "full", "Pass"), ("empty", "Nothing", "empty", "Pass"))))
+    assert [done.stdout for done in answers] == ["PASS\n", "FAIL\n", "FAIL\n", "PASS\n", "PASS\n"], answers
+    blocks = large_blocks((work / "plain.ndjson").read_bytes())
+    copies = {}
+    for name in ("Four", "Full"):
+        copies[name] = work / f"copy-{name}"
+        save_copy(copies[name], "rule", (work / f"{name}.expr").read_bytes(), blocks)
+    passes, fails, full = (packed(work, name) for name in ("pass", "fail", "full"))
+    together(
+        (check, copies["Four"], "rule", code["four"], passes, "PASS"),
+        (check, copies["Four"], "rule", code["two"], fails, "FAIL"),
+        (check, copies["Four"], "rule", code["two"], passes, "UNKNOWN"),
+        (check, copies["Four"], "rule", code["other"], passes, "UNKNOWN"),
+        (check, copies["Full"], "rule", code["full"], full, "PASS"))
+    assert "fun (code : ByteArray) => Plain.Has code 4 2 42" in run("show", "rule", cwd=copies["Four"]).stdout
+
+    # The contract without bytes, which only the two tools read. It has no byte at place 2, and Lean's answer
+    # for a missing byte is 0.
+    verify = ("lean-check", "--large", "plain.ndjson", "verify")
+    assert tool(*verify, "Four.expr", code["empty"], "none.pcc", status=(1,)).stdout == "FAIL\n"
+    assert tool(*verify, "Nothing.expr", code["empty"], "empty.pcc").stdout == "PASS\n"
+    assert tool(*verify, "Nothing.expr", code["four"], "empty.pcc", status=(2,)).stdout == ""
+    # A table that names the bytes of its proof with one row. So a proof for other bytes, relabelled for these,
+    # is a proof about these, and it is wrong.
+    lines = (work / "pass.pcc").read_text().split("\n")
+    assert lines[0].split()[:3] == ["proof-v2", "PASS", "4"] and "r" in lines
+    other = bytes.fromhex(CODES["other"])
+    (work / "forged.pcc").write_text("\n".join([f"proof-v2 PASS 4 {sha256(other).hexdigest()}", *lines[1:]]))
+    done = tool(*verify, "Four.expr", code["other"], "forged.pcc", status=(2,))
+    assert "kernel rejected proof" in done.stderr and not done.stdout, done
+    check(copies["Four"], "rule", code["other"], packed(work, "forged"), "UNKNOWN")
+    return four, blocks
+
+
+def refused(work, code, four, blocks, short, shorter):
+    """Tables whose first word and argument do not fit, and what a model must declare for a rule about bytes.
+
+    short is a rule about bytes on the definitions that come with the program, and shorter a proof of it.
+    """
+    def tool(*args, status=(0,)):
+        return run(*args, cwd=work, status=status)
+
+    together((tool, "lean-export", "--author", "Small.lean", "Small.expr"),
+             (tool, "lean-export", "--define", "Bare.lean", "bare.ndjson"))
+    small = (work / "Small.expr").read_bytes()
+    assert small.startswith(b"predicate-v1\nc Demo.Code\n") and short.startswith(b"predicate-v2\nc ByteArray\n")
+    tool("lean-export", "Small.expr", code["four"], "Sized.lean", "small.pcc")
+    sized = {"small": packed(work, "small"), "short": shorter}
+    copies = {}
+    for name, table, own in (
+            ("small", small, None), ("short", short, None),
+            # The right proof for each of the two rules, and the other first word on its table.
+            ("small-as-bytes", small.replace(b"predicate-v1", b"predicate-v2", 1), None),
+            ("short-as-code", short.replace(b"predicate-v2", b"predicate-v1", 1), None),
+            ("four-as-code", four.replace(b"predicate-v2", b"predicate-v1", 1), blocks),
+            ("other-code", four.replace(b"predicate-v2", b"predicate-v2 code:0", 1), blocks)):
+        copies[name] = work / f"copy-{name}"
+        save_copy(copies[name], "rule", table, own)
+    passes = work / "pass.zlib"
+    together(
+        (check, copies["small"], "rule", code["four"], sized["small"], "PASS"),
+        (check, copies["short"], "rule", code["four"], sized["short"], "PASS"),
+        (check, copies["short"], "rule", code["two"], sized["short"], "UNKNOWN"),
+        (check, copies["small-as-bytes"], "rule", code["four"], sized["small"], "UNKNOWN"),
+        (check, copies["short-as-code"], "rule", code["four"], sized["short"], "UNKNOWN"),
+        (check, copies["four-as-code"], "rule", code["four"], passes, "UNKNOWN"))
+    done = run("check", "rule", code["four"], "--proof", passes, cwd=copies["other-code"], status=(2,))
+    assert done.stdout == "UNKNOWN A rule about plain bytes cannot take code:SLOT inputs yet\n", done
+    for name in ("small-as-bytes", "short-as-code"):
+        (work / f"{name}.expr").write_bytes((copies[name] / "predicate.expr").read_bytes())
+        done = tool("lean-check", "inspect", f"{name}.expr", status=(2,))
+        assert "kernel rejected predicate" in done.stderr and not done.stdout, done
+    # A model of the first kind declares all that a rule and its contract are written with. This one declares
+    # the type of the bytes, because it reads the size of some, and not the list that the checker writes.
+    done = tool("lean-export", "--model", "Bare.lean", "bare.ndjson", "--author", "Bared.lean", "Bared.expr",
+                status=(2,))
+    assert "The rule takes plain bytes, but its model does not declare" in done.stderr, done.stderr
+
+
+def main(work):
+    for name, text in {"Plain": MODEL, "Bare": BARE, **RULES, **PROOFS}.items():
+        (work / f"{name}.lean").write_text(text)
+    code = {}
+    for name, digits in CODES.items():
+        code[name] = work / f"{name}.hex"
+        code[name].write_text(digits)
+    (authored, short, shorter), (four, blocks) = project(work, code), parts(work, code)
+    # The table of a rule is the same on both kinds of model. Its CID differs with the model.
+    assert authored == four
+    refused(work, code, four, blocks, short, shorter)
+    print("Rules about plain bytes proved and checked on both kinds of model, for 0, 2, 4 and 24,576 bytes")
+
+
+if __name__ == "__main__":
+    with tempfile.TemporaryDirectory() as directory:
+        main(Path(directory).resolve())

@@ -33,7 +33,7 @@ private def certificate (env : Environment) (inputs : PCC.Inputs) (refs : List S
   return (sign, mkConst `certificate)
 
 private def write (base env : Environment) (header : String) (term : Expr) (path : String)
-    (runtime : Option Nat := none) (evaluated := false) (refs : List String := []) : IO Table := do
+    (runtime : Option Expr := none) (evaluated := false) (refs : List String := []) : IO Table := do
   let (header, start) ← if evaluated then do
     let (index, table) ← (pack base env runtime (mkConst `evaluate)).run {}
     pure (String.intercalate " " (header :: toString index :: refs), table)
@@ -61,7 +61,10 @@ private def basics : List Name := [
 private def definitions (model : Name) : IO Unit := do
   let env ← importModules #[{module := model}, {module := `Bytecode}] {}
   let own ← defined env model
-  for name in own.map (·.name) ++ basics do
+  -- A model about plain bytes also declares what the checker writes them with. Other models stay as they are.
+  let bytes := own.any (·.getUsedConstantsAsSet.contains ``ByteArray)
+  let written := if bytes then PCC.bytesNames.filter (!basics.contains ·) else []
+  for name in own.map (·.name) ++ basics ++ written do
     unless env.contains name do throw <| IO.userError s!"missing {name}"
     IO.println (name.toString false)
 
@@ -83,13 +86,20 @@ private def installed (definitions : Option PCC.Model.Source) (producer : Enviro
 private def produce (own : Option PCC.Model.Source) (args : List String) : IO Unit := do
   if let ["definitions", model] := args then return ← definitions model.toName
   if let ["author", name, header, path] := args then
-    let count := (← PCC.inputShape header).arity
+    let shape ← PCC.inputShape header
+    let count := shape.arity
     let env ← importModules #[{module := `Question}] {}
     let base ← installed own env
     let some (.defnInfo info) := env.find? name.toName
       | throw <| IO.userError s!"expected def {name}"
-    unless info.levelParams.isEmpty && (Kernel.isDefEq env {} info.type (PCC.predicateType count)).toOption == some true do
+    let typed := fun bytes =>
+      info.levelParams.isEmpty && (Kernel.isDefEq env {} info.type (PCC.predicateType count bytes)).toOption == some true
+    -- The type of the first argument says which kind of rule it is: Demo.Code, or plain bytes as a ByteArray.
+    let bytes := typed true
+    if bytes && shape.codes > 0 then throw <| IO.userError "A rule about a ByteArray cannot take code:SLOT inputs yet"
+    unless bytes || typed false do
       throw <| IO.userError "predicate arguments must match declared inputs (two Nats for code:SLOT), returning Prop"
+    let header := if bytes then "predicate-v2" ++ (header.drop "predicate-v1".length).toString else header
     let rule := mkConst name.toName
     let table ← write base env header rule path
     if own.isSome then
@@ -112,11 +122,12 @@ private def produce (own : Option PCC.Model.Source) (args : List String) : IO Un
   let inputs ← PCC.inputShape header
   if inputs.codes > 0 && refs.isEmpty then
     throw <| IO.userError "code inputs require a link certificate"
-  let code ← PCC.readRuntime runtime
+  let code ← PCC.readRuntime runtime (empty := inputs.bytes)
+  let subject := if inputs.bytes then PCC.bytesTerm code else mkRawNatLit code.bytes
   let env ← importModules #[{module := `Proof}] {}
   let base ← if refs.isEmpty then installed own env else importModules #[{module := `Bytecode}] {}
   let (sign, proof) ← certificate env inputs refs
-  discard <| write base env s!"proof-v2 {sign} {code.size} {digest}" proof path (some code.bytes)
+  discard <| write base env s!"proof-v2 {sign} {code.size} {digest}" proof path (some subject)
     (inputs.count > 0) refs
 
 def main (args : List String) : IO Unit := do

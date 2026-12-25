@@ -30,7 +30,7 @@ def reference? : Expr → Option Name
 def proofBytes := 1048576
 def proofRows := 65536
 
-def decode (rows : List String) (runtime : Option Nat := none)
+def decode (rows : List String) (runtime : Option Expr := none)
     (maxRows : Nat := 16384) : Option (Array Expr) := do
   guard (rows.length ≤ maxRows)
   let mut terms : Array Expr := #[]
@@ -46,8 +46,9 @@ def decode (rows : List String) (runtime : Option Nat := none)
         let j ← nat i
         guard (j ≤ 16384)
         pure <| mkBVar j
-      -- Only the proof decoder supplies this runtime. Predicates are closed.
-      | ["r"] => pure <| mkRawNatLit (← runtime)
+      -- Only the proof decoder supplies this runtime: the bytes as one number, or as the ByteArray of a
+      -- predicate-v2 rule. Predicates are closed.
+      | ["r"] => runtime
       | ["n", n] => pure <| mkRawNatLit (← nat n)
       | ["s", i] => pure <| mkSort (Level.ofNat (← small i))
       | ["j", n, i, x] => pure <| mkProj n.toName (← small i) (← ref x)

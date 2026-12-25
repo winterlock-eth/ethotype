@@ -26,6 +26,8 @@ theorem certificate : Target.property Target.runtime := by
 
 `Target` is a temporary module that Ethotype assembles for each proof. `Target.property` is the selected rule. `Target.runtime` contains the exact bytes you supplied. The theorem claims that the rule holds for those bytes. The two tactics expand the definitions and let Lean compute the answer.
 
+For a rule about [plain bytes](authoring.md#rules-about-plain-bytes) the first proof does not expand `Target.runtime`. It is a list with a term for each byte, and only the kernel walks through it.
+
 As long as you leave this file as it is, `prove` also tries the opposite claim. So it gives CHECKED for a contract that breaks the rule too, and `check` answers **FAIL**. If neither works, the question stays open. Then write a better proof into the file and run `prove` again. `prove` never overwrites the file.
 
 The result is `stop.size-limit.pcc`, the same compressed proof block that is used for IPFS. `check` finds it in the current directory by the bytes that it is about. Whoever has the rule, the contract and this file can check it without your Lean source.

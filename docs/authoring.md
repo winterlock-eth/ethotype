@@ -117,9 +117,27 @@ To publish many proofs under one stable name, set up a [proof index](ipfs.md#pro
 
 The developer can also prove the negation with `¬ Target.property Target.runtime`. The wallet reconstructs the exact target from the selected predicate and Ethereum bytecode. It kernel-checks the downloaded data without compiling the author's or developer's source. A valid refutation yields FAIL. Unavailable or rejected evidence yields UNKNOWN.
 
+## Rules about plain bytes
+
+A rule can take the contract as Lean's own `ByteArray` in place of `Demo.Code`. Ethotype sees the type of the first argument and writes a table that begins with `predicate-v2`.
+
+```lean
+def StartsWithPush (code : ByteArray) : Prop := 0 < code.size ∧ code[0]! = 0x60
+```
+
+The checker applies such a rule to one closed term, the one that Lean itself writes for these bytes:
+
+```lean
+ByteArray.mk (@List.toArray UInt8 [b₀, b₁, …])   -- each bᵢ is @OfNat.ofNat UInt8 n (@UInt8.instOfNat n)
+```
+
+The list is built from `List.cons` and `List.nil`, and `n` is the byte as a literal from 0 to 255. Every byte of the contract is in the list, leading zero bytes too, and a contract without bytes has the empty list. The commands of a wallet still ask about 1 to 24,576 bytes. `Target.runtime` is this term in a proof. The kernel reads the whole list each time a rule asks for its length or for a byte by its place, so a proof about 24,576 bytes can ask a few such questions within its limits.
+
+A rule about plain bytes takes scalar inputs like any other rule. It takes no `code:SLOT` input yet and cannot use or be a premise of a [linked proof](#compose-proofs). If your project has a model of its own, use `ByteArray` in a definition of the model file, so that the model declares what the bytes are written with.
+
 ## Add deployment or wallet inputs
 
-Declare up to eight distinct sources. For each scalar source, append a `Nat` argument to the Lean definition after `Demo.Code`, in the same order. Scalar values are unsigned 256-bit integers. The [owner example](../examples/owner-check/) includes the full project and a reusable developer proof.
+Declare up to eight distinct sources. For each scalar source, append a `Nat` argument to the Lean definition after the contract, in the same order. Scalar values are unsigned 256-bit integers. The [owner example](../examples/owner-check/) includes the full project and a reusable developer proof.
 
 ```toml
 [properties]
@@ -170,6 +188,6 @@ From the full checkout, run `tools/test flow/author` with the [local demo depend
 
 ## Identity
 
-Each authored root is a DAG-CBOR map linking the selected model and a raw `predicate-v1` expression table. The label belongs to the catalog. Changing the label preserves the property CID and changes the catalog CID. To publish just one rule, run `ethotype publish property size-limit`. It returns the same CID as `ethotype id size-limit`. Two rules that produce different expression tables have different CIDs, even if they are mathematically equivalent.
+Each authored root is a DAG-CBOR map linking the selected model and a raw expression table. The table begins with `predicate-v1`, or with `predicate-v2` if the rule takes [plain bytes](#rules-about-plain-bytes). The label belongs to the catalog. Changing the label preserves the property CID and changes the catalog CID. To publish just one rule, run `ethotype publish property size-limit`. It returns the same CID as `ethotype id size-limit`. Two rules that produce different expression tables have different CIDs, even if they are mathematically equivalent.
 
 For a real example, see [RightToExit.lean](../examples/wallet-rules/RightToExit.lean). The time limit is part of the predicate. The wallet applies every predicate to the deployed bytes in exactly the same way. See [the assumptions shared by all rules](assumptions.md).
