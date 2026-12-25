@@ -1,0 +1,40 @@
+{
+ "model": "bafyreia7bxcghznkppyl42fl23hhzjxmyp4mz63psfhmxquwzcvbc6vf7a",
+ "libraries": {
+  "general": "bafyreid2kjz6t4af6yoftt3dnyk7zgfbl2qwr3eaplhad722xvwn34n7tu",
+  "weth9": "bafyreicmj4nk4gdow7ja4ln7bplpnhasiycte5verkiddy2dv7x2nnteua",
+  "wethhook": "bafyreibh2kqr3kdlponqrlzlbx5clr46okbrjzmvz3etbr3jzbd6didfae"
+ },
+ "rules": {
+  "quiet-transfer": "bafyreic47hp4c3evw2ew226on2gr7hgfj7dkmnbrgotr6zqkvhtuuctv2a",
+  "manager-only-entry": "bafyreig7cb6un5gzki6pbf4cnchisuacvkpxbbsomd5v3vb54shitvtwmm",
+  "exact-transfer": "bafyreiccghqd4ndvq5vifuuuigqd3pboyxkw4zxli45x6fbbo2od2d7fha"
+ },
+ "proofs": {
+  "quiet-transfer/weth9": {
+   "property": "bafyreic47hp4c3evw2ew226on2gr7hgfj7dkmnbrgotr6zqkvhtuuctv2a",
+   "runtime_sha256": "5566bf50796faf93c9b6f6adacd3b32c70bfe16b48ffc59db6cd144cbdc89739",
+   "runtime_bytes": 3124,
+   "proof": "bafkreidsdhnbycnsemyzalxf5nwtcivfuin5anu4jdierf2h7z2rdzdffm",
+   "library": "bafyreicmj4nk4gdow7ja4ln7bplpnhasiycte5verkiddy2dv7x2nnteua",
+   "checker": "PASS"
+  },
+  "exact-transfer/weth9": {
+   "property": "bafyreiccghqd4ndvq5vifuuuigqd3pboyxkw4zxli45x6fbbo2od2d7fha",
+   "runtime_sha256": "5566bf50796faf93c9b6f6adacd3b32c70bfe16b48ffc59db6cd144cbdc89739",
+   "runtime_bytes": 3124,
+   "proof": "bafkreicaxpievub5eahkeocpg3ih2wjpcltp73uwxoc3rffqxuxvbpn4l4",
+   "library": "bafyreicmj4nk4gdow7ja4ln7bplpnhasiycte5verkiddy2dv7x2nnteua",
+   "checker": "PASS"
+  },
+  "manager-only-entry/wethhook": {
+   "property": "bafyreig7cb6un5gzki6pbf4cnchisuacvkpxbbsomd5v3vb54shitvtwmm",
+   "runtime_sha256": "91c081a7c4a440e2cfaf44e4d515b6620d21376de3f726dd3dd9080e2c77ae72",
+   "runtime_bytes": 6257,
+   "proof": "bafkreihl3ne5hv3dtwizjizkostaalzdh5ssrdhmqmn6ayvwq5llxabhum",
+   "library": "bafyreibh2kqr3kdlponqrlzlbx5clr46okbrjzmvz3etbr3jzbd6didfae",
+   "checker": "PASS"
+  }
+ },
+ "index": "bafyreiggowx2ekv2pd4jeuebkgkuog4reqohenvh6jeaysjsbke7ham3vy"
+}
