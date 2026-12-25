@@ -6,6 +6,8 @@ layer, in a folder that only the user can change. Check proofs with a new cache,
 checks left, and without a cache: every answer must be the same. Then try what must never change an answer: a
 module that is damaged, cut, empty, moved to another layer or left by a check that was killed, a library whose
 model is gone, a folder that others can write to, and a check that failed, which must leave nothing behind.
+A proof must keep its answer too: a check has the limits of a replay also when it imports modules, and it does
+not wait for a model that the last check could not keep.
 
 One test says where the limit is. Whoever can write into the folder of the cache can write a module there and
 the record that belongs to it, and the program believes both. No comparison can find that. So the program
@@ -13,6 +15,7 @@ uses the folder only if nobody else can change it, and the same forged module sh
 any other folder.
 """
 from concurrent.futures import ThreadPoolExecutor
+import fcntl
 from hashlib import sha256
 import json
 import os
@@ -112,6 +115,30 @@ def check(home, folder, code, proof, verdict, said=None):
     if said is not None:
         assert ("Lean models are not cached" in done.stderr) == said, (said, done.stderr[-800:])
     return done.stdout
+
+
+def limits(home, folder, code, proof):
+    """What a check on kept layers gives its Lean: seconds of processor time, and Lean's own limit in MB. Linux
+    shows the limits of a process while it runs."""
+    command = [ETHOTYPE, "check", "rule", str(code), "--proof", str(proof)]
+    with subprocess.Popen(command, cwd=folder, env=settings(home, folder), stdout=subprocess.PIPE,
+                          stderr=subprocess.PIPE, text=True) as running:
+        found = None
+        while found is None and running.poll() is None:
+            for process in Path("/proc").iterdir():
+                try:
+                    parent = int((process / "stat").read_text().rsplit(")", 1)[1].split()[1])
+                    words = (process / "cmdline").read_bytes().split(b"\0") if parent == running.pid else []
+                    if b"--kept" in words:
+                        lines = (process / "limits").read_text().splitlines()
+                        seconds = next(line.split()[3] for line in lines if line.startswith("Max cpu time"))
+                        found = int(seconds), int(words[words.index(b"-M") + 1])
+                except (OSError, ValueError, IndexError, StopIteration):
+                    pass
+            time.sleep(0.02)
+        out, err = running.communicate(timeout=600)
+    assert out.startswith("PASS") and found, (out, err[-800:], found)
+    return found
 
 
 class Layer:
@@ -294,6 +321,14 @@ def main(work):
     done = run(home, "lean-check", *plain[:1], plain[2], "--library", "mixed.ndjson", "verify", "three.expr", "two.hex",
                "cheat.pcc", cwd=work, status=(2,))
     assert "forbidden axiom sorryAx" in done.stderr and not done.stdout, done
+    # A proof with libraries and a proof-v2 on kept layers have the processor time of a check that replays the
+    # texts, 150 and 120 seconds, and its memory with room for the modules. So a proof whose own check takes
+    # long has its answer on every check, and not only on the first one.
+    if Path("/proc/self/limits").exists():
+        def room(*kept):
+            return -(-sum((layers(home) / layer.cid / MODULE).stat().st_size for layer in kept) // 2**20)
+        found = together((limits, home, *rows[0][1:4]), (limits, home, *rows[6][1:4]))
+        assert found == [(150, 8192 + room(*stack)), (120, 4096 + room(world))], found
 
     # The parts below have users of their own, so that they can run side by side.
     users = {name: user(work, name, home, cold) for name, cold in (
@@ -409,7 +444,16 @@ def derived(home, text, copy, table, code, proof):
                       for parts in (recs, [part for part in recs if name(part["name"]) != "Other.Tree.rec_1"]))
     for _ in "12":
         together(*((check, home, copy(table, model), code, proof, "PASS") for model in (listed, silent)))
-        assert kept(home) == ({listed.cid}, set()), kept(home)
+        # In place of a module there is a note: a check of this model had its answer and nothing to keep.
+        assert kept(home) == ({listed.cid}, {f"{silent.cid}.unkept"}), kept(home)
+    # A check waits for another one that replays its model, to import the module. Nobody waits for this model:
+    # with its lock taken, a check lets the kernel replay the text at once and has its answer.
+    with open(layers(home) / f"{silent.cid}.lock", "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        started = time.monotonic()
+        check(home, copy(table, silent), code, proof, "PASS")
+        waited = time.monotonic() - started
+    assert waited < 60 and kept(home) == ({listed.cid}, {f"{silent.cid}.unkept"}), (waited, kept(home))
     return 1
 
 

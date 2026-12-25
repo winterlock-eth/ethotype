@@ -182,7 +182,7 @@ The parts are one export, cut at line ends and compressed with zlib level 9. A p
 
 Such a model leaves out what the modules `Init` and `Std` of the named Lean declare. The wallet loads it on exactly these two modules. If a part declares one of their names again, the declaration must be the same. The same holds for the names of Bytecode and of the rest of Lean, which the wallet knows but does not load. A rule on such a model can use what the model declares and what `Init` and `Std` declare. A wallet with another Lean answers UNKNOWN and names the Lean that the model needs.
 
-Loading a large model takes longer. A check of a rule on a model of this kind can use 120 seconds of processor time and 4096 MB, and the kernel has four times its usual budget for the model alone. The rule and the proof then have the usual budget. Ethotype [keeps a model that the kernel has checked](#checked-once-then-kept), so these limits are for the first check. `ethotype build` writes the first encoding only.
+Loading a large model takes longer. A check of a rule on a model of this kind can use 120 seconds of processor time and 4096 MB, and the kernel has four times its usual budget for the model alone. The rule and the proof then have the usual budget. Ethotype [keeps a model that the kernel has checked](#checked-once-then-kept), so only the first check takes that long. `ethotype build` writes the first encoding only.
 
 ### Libraries of theorems
 
@@ -222,14 +222,17 @@ The kernel checks every declaration of a model in several parts and of a library
 
 The two modules take 5.2 MB for the model and 61.7 MB for the library.
 
-Everything else happens on every check and in the same order. The wallet fetches the blocks and compares them with their CIDs. Those CIDs say which modules belong to them: the CID of a library covers its parts and what it rests on, down to the model and its Lean. Lean reads the rule on the model alone and then brings in the libraries. The kernel checks the statement and the proof, and the checker reads everything that the proof uses, down to the axioms. A check that imports all its models and libraries has the limits of any other check, 35 seconds of processor time and 3072 MB, and as much more memory as the modules take. The larger limits are for a check in which the kernel goes through a text.
+Everything else happens on every check and in the same order. The wallet fetches the blocks and compares them with their CIDs. Those CIDs say which modules belong to them: the CID of a library covers its parts and what it rests on, down to the model and its Lean. Lean reads the rule on the model alone and then brings in the libraries. The kernel checks the statement and the proof, and the checker reads everything that the proof uses, down to the axioms. The limits of a check stay the same too. A proof has as much processor time when Lean imports its model and libraries as when the kernel goes through their texts. So a proof that has its answer on the first check has it on every later one. The modules that a check imports add their size to its memory limit.
 
 Lean trusts a module that it imports. The kernel does not see its declarations again. So Ethotype is careful about which modules it uses:
 
 - It uses the folder only if it and the folders above it are yours and nobody else can write to them. Otherwise it keeps nothing, and the kernel checks every text in every check.
 - Beside each module it stores the CID of the model or library and the SHA-256 of the file. It compares both before every use. A file that is damaged, cut short or stored under another CID is not used. Neither is the module of a library if a module below it is missing or damaged. The kernel then checks the texts as before, and the modules are written again.
 - A check that fails, runs out of its limits or is interrupted keeps nothing.
+- A model is not kept if its text leaves out a name that the kernel adds itself, such as a recursor of a nested type. A rule may use only the names in the text, and a module does not say which those are. The texts that `lean-export` writes list every name.
 - Modules are kept apart for each version of the checker's Lean files, of Lean and of the kernel's budgets. A new checker lets the kernel check everything once more.
+
+Two checks can need the same model or library at the same time before it is kept. Then one of them lets the kernel go through the text, and the other one waits for the module. It waits for a third of the time that it has left at most, which is 80 of the 240 seconds of a check. After that it lets the kernel go through the text as well and keeps nothing. A check that waited that long still has 160 seconds, which is more than the processor time that it may use. After a check that had its answer and no module to keep, nobody waits for that model or library any more.
 
 The SHA-256 finds damage. It cannot find a module that somebody wrote on purpose and stored with its SHA-256. So the folder is [something that you trust](assumptions.md#what-runs-on-your-machine), like the program itself. With `ETHOTYPE_NO_CACHE=1` Ethotype reads and writes nothing there. The modules [take disk space](install.md#checked-models-and-libraries) until you delete them.
 

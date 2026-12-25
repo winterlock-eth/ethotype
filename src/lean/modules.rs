@@ -16,7 +16,7 @@ use std::{
     path::{Path, PathBuf},
     sync::Mutex,
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 /// In the order in which they import each other.
@@ -107,17 +107,19 @@ pub fn private_cache() {
 
 /// A concurrent first run waits for the same compilation.
 fn lock(cache: &Path, limit: Limit) -> Result<File> {
-    lock_file(&cache.join(".lock"), limit)
+    lock_within(&cache.join(".lock"), limit.left())?.ok_or_else(|| limit.passed())
 }
 
-/// Wait for a lock on this file, which lasts until the result is dropped or the process ends.
-pub(super) fn lock_file(path: &Path, limit: Limit) -> Result<File> {
+/// Wait so long at most for a lock on this file, which lasts until the result is dropped or the process ends.
+/// None if somebody else holds the lock at the end of that time.
+pub(super) fn lock_within(path: &Path, wait: Duration) -> Result<Option<File>> {
     let file = File::options().append(true).create(true).open(path).map_err(|err| Error::file(path, err))?;
+    let end = Instant::now() + wait;
     loop {
         match file.try_lock() {
-            Ok(()) => return Ok(file),
+            Ok(()) => return Ok(Some(file)),
             Err(fs::TryLockError::Error(err)) => return Err(Error::file(path, err)),
-            Err(fs::TryLockError::WouldBlock) if limit.left().is_zero() => return Err(limit.passed()),
+            Err(fs::TryLockError::WouldBlock) if Instant::now() >= end => return Ok(None),
             Err(fs::TryLockError::WouldBlock) => thread::sleep(Duration::from_millis(20)),
         }
     }

@@ -22,11 +22,10 @@ use std::{
 /// macOS cannot limit address space. Lean's own -M limit applies everywhere.
 const LIMITS: Limits = Limits { cpu_seconds: Some(35), memory: Some(6 << 30) };
 const MEMORY_MB: u64 = 3072;
-/// For a rule on a model in several parts, if the kernel replays the text of the model. The address space is twice
-/// Lean's own limit, as above.
+/// For a rule on a model in several parts. The address space is twice Lean's own limit, as above.
 const LARGE: Limits =
     Limits { cpu_seconds: Some(models::LARGE_CPU_SECONDS), memory: Some(models::LARGE_MEMORY_MB << 21) };
-/// For a proof that names a library, which is loaded on such a model, if the kernel replays the text of a library.
+/// For a proof that names a library, which is loaded on such a model.
 const SHELVED: Limits =
     Limits { cpu_seconds: Some(models::LIBRARY_CPU_SECONDS), memory: Some(models::LIBRARY_MEMORY_MB << 21) };
 
@@ -109,7 +108,7 @@ pub fn ask(question: Question, definitions: Option<Export>, log: &mut Log, limit
             model = Some(cid);
         }
     }
-    let staged = layers::stage(checker.as_deref(), &chain(model, libraries), work.path(), log, limit)?;
+    let staged = layers::stage(checker.as_deref(), &chain(model, libraries), work.path(), log, limit);
     let source = |at: usize| staged.sources.get(at).unwrap_or(&Source::Replay(None));
     let replayed = |at: usize| !matches!(source(at), Source::Kept(_));
     if let Some((rule, _)) = linked.filter(|_| replayed(0)) {
@@ -121,16 +120,7 @@ pub fn ask(question: Question, definitions: Option<Export>, log: &mut Log, limit
     let mut command = toolchain::command("lean")?;
     super::imports(&mut command, work.path())?;
     command.current_dir(work.path());
-    // The large limits are for the kernel that replays a text. A check that imports every layer has the usual
-    // ones, and room for the modules, which Lean maps into its memory.
-    let (memory, limits) = match ((1..=libraries.len()).any(replayed), large && replayed(0)) {
-        (true, _) => (models::LIBRARY_MEMORY_MB, SHELVED),
-        (false, true) => (models::LARGE_MEMORY_MB, LARGE),
-        (false, false) => {
-            let memory = MEMORY_MB + staged.kept.div_ceil(1 << 20);
-            (memory, Limits { memory: Some(memory << 21), ..LIMITS })
-        }
-    };
+    let (memory, limits) = limits(large, libraries.len(), staged.kept);
     command.args(["-t0", "-M", &memory.to_string(), "-j1", "-s", "65536", "--run"]).arg(program);
     match (source(0), &own) {
         (Source::Kept(name), _) if large => drop(command.args(["--kept", name])),
@@ -154,6 +144,23 @@ pub fn ask(question: Question, definitions: Option<Export>, log: &mut Log, limit
     // Only now: every layer that Lean replayed has passed, within the limits of one check.
     staged.keep();
     Ok(answer)
+}
+
+/// What Lean may use in a check: its own limit in MB, and the limits of the process. kept is the size of the
+/// modules that the check imports in place of texts.
+///
+/// A rule on a model in several parts has the limits of a replay, and so has a proof with libraries, whether the
+/// kernel replays the texts or Lean imports their modules. The rule and the proof take their own time of that. So
+/// a proof that has its answer on the first check has it on every later one, and does not lose it because its
+/// layers are kept. Lean maps a module into its memory, so the modules add their size.
+fn limits(large: bool, libraries: usize, kept: u64) -> (u64, Limits) {
+    let (memory, limits) = match (libraries, large) {
+        (1.., _) => (models::LIBRARY_MEMORY_MB, SHELVED),
+        (0, true) => (models::LARGE_MEMORY_MB, LARGE),
+        (0, false) => (MEMORY_MB, LIMITS),
+    };
+    let memory = memory + kept.div_ceil(1 << 20);
+    (memory, Limits { memory: Some(memory << 21), ..limits })
 }
 
 /// The CIDs that the layers of a check are kept under: the model in several parts, and each library on it as long
@@ -191,6 +198,31 @@ mod tests {
     use super::*;
     use crate::models::Library;
     use std::sync::Arc;
+
+    #[test]
+    fn a_check_has_the_same_limits_on_texts_and_on_their_modules() {
+        let mb = 1u64 << 20;
+        let all = |large, libraries, kept| {
+            let (lean, process) = limits(large, libraries, kept);
+            (process.cpu_seconds.unwrap(), lean, process.memory.unwrap())
+        };
+        // What a rule on a model in several parts may use, and what a proof with one library or with four.
+        let kinds = [
+            (0, models::LARGE_CPU_SECONDS, models::LARGE_MEMORY_MB),
+            (1, models::LIBRARY_CPU_SECONDS, models::LIBRARY_MEMORY_MB),
+            (models::MAX_LIBRARIES, models::LIBRARY_CPU_SECONDS, models::LIBRARY_MEMORY_MB),
+        ];
+        for (libraries, seconds, memory) in kinds {
+            // The kernel replays every text: the limits from before layers were kept.
+            assert_eq!(all(true, libraries, 0), (seconds, memory, 2 * memory * mb));
+            // Lean imports modules of 67 MB and a byte. The proof has the same time, and the modules have room.
+            assert_eq!(all(true, libraries, 67 * mb + 1), (seconds, memory + 68, 2 * (memory + 68) * mb));
+        }
+        assert_eq!(all(true, 0, 0), (120, 4096, 8 << 30));
+        assert_eq!(all(true, 1, 0), (150, 8192, 16 << 30));
+        // Nothing is kept of the other models, and a check on them has what it had.
+        assert_eq!(all(false, 0, 0), (35, 3072, 6 << 30));
+    }
 
     #[test]
     fn a_layer_is_kept_under_the_cid_of_its_own_chain() {

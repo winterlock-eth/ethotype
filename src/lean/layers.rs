@@ -14,7 +14,6 @@
 use super::{Limit, Log, modules};
 use crate::{
     content::{Codec, hex, sha256, valid},
-    error::{Kind, Result},
     models,
     sys::{self, TempDir},
 };
@@ -23,6 +22,7 @@ use std::{
     fs::{self, File},
     os::unix::fs::DirBuilderExt,
     path::{Path, PathBuf},
+    time::{Duration, Instant},
 };
 
 /// The files of a layer in its folder.
@@ -38,6 +38,20 @@ fn module(cid: &str) -> String {
 /// What is written beside a module: the layer that it is of, and its SHA-256.
 fn record(cid: &str, data: &[u8]) -> String {
     format!("{cid} {}\n", hex(&sha256(data)))
+}
+
+/// The file that says that a check replayed this layer and had an answer, and that Lean wrote no module of it.
+/// The next check would most likely get none either, so nobody waits for it. Nothing else follows from the file.
+fn unkept(cid: &str) -> String {
+    format!("{cid}.unkept")
+}
+
+/// How long a check waits in all for other checks that replay its layers: a third of the time that it has left,
+/// and for a tool without a limit a third of the time that a check of a wallet has. The wait can save a replay,
+/// and it must not cost the answer. So two thirds of the time are left for a replay. For a wallet that is 160 of
+/// 240 seconds, which is more than the processor time that Lean may use in any check.
+fn patience(limit: Limit) -> Duration {
+    limit.left().min(Duration::from_secs(models::LIBRARY_SECONDS)) / 3
 }
 
 /// How the checker gets a layer.
@@ -59,7 +73,7 @@ impl Source {
     }
 }
 
-/// A layer that this check replays. Nobody else replays it meanwhile.
+/// A layer that this check replays to keep it. Nobody else does that meanwhile.
 #[derive(Debug)]
 struct Build {
     cid: String,
@@ -126,34 +140,37 @@ fn sweep(root: &Path, prefix: &str) {
 /// CIDs of the model and of the libraries on it, each resting on the one before. checker is the folder from
 /// `modules::stage`. Without it nothing is kept, and Lean replays every text, as it does for whatever follows a
 /// layer that it replays: the module of a library imports the one below, so it is of no use on a text.
-pub fn stage(checker: Option<&Path>, cids: &[String], work: &Path, log: &mut Log, limit: Limit) -> Result<Staged> {
+///
+/// One check at a time replays a layer to keep it, and holds the lock of the layer until it ends. Another check
+/// waits for that module, but only for a part of its time, see `patience`. Then it replays the text beside the
+/// first one and keeps nothing, as every check did before layers were kept. So the wait does not take the time
+/// that a replay needs, and nothing here ends a check.
+pub fn stage(checker: Option<&Path>, cids: &[String], work: &Path, log: &mut Log, limit: Limit) -> Staged {
     let known = cids.iter().all(|cid| valid(cid, Codec::Dag));
     let Some(root) = checker.filter(|_| known && !cids.is_empty()).and_then(|checker| root(checker, log)) else {
         let sources = vec![Source::Replay(None); cids.len()];
-        return Ok(Staged { sources, kept: 0, root: PathBuf::new(), builds: vec![] });
+        return Staged { sources, kept: 0, root: PathBuf::new(), builds: vec![] };
     };
     let mut staged = Staged { sources: vec![], kept: 0, root, builds: vec![] };
+    let until = Instant::now() + patience(limit);
     // Whether every layer so far is a module in work, and whether every other one gets a module.
     let (mut whole, mut kept) = (true, true);
     for cid in cids {
         let mut found = if whole { take(&staged.root, cid, work) } else { None };
         let mut build = None;
         if found.is_none() && kept {
-            // Another check may be replaying this layer. Wait for it and look again.
-            match modules::lock_file(&staged.root.join(format!("{cid}.lock")), limit) {
-                Ok(lock) => {
-                    found = if whole { take(&staged.root, cid, work) } else { None };
-                    if found.is_some() {
-                        drop(lock);
-                    } else {
-                        let prefix = format!("{cid}.tmp");
-                        sweep(&staged.root, &prefix);
-                        build = TempDir::within(&staged.root, &prefix).ok().map(|folder| (folder, lock));
-                    }
+            // Another check may be replaying this layer. Wait for it and look again. If the last check that
+            // replayed it had no module to keep, there is nothing to wait for: take the lock only if it is free.
+            let hopeless = sys::present(&staged.root.join(unkept(cid)));
+            let wait = if hopeless { Duration::ZERO } else { until.saturating_duration_since(Instant::now()) };
+            // Without the lock the check replays and keeps nothing. So does it on a full or read-only disk.
+            if let Ok(Some(lock)) = modules::lock_within(&staged.root.join(format!("{cid}.lock")), wait) {
+                found = if whole { take(&staged.root, cid, work) } else { None };
+                if found.is_none() {
+                    let prefix = format!("{cid}.tmp");
+                    sweep(&staged.root, &prefix);
+                    build = TempDir::within(&staged.root, &prefix).ok().map(|folder| (folder, lock));
                 }
-                Err(err) if err.kind == Kind::Timeout => return Err(err),
-                // A full or read-only disk must not prevent a check.
-                Err(_) => {}
             }
         }
         if let Some(size) = found {
@@ -166,7 +183,7 @@ pub fn stage(checker: Option<&Path>, cids: &[String], work: &Path, log: &mut Log
         staged.sources.push(Source::Replay(out));
         staged.builds.extend(build.map(|(folder, lock)| Build { cid: cid.clone(), folder, _lock: lock }));
     }
-    Ok(staged)
+    staged
 }
 
 impl Staged {
@@ -176,6 +193,13 @@ impl Staged {
     pub fn keep(self) {
         for build in self.builds {
             let (file, entry) = (build.folder.path().join(MODULE), self.root.join(&build.cid));
+            let note = self.root.join(unkept(&build.cid));
+            if !sys::present(&file) {
+                // Lean keeps no model whose text leaves out a name that the kernel adds, and it may have failed
+                // to write. Say that there was nothing to keep, see `stage`.
+                let _ = sys::create_new(&note, b"");
+                break;
+            }
             let noted = sys::regular(&file)
                 && fs::read(&file).is_ok_and(|data| {
                     sys::create_new(&build.folder.path().join(RECORD), record(&build.cid, &data).as_bytes()).is_ok()
@@ -190,6 +214,7 @@ impl Staged {
             if !(noted && cleared && fs::rename(build.folder.path(), &entry).is_ok()) {
                 break;
             }
+            let _ = fs::remove_file(&note);
         }
     }
 }
@@ -212,7 +237,7 @@ mod tests {
     /// Returns what the check was given for each layer: the bytes of a kept module, or None for a text.
     fn check(checker: &Path, all: &[&str], fails: &[&str], answer: bool) -> Vec<Option<Vec<u8>>> {
         let work = TempDir::new().unwrap();
-        let staged = stage(Some(checker), &cids(all), work.path(), &mut Log::quiet(), Limit::seconds(5)).unwrap();
+        let staged = stage(Some(checker), &cids(all), work.path(), &mut Log::quiet(), Limit::seconds(5));
         let mut given = vec![];
         for (cid, source) in all.iter().zip(&staged.sources) {
             given.push(match source {
@@ -244,13 +269,21 @@ mod tests {
         root(checker, &mut Log::quiet()).unwrap()
     }
 
-    /// The names in the folder of the layers, without the locks.
-    fn names(checker: &Path) -> Vec<String> {
+    fn folder(checker: &Path) -> Vec<String> {
         let entries = fs::read_dir(layers(checker)).unwrap().map(|entry| entry.unwrap().file_name());
         let mut names: Vec<_> = entries.map(|name| name.to_string_lossy().into_owned()).collect();
-        names.retain(|name| !name.ends_with(".lock"));
         names.sort();
         names
+    }
+
+    /// The names in the folder of the layers, without the locks and the notes that a layer was not kept.
+    fn names(checker: &Path) -> Vec<String> {
+        folder(checker).into_iter().filter(|name| !name.ends_with(".lock") && !name.ends_with(".unkept")).collect()
+    }
+
+    /// The layers that a check with an answer had no module of.
+    fn unkept_layers(checker: &Path) -> Vec<String> {
+        folder(checker).iter().filter_map(|name| name.strip_suffix(".unkept")).map(String::from).collect()
     }
 
     fn module_of(cid: &str) -> Option<Vec<u8>> {
@@ -281,14 +314,18 @@ mod tests {
         let checker = TempDir::new().unwrap();
         let checker = checker.path();
         let all = [MODEL, LIBRARY, UPPER];
-        // Lean ended without an answer, or wrote no module at all.
+        // Lean ended without an answer, or wrote no module at all. Only the second is worth a note: the lowest
+        // layer that had no module is not waited for, see `stage`.
         assert_eq!(check(checker, &all, &[], false), [None, None, None]);
+        assert_eq!((names(checker), unkept_layers(checker)), (vec![], vec![]));
         assert_eq!(check(checker, &all, &all, true), [None, None, None]);
-        assert_eq!(names(checker), [""; 0]);
+        assert_eq!((names(checker), unkept_layers(checker)), (vec![], cids(&[MODEL])));
         // A module is of no use without the one that it imports.
         assert_eq!(check(checker, &all, &[LIBRARY], true), [None, None, None]);
-        assert_eq!(names(checker), [MODEL]);
+        assert_eq!((names(checker), unkept_layers(checker)), (cids(&[MODEL]), cids(&[LIBRARY])));
         assert_eq!(check(checker, &all, &[MODEL], true), [module_of(MODEL), None, None]);
+        // The note goes when the layer is kept after all.
+        assert_eq!(unkept_layers(checker), [""; 0]);
         assert_eq!(check(checker, &all, &[], true), all.map(module_of));
     }
 
@@ -381,7 +418,7 @@ mod tests {
         // What a check gets, and whether the user reads that a folder of the cache is why every check is slow.
         let replayed = |checker: Option<&Path>, all: &[&str]| {
             let mut log = Log::quiet();
-            let staged = stage(checker, &cids(all), work.path(), &mut log, Limit::seconds(5)).unwrap();
+            let staged = stage(checker, &cids(all), work.path(), &mut log, Limit::seconds(5));
             assert!(staged.builds.is_empty() && staged.kept == 0 && fs::read_dir(work.path()).unwrap().count() == 0);
             assert!(staged.sources.iter().all(|source| source.keep().is_empty()));
             let sources = staged.sources.clone();
@@ -422,7 +459,7 @@ mod tests {
         let checker = checker.path();
         // The process ended while Lean wrote the module, so nobody removed its folder.
         let work = TempDir::new().unwrap();
-        let staged = stage(Some(checker), &cids(&[MODEL]), work.path(), &mut Log::quiet(), Limit::seconds(5)).unwrap();
+        let staged = stage(Some(checker), &cids(&[MODEL]), work.path(), &mut Log::quiet(), Limit::seconds(5));
         let Source::Replay(Some((_, file))) = &staged.sources[0] else { panic!("{:?}", staged.sources) };
         fs::write(file, "half a module").unwrap();
         let left = file.parent().unwrap().to_path_buf();
@@ -446,29 +483,98 @@ mod tests {
         let stage = |all: &[String], work: &TempDir, seconds| {
             stage(Some(checker), all, work.path(), &mut Log::quiet(), Limit::seconds(seconds))
         };
-        let staged = stage(&all, &first, 5).unwrap();
-        assert_eq!(stage(&all, &second, 0).unwrap_err().kind, Kind::Timeout);
+        let staged = stage(&all, &first, 5);
         for source in &staged.sources {
             let Source::Replay(Some((_, file))) = source else { panic!("{source:?}") };
             fs::write(file, "module").unwrap();
         }
         staged.keep();
-        let found = stage(&all, &second, 0).unwrap();
+        let found = stage(&all, &second, 0);
         assert!(found.builds.is_empty() && found.sources.iter().all(|source| matches!(source, Source::Kept(_))));
         // Another library on a model that is kept waits for nobody.
         let upper = cids(&[MODEL, UPPER]);
-        let other = stage(&upper, &first, 0).unwrap();
+        let other = stage(&upper, &first, 0);
         assert_eq!((other.builds.len(), &other.sources[0]), (1, &Source::Kept(module(MODEL))));
         // A check that waited gets the module of the check that it waited for, and replays nothing.
         let third = TempDir::new().unwrap();
         let waited = std::thread::scope(|scope| {
-            let waiting = scope.spawn(|| stage(&upper, &third, 5).unwrap());
-            std::thread::sleep(std::time::Duration::from_millis(200));
+            let waiting = scope.spawn(|| stage(&upper, &third, 5));
+            std::thread::sleep(Duration::from_millis(200));
             let Source::Replay(Some((_, file))) = &other.sources[1] else { panic!("{:?}", other.sources) };
             fs::write(file, "module").unwrap();
             other.keep();
             waiting.join().unwrap()
         });
         assert!(waited.builds.is_empty() && waited.sources == [MODEL, UPPER].map(|cid| Source::Kept(module(cid))));
+    }
+
+    #[test]
+    fn no_check_waits_until_its_time_is_over() {
+        let checker = TempDir::new().unwrap();
+        let checker = checker.path();
+        let (first, second) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+        let all = cids(&[MODEL, LIBRARY]);
+        let stage = |work: &TempDir, seconds| {
+            let started = Instant::now();
+            let staged = stage(Some(checker), &all, work.path(), &mut Log::quiet(), Limit::seconds(seconds));
+            (staged, started.elapsed())
+        };
+        let beside = |staged: &Staged| {
+            staged.builds.is_empty()
+                && staged.kept == 0
+                && staged.sources == [Source::Replay(None), Source::Replay(None)]
+        };
+        // A check replays both layers and takes long. Another one waits a third of its three seconds. Then it
+        // replays the texts beside the first and keeps nothing, with two seconds left. One without time waits
+        // for nothing, and that is no error either.
+        let (slow, _) = stage(&first, 5);
+        assert_eq!(slow.builds.len(), 2);
+        let (waited, time) = stage(&second, 3);
+        assert!(beside(&waited) && Duration::from_millis(900) <= time && time < Duration::from_secs(2), "{time:?}");
+        let (late, time) = stage(&second, 0);
+        assert!(beside(&late) && time < Duration::from_millis(500), "{time:?}");
+        assert_eq!(fs::read_dir(second.path()).unwrap().count(), 0);
+        // The wait of a wallet, and of a tool that has no limit.
+        let seconds = |limit| patience(limit).as_secs_f64().round() as u64;
+        assert_eq!([240, 30, 0].map(|all| seconds(Limit::seconds(all))), [80, 10, 0]);
+        assert_eq!(seconds(Limit::none()), 80);
+        // The slow check has its answer, and Lean wrote no module of the model: its text leaves out a name
+        // that the kernel adds. The next check finds the lock free and replays again. A third one does not wait
+        // for it: there was nothing to wait for last time.
+        slow.keep();
+        assert_eq!((names(checker), unkept_layers(checker)), (vec![], cids(&[MODEL])));
+        let (next, _) = stage(&first, 5);
+        assert_eq!(next.builds.len(), 2);
+        let (third, time) = stage(&second, 30);
+        assert!(beside(&third) && time < Duration::from_millis(500), "{time:?}");
+    }
+
+    #[test]
+    fn a_check_waits_once_for_all_its_layers() {
+        let checker = TempDir::new().unwrap();
+        let checker = checker.path();
+        let (first, second) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+        let stage = |all: &[&str], work: &TempDir, seconds| {
+            stage(Some(checker), &cids(all), work.path(), &mut Log::quiet(), Limit::seconds(seconds))
+        };
+        // One check replays the model, and another one a library on it, which is long in the making.
+        let model = stage(&[MODEL], &first, 5);
+        let lock = layers(checker).join(format!("{LIBRARY}.lock"));
+        let library = modules::lock_within(&lock, Duration::ZERO).unwrap().unwrap();
+        // A third check has six seconds, so two of them to wait. It has the module of the model after a second
+        // and a half. That leaves half a second for the library, and not a third of what the check has then.
+        let started = Instant::now();
+        let waited = std::thread::scope(|scope| {
+            let waiting = scope.spawn(|| stage(&[MODEL, LIBRARY], &second, 6));
+            std::thread::sleep(Duration::from_millis(1500));
+            let Source::Replay(Some((_, file))) = &model.sources[0] else { panic!("{:?}", model.sources) };
+            fs::write(file, "module").unwrap();
+            model.keep();
+            waiting.join().unwrap()
+        });
+        let time = started.elapsed();
+        assert_eq!(waited.sources, [Source::Kept(module(MODEL)), Source::Replay(None)]);
+        assert!(Duration::from_millis(1900) <= time && time < Duration::from_millis(2500), "{time:?}");
+        drop(library);
     }
 }
