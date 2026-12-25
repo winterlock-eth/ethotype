@@ -10,7 +10,8 @@ a checked certificate, the execution is a run of the first tree that ends the fr
 success (`run_of_exec`). The lemmas here take such a run apart.
 
 * Steps that keep nothing about the machine state: `next_any`, `dest_any`, `branch_any`,
-  `branchTo_any`. They serve where a proof only needs to know which tree the run goes on in.
+  `branchTo_any`, and `branch_rejects`, `branchTo_rejects` for a JUMPI whose target only
+  reverts. They serve where a proof only needs to know which tree the run goes on in.
 * `call_returns`: a call of an entry that cannot end the frame returns, and the run goes on
   after the call, from a state about which nothing is known.
 * `pop_any`, `swap_any`: POP and SWAP on a stack about which nothing is known. That the
@@ -71,6 +72,23 @@ theorem branchTo_any {k : Nat} {o : Outcome}
   cases run with
   | toZero _ _ rest => exact .inl ⟨_, rest⟩
   | toSucc _ _ _ _ entry _ rest => exact .inr ⟨_, _, entry, rest⟩
+
+/-- A JUMPI to a tree of the same entry that only reverts: the run goes on after it. -/
+theorem branch_rejects (rejects : g.noOk = true)
+    (run : SFunc.RunCut fs sevm C D (.branch f g) r) : ∃ D', SFunc.RunCut fs sevm C D' f r := by
+  rcases branch_any run with rest | ⟨_, rest⟩
+  · exact rest
+  · exact (SFunc.RunCutP.false_of_noOk rest rejects).elim
+
+/-- A JUMPI to another entry whose tree only reverts: a run that ends goes on after it. -/
+theorem branchTo_rejects {k : Nat} {o : Outcome} (entry : fs[k]? = some g)
+    (rejects : g.noOk = true) (run : SFunc.RunCut fs sevm C D (.branchTo f k) (.done o)) :
+    ∃ D', SFunc.RunCut fs sevm C D' f (.done o) := by
+  rcases branchTo_any run with rest | ⟨target, _, entry', rest⟩
+  · exact rest
+  · rw [entry] at entry'
+    cases entry'
+    exact (SFunc.RunCutP.false_of_noOk rest rejects).elim
 
 /-! ## Trees that cannot end the frame with success -/
 
@@ -230,6 +248,7 @@ theorem caller_of_sub_branchTo {mask c d : Bytes} {lm lc ld} {k : Nat} (entry : 
 
 #print axioms run_of_exec
 #print axioms branchTo_any
+#print axioms branchTo_rejects
 #print axioms no_success_entry
 #print axioms call_returns
 #print axioms pop_any

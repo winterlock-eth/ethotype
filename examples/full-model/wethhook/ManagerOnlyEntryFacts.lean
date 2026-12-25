@@ -1,23 +1,20 @@
 import wethhook.Lifted
 import lib.Route
+import lib.Success
 import rules.ManagerOnlyEntry
-import Blanc.Lift.InvWalkWorld
-import Blanc.Lift.WalkInvKit
 
 /-!
-# What is checked of the plan for manager-only-entry on WETHHook
+# What Lean's kernel decides about WETHHook for manager-only-entry
 
-`ManagerOnlyEntryMainnet Wethhook.code` is not proved. This module holds the facts that the
-plan in the README rests on, each decided or proved through Lean's kernel:
+The facts about the 54 trees of the certificate that the proof in
+`wethhook/ManagerOnlyEntry.lean` rests on, each decided or proved through Lean's kernel:
 
 * where the dispatcher's comparisons send the ten selectors;
 * that eight of the ten callbacks cannot end without an error, for any caller;
 * that the trees a wrong caller is sent to cannot end without an error;
 * that for `beforeInitialize` and `beforeSwap`, the two callbacks that can succeed, every
   successful run from the place where the arguments are decoded has the pool manager of
-  Ethereum mainnet as caller.
-
-What is missing for the theorem is the walk from the first instruction to those places.
+  Ethereum mainnet as caller (`check_beforeInitialize`, `check_beforeSwap`).
 -/
 
 open Jaune Blanc Blanc.Lift
@@ -127,13 +124,8 @@ theorem rejections : t_03ff_c53.noOk = true ∧ t_014d_c2.noOk = true ∧ t_0ec0
 
 /-! ## The comparison of the caller -/
 
-/-- A word that leaves zero when another is subtracted from it is that other word. -/
-theorem eq_of_sub_eq_zero {x y : B256} (zero : x - y = 0) : x = y := by
-  have cancel := B256.sub_add_cancel (x := x) (y := y)
-  rw [zero, B256.add_comm, B256.add_zero] at cancel
-  exact cancel.symm
-
-/-- The constant that the code compares with the caller. -/
+/-- The constant that the code compares with the caller: the 32 bytes it pushes, under the
+mask of 20 bytes it pushes before them. -/
 abbrev managerWord : B256 :=
   Bytes.toB256 [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 4, 68, 76, 93, 199, 92, 179, 88,
       56, 13, 46, 61, 224, 138, 144] &&&
@@ -141,12 +133,9 @@ abbrev managerWord : B256 :=
       255, 255, 255, 255]
 
 /-- A caller whose word is that constant is the pool manager of Ethereum mainnet. -/
-theorem manager_of_word {caller : Adr} (same : caller.toB256 - managerWord = 0) :
+theorem manager_of_word {caller : Adr} (same : caller.toB256 = managerWord) :
     caller.toNat = ManagerOnlyEntry.mainnetManager := by
-  have word : caller = managerWord.toAdr := by
-    rw [← toAdr_toB256 caller]
-    exact congrArg B256.toAdr (eq_of_sub_eq_zero same)
-  rw [word]
+  rw [Success.adr_of_word same]
   decide +kernel
 
 variable {sevm : Sevm} {post : Devm}
@@ -154,76 +143,26 @@ variable {sevm : Sevm} {post : Devm}
 /-- `beforeInitialize`: a run of the lifted program from the place where its decoders have
 returned, from any machine state, that ends the frame with success has the manager as
 caller. The tree is `JUMPDEST POP PUSH20 ff…ff PUSH32 manager AND CALLER SUB PUSH2 03ff
-JUMPI`. -/
+JUMPI`, and the JUMPI goes to a tree that reverts with `NotPoolManager()`. -/
 theorem check_beforeInitialize {C : List Nat} {D : Devm}
     (run : SFunc.RunCut cert.prog sevm C D t_01e0_c53 (.done (.halted post))) :
     sevm.caller.toNat = ManagerOnlyEntry.mainnetManager := by
-  rw [St.self' D] at run
-  obtain ⟨G, run⟩ := ric_dest run
-  obtain ⟨d, step, run⟩ := ric_next run
-  obtain ⟨x, popped⟩ := of_run_pop step
-  have shape := St.of_stackRel popped
-  generalize d.stack = S, d.gasLeft = G1 at shape
-  subst shape
-  clear step popped
-  obtain ⟨d, step, run⟩ := ric_next run
-  obtain ⟨_, rfl⟩ := ri_push step
-  obtain ⟨d, step, run⟩ := ric_next run
-  obtain ⟨_, rfl⟩ := ri_push step
-  obtain ⟨d, step, run⟩ := ric_next run
-  obtain ⟨_, rfl⟩ := ri_and step
-  obtain ⟨d, step, run⟩ := ric_next run
-  obtain ⟨_, rfl⟩ := ri_caller step
-  obtain ⟨d, step, run⟩ := ric_next run
-  obtain ⟨_, rfl⟩ := ri_sub step
-  obtain ⟨d, step, run⟩ := ric_next run
-  obtain ⟨_, rfl⟩ := ri_push step
-  rcases ric_branch run with ⟨zero, -⟩ | ⟨-, _, run⟩
-  · exact manager_of_word zero
-  · exact (SFunc.RunCutP.false_of_noOk run rejections.1).elim
+  obtain ⟨D, run⟩ := Success.dest_any run
+  obtain ⟨D, run⟩ := Success.next_any run
+  exact manager_of_word (Success.caller_of_sub_branch rejections.1 run)
 
 /-- `beforeSwap`, the one callback that does work: the same from the place where its decoders
 have returned. The tree is `JUMPDEST POP POP PUSH20 ff…ff PUSH32 manager AND SWAP1 DUP2 CALLER
-SUB PUSH2 0ec0 JUMPI`. -/
-theorem check_beforeSwap {D : Devm}
-    (run : SFunc.RunCut cert.prog sevm [] D t_0a16_c45 (.done (.halted post))) :
+SUB PUSH2 0ec0 JUMPI`, and the JUMPI goes to entry 18, which reverts with
+`NotPoolManager()`. -/
+theorem check_beforeSwap {C : List Nat} {D : Devm}
+    (run : SFunc.RunCut cert.prog sevm C D t_0a16_c45 (.done (.halted post))) :
     sevm.caller.toNat = ManagerOnlyEntry.mainnetManager := by
-  rw [St.self' D] at run
-  obtain ⟨G, run⟩ := ric_dest run
-  obtain ⟨d, step, run⟩ := ric_next run
-  obtain ⟨x, popped⟩ := of_run_pop step
-  have shape := St.of_stackRel popped
-  generalize d.stack = S, d.gasLeft = G1 at shape
-  subst shape
-  clear step popped
-  obtain ⟨d, step, run⟩ := ric_next run
-  obtain ⟨x, popped⟩ := of_run_pop step
-  have shape := St.of_stackRel popped
-  generalize d.stack = S, d.gasLeft = G1 at shape
-  subst shape
-  clear step popped
-  obtain ⟨d, step, run⟩ := ric_next run
-  obtain ⟨_, rfl⟩ := ri_push step
-  obtain ⟨d, step, run⟩ := ric_next run
-  obtain ⟨_, rfl⟩ := ri_push step
-  obtain ⟨d, step, run⟩ := ric_next run
-  obtain ⟨_, rfl⟩ := ri_and step
-  obtain ⟨d, step, run⟩ := ric_next run
-  rcases S with _ | ⟨a, S⟩
-  · have none := of_run_swap step
-    simp [St.stack, Jaune.List.swap] at none
-  obtain ⟨_, rfl⟩ := ri_swap (S' := a :: _ :: S) rfl step
-  obtain ⟨d, step, run⟩ := ric_next run
-  obtain ⟨_, rfl⟩ := ri_dup (w := _) rfl step
-  obtain ⟨d, step, run⟩ := ric_next run
-  obtain ⟨_, rfl⟩ := ri_caller step
-  obtain ⟨d, step, run⟩ := ric_next run
-  obtain ⟨_, rfl⟩ := ri_sub step
-  obtain ⟨d, step, run⟩ := ric_next run
-  obtain ⟨_, rfl⟩ := ri_push step
-  rcases ric_branchTo (g := t_0ec0_c18) (by simp) rfl run with ⟨zero, -⟩ | ⟨-, _, run⟩
-  · exact manager_of_word zero
-  · exact (SFunc.RunCutP.false_of_noOk run rejections.2.2.1).elim
+  obtain ⟨D, run⟩ := Success.dest_any run
+  obtain ⟨D, run⟩ := Success.next_any run
+  obtain ⟨D, run⟩ := Success.next_any run
+  exact manager_of_word
+    (Success.caller_of_sub_branchTo (g := t_0ec0_c18) rfl rejections.2.2.1 run)
 
 #print axioms first_comparison
 #print axioms route_beforeSwap
