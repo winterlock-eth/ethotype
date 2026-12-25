@@ -13,6 +13,8 @@ structure Tables where
   names : Std.HashMap Nat Name := {(0, .anonymous)}
   levels : Std.HashMap Nat Level := {(0, .zero)}
   exprs : Std.HashMap Nat Expr := {}
+  -- What the kernel may spend. Lean counts it over the whole load, not for each declaration.
+  budget : USize := 5000000
 
 abbrev Parse := Except String
 
@@ -89,7 +91,7 @@ private def hints (j : Json) : Parse ReducibilityHints := do
   | _ => throw "unknown hint"
 
 -- The kernel ignores metadata and the difference between have and let. Exports leave both out.
-private partial def bare (e : Expr) : Expr :=
+partial def bare (e : Expr) : Expr :=
   e.replace fun
     | .mdata _ e => some (bare e)
     | .letE n t v b true => some (.letE n (bare t) (bare v) (bare b) false)
@@ -119,8 +121,8 @@ private def known (env : Kernel.Environment) (want : ConstantVal) (kind : Kind) 
   unless agrees && same found want do throw s!"{want.name} differs from the installed Lean"
   return true
 
-private def add (env : Kernel.Environment) (decl : Declaration) (name : Name) : Parse Kernel.Environment :=
-  match env.addDeclCore 5000000 8192 decl none with
+private def Tables.add (env : Kernel.Environment) (decl : Declaration) (name : Name) : Parse Kernel.Environment :=
+  match env.addDeclCore t.budget 8192 decl none with
   | .ok env => return env
   | .error _ => throw s!"the kernel rejected {name}"
 
@@ -141,7 +143,7 @@ private def Tables.inductive (env : Kernel.Environment) (j : Json) : Parse Kerne
         return Constructor.mk n c.type
       return InductiveType.mk val.name val.type ctors
     let val ← t.constant first
-    result ← add env (.inductDecl val.levelParams (← nat first "numParams") types false) val.name
+    result ← t.add env (.inductDecl val.levelParams (← nat first "numParams") types false) val.name
   -- The kernel derived the recursors itself. The pinned text must describe the same ones.
   for (parts, kind) in [(types, kind), (ctors, fun _ => pure .constructor), (recs, fun _ => pure .recursor)] do
     for part in parts do
@@ -154,11 +156,11 @@ private def Tables.declare (env : Kernel.Environment) (row : Json) : Parse Kerne
     let val ← t.constant d
     let value ← t.expr d "value"
     if ← known env val (.definition value) then return env
-    return ← add env (.defnDecl { val with value, hints := ← hints (← d.getObjVal? "hints"), safety := .safe }) val.name
+    return ← t.add env (.defnDecl { val with value, hints := ← hints (← d.getObjVal? "hints"), safety := .safe }) val.name
   if let .ok d := row.getObjVal? "thm" then
     let val ← t.constant d
     if ← known env val .theorem then return env
-    return ← add env (.thmDecl { val with value := ← t.expr d "value" }) val.name
+    return ← t.add env (.thmDecl { val with value := ← t.expr d "value" }) val.name
   if let .ok d := row.getObjVal? "inductive" then return ← t.inductive env d
   for key in ["axiom", "quot", "opaque"] do
     if let .ok d := row.getObjVal? key then
@@ -200,8 +202,10 @@ private def step (state : State) (line : String) : Parse State := do
   if let .ok i := nat row "il" then return { state with tables.levels := t.levels.insert i (← t.newLevel row) }
   state.declare row
 
-/-- Add the pinned definitions to an installed environment. Returns the names that the file declares. -/
-def load (base : Kernel.Environment) (path : String) (limit : Nat := 1 <<< 24) : IO (Kernel.Environment × NameSet) := do
+/-- Add the pinned definitions to an installed environment. Returns the names that the file declares.
+    With `rests`, the file may use what the environment declares without declaring it again. -/
+def load (base : Kernel.Environment) (path : String) (limit : Nat := 1 <<< 24) (budget : Nat := 5000000)
+    (rests := false) : IO (Kernel.Environment × NameSet) := do
   let data ← IO.FS.withFile path .read fun handle => handle.read (limit + 1).toUSize
   let some text := String.fromUTF8? data | throw <| IO.userError "invalid UTF-8 definitions"
   unless data.size ≤ limit && text.endsWith "\n" do throw <| IO.userError "invalid size or end of definitions"
@@ -210,22 +214,74 @@ def load (base : Kernel.Environment) (path : String) (limit : Nat := 1 <<< 24) :
     let info ← (← Json.parse first).getObjVal? "meta"
     (← (← info.getObjVal? "format").getObjVal? "version").getStr?
   unless version matches .ok "3.1.0" do throw <| IO.userError "unknown format of definitions"
-  let mut state : State := { env := base }
+  let mut state : State := { env := base, tables.budget := budget.toUSize }
   for row in rows do
     match step state row with
     | .ok next => state := next
     | .error reason => throw <| IO.userError s!"invalid definitions: {reason}"
-  if let some n := state.used.toList.find? (!state.declared.contains ·) then
+  let lacks := fun n => !state.declared.contains n && !(rests && (base.find? n).isSome)
+  if let some n := state.used.toList.find? lacks then
     throw <| IO.userError s!"invalid definitions: {n} is used but not declared"
   return (state.env, state.declared)
 
-/-- A rule may use only what its pinned definitions declare. Otherwise its CID would not fix its meaning. -/
-def covers (declared : NameSet) (predicate : String) : IO Unit := do
+/- A model in several parts (pcc-ndjson-zlib-v1) rests on a base: the modules Init and Std of the one Lean that
+   its manifest names, and nothing else of the checker. The exporter leaves out what the base declares, and the
+   checker loads the rest on exactly this environment. Both take it from here. -/
+def baseModules : Array Import := #[{module := `Init}, {module := `Std}]
+
+def base : IO Environment := importModules baseModules {}
+
+/-- Whether two environments mean the same by a constant, as far as `known` compares them. -/
+private def agree (a b : ConstantInfo) : Bool :=
+  a.levelParams == b.levelParams && bare a.type == bare b.type && match a, b with
+    | .defnInfo x, .defnInfo y => x.safety == y.safety && bare x.value == bare y.value
+    | .opaqueInfo x, .opaqueInfo y => x.isUnsafe == y.isUnsafe && bare x.value == bare y.value
+    | .inductInfo x, .inductInfo y => x.numParams == y.numParams && x.ctors == y.ctors
+    | .thmInfo _, .thmInfo _ | .axiomInfo _, .axiomInfo _ | .quotInfo _, .quotInfo _ | .ctorInfo _, .ctorInfo _
+    | .recInfo _, .recInfo _ => true
+    | _, _ => false
+
+/-- The first name that a model on the base declares otherwise than `ours` does. The checker has more than the
+    base: the contract type of Bytecode and Lean itself. A model must not give one of those names another
+    meaning, as no model that is loaded beside them can. -/
+def differs (ours loaded : Kernel.Environment) (declared : NameSet) : Option Name :=
+  declared.toList.find? fun n => match ours.find? n, loaded.find? n with
+    | some a, some b => !agree a b
+    | _, _ => false
+
+/-- Where the definitions of a rule come from as data, as the program says it on the command line: `--model FILE`,
+    or `--large FILE BYTES BUDGET` for a model that rests on the base. -/
+structure Source where
+  path : String
+  large : Option (Nat × Nat) := none
+
+def Source.take : List String → IO (Option Source × List String)
+  | "--model" :: path :: rest => return (some { path }, rest)
+  | "--large" :: path :: limit :: budget :: rest => do
+    let (some limit, some budget) := (limit.toNat?, budget.toNat?) | throw <| IO.userError "invalid limits of the model"
+    return (some { path, large := some (limit, budget) }, rest)
+  | args => return (none, args)
+
+/-- Load a model on the base. Returns the base too. The kernel counts its steps for each thread, from the start
+    of the thread on, and stops at the budget of the call that it is in. So the load runs on a thread of its own:
+    its budget is for this load alone, and the count of what follows is zero, as it is after a compiled model. -/
+def loadOnBase (path : String) (limit budget : Nat) : IO (Kernel.Environment × NameSet × Kernel.Environment) := do
+  let base := (← base).toKernelEnv
+  let loading ← IO.asTask (prio := .dedicated) (load base path limit budget (rests := true))
+  let (env, declared) ← IO.ofExcept (← IO.wait loading)
+  return (env, declared, base)
+
+/-- A rule may use only what its pinned definitions declare. Otherwise its CID would not fix its meaning.
+    The base of a model in several parts belongs to them, because its manifest pins the Lean. -/
+def covers (declared : NameSet) (predicate : String) (base : Option Kernel.Environment := none) : IO Unit := do
   let (_, rows) ← readTable predicate
   let some terms := decode rows | throw <| IO.userError "invalid predicate table"
   for e in terms do
     if let some n := reference? e then
-      unless declared.contains n do
+      if let some base := base then
+        unless declared.contains n || (base.find? n).isSome do
+          throw <| IO.userError s!"The rule uses {n}, but neither its model nor Init and Std of its Lean declare it"
+      else unless declared.contains n do
         throw <| IO.userError s!"The rule uses {n}, but its model does not. Use {n} in a definition of the model file too"
 
 end PCC.Model

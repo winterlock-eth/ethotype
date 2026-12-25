@@ -223,7 +223,8 @@ fn compile(here: &Path, sources: &Sources, own: Option<&Path>, quiet: bool) -> R
         }
         None => None,
     };
-    let model = own.as_ref().map(|source| Own { source, definitions: &definitions });
+    let export = models::Export { path: &definitions, encoding: models::Encoding::V0 };
+    let model = own.as_ref().map(|source| Own { source, definitions: export });
     let mut terms = Terms::new();
     for (name, source) in sources.iter().filter(|(name, _)| !name.contains('.')) {
         let [filename, _, names @ ..] = &source[..] else { continue };

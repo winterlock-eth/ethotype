@@ -14,6 +14,9 @@ RAW, DAG, PB = 0x55, 0x71, 0x70
 # The Lean definitions that come with the program, as compressed blocks in decompression order.
 MODELS = {"Bytecode": {"model": "bytecode/model.zlib"},
           "ExitModel": {"model": "exit/model.zlib", "tail": "exit/tail.zlib"}}
+# A model in several parts: the Lean whose Init and Std it leaves out, and its limits.
+LEAN = "4.36.0"
+MAX_BLOCK, MAX_PARTS, MAX_LARGE = 1 << 20, 16, 96 << 20
 
 
 class Link(str):
@@ -45,7 +48,7 @@ def unpack(block):
 
 
 def dag_cbor(value):
-    """Canonical DAG-CBOR for the three kinds of values that Ethotype publishes."""
+    """Canonical DAG-CBOR for the four kinds of values that Ethotype publishes."""
     def head(major, n):
         size = 0 if n < 24 else 1 if n < 1 << 8 else 2
         return bytes([major << 5 | (n if not size else 23 + size)]) + n.to_bytes(2, "big")[2 - size:]
@@ -55,6 +58,8 @@ def dag_cbor(value):
         return head(6, 42) + head(2, len(data)) + data
     if isinstance(value, str):
         return head(3, len(value.encode())) + value.encode()
+    if isinstance(value, list):
+        return head(4, len(value)) + b"".join(map(dag_cbor, value))
     keys = sorted(value, key=lambda key: (len(key), key))
     return head(5, len(value)) + b"".join(dag_cbor(key) + dag_cbor(value[key]) for key in keys)
 
@@ -77,12 +82,48 @@ def model_cid(name):
     return cid(model_block(name), DAG)
 
 
-def property_block(table):
-    return dag_cbor({"model": Link(model_cid(model_of(table))), "predicate": Link(cid(table))})
+def cut(text):
+    """The parts of the export of a model, before they are compressed.
+
+    A part takes whole lines of at most 1 MiB together. If that gives more than 16 parts it is 2 MiB, and so on
+    up to 6 MiB. A longer line is a part of its own.
+    """
+    if not text.endswith(b"\n") or len(text) > MAX_LARGE:
+        raise ValueError("Expected at most 96 MiB in whole lines")
+    for step in range(1 << 20, (6 << 20) + 1, 1 << 20):
+        parts, start, end = [], 0, 0
+        while end < len(text):
+            line = text.index(b"\n", end) + 1
+            if end > start and line - start > step:
+                parts.append(text[start:end])
+                start = end
+            end = line
+        parts.append(text[start:end])
+        if len(parts) <= MAX_PARTS:
+            return parts
+    raise ValueError("More than 16 parts")
 
 
-def property_cid(table):
-    return cid(property_block(table), DAG)
+def large_blocks(text):
+    """The blocks of a model in several parts."""
+    blocks = [zlib.compress(part, 9) for part in cut(text)]
+    if any(len(block) > MAX_BLOCK for block in blocks):
+        raise ValueError("A part exceeds 1 MiB")
+    return blocks
+
+
+def large_model_block(blocks, lean=LEAN):
+    return dag_cbor({"lean": lean, "parts": [Link(cid(block)) for block in blocks], "encoding": "pcc-ndjson-zlib-v1"})
+
+
+def property_block(table, model=None):
+    """model is the block that lists the definitions of a rule with a model of its own."""
+    model = cid(model, DAG) if model else model_cid(model_of(table))
+    return dag_cbor({"model": Link(model), "predicate": Link(cid(table))})
+
+
+def property_cid(table, model=None):
+    return cid(property_block(table, model), DAG)
 
 
 def lookup_key(prop, digest):
@@ -96,16 +137,23 @@ def guard(prop, code, proof, inputs, program):
                       "proof": cid(proof), "inputs": inputs, "program": program}) + b"\n"
 
 
-def save_copy(folder, name, table):
-    """What ethotype fetch writes, so that a test can use a published rule offline. Returns its CID."""
-    key = property_cid(table)
+def save_copy(folder, name, table, blocks=None, model=None):
+    """What ethotype fetch writes, so that a test can use a published rule offline. Returns its CID.
+
+    blocks are the parts of a model in several parts, and model is the block that lists them.
+    """
+    model = model or blocks and large_model_block(blocks)
+    key = property_cid(table, model)
     folder.mkdir()
+    parts = {f"part-{i:02}.zlib": block for i, block in enumerate(blocks or ())}
     for file, data in {
         "ethotype.toml": f'# Saved by ethotype fetch\n[properties]\n{name} = "{key}"\n'.encode(),
         "statement.txt": b"Written by a test\n",
-        "property.cbor": property_block(table),
+        "property.cbor": property_block(table, model),
         "predicate.expr": table,
-        "definitions.ndjson": b"".join(map(unpack, model_blocks(model_of(table)).values())),
+        "definitions.ndjson": b"".join(map(unpack, blocks or model_blocks(model_of(table)).values())),
+        **parts,
+        **({"model.cbor": model} if model else {}),
     }.items():
         (folder / file).write_bytes(data)
     return key

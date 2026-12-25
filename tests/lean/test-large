@@ -1,0 +1,321 @@
+#!/usr/bin/env -S python3 -IB
+"""A model can come in up to sixteen parts that leave out what Lean's own Init and Std declare.
+
+Check a rule on such a model the way a wallet does, from a saved copy, and try what must be refused: other
+limits, another order or cut of the parts, another Lean, and definitions that smuggle something past the checker.
+Every refusal is UNKNOWN with status 2.
+"""
+from base64 import b64encode
+from concurrent.futures import ThreadPoolExecutor
+from hashlib import sha256
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import zlib
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "tests/integration"))
+from formats import (DAG, LEAN, Link, cid, cut, dag_cbor, large_blocks, large_model_block,  # noqa: E402
+                     model_blocks, property_cid, save_copy, unpack)
+
+ETHOTYPE = os.path.abspath(os.environ.get("ETHOTYPE") or ROOT / "target/release/ethotype")
+MODEL = """import Bytecode
+namespace Wide
+inductive Color | red | green
+def pick : Color → Nat
+  | .red => 1
+  | .green => 2
+def Sized (code : Demo.Code) (n : Nat) : Prop := code.size = n + pick .red - 1 ∧ code.bytes = code.bytes
+end Wide
+"""
+RULE = "import Wide\ndef Rule (code : Demo.Code) : Prop := Wide.Sized code 3\n"
+PASS = """import Target
+theorem certificate : Target.property Target.runtime := by
+  show Target.runtime.size = 3 + Wide.pick .red - 1 ∧ _
+  exact ⟨by decide, rfl⟩
+"""
+FAIL = """import Target
+theorem certificate : ¬ Target.property Target.runtime := by
+  show ¬ (Target.runtime.size = 3 + Wide.pick .red - 1 ∧ _)
+  exact fun h => absurd h.1 (by decide)
+"""
+# A model with a theorem that costs the kernel some four million steps, of the five million that the rule, the
+# proof and a model of the first kind have together.
+SLOW = """import Bytecode
+namespace Slow
+def walk : Nat → Nat → Nat
+  | 0, sum => sum
+  | n + 1, sum => walk n (sum + n %% 7)
+theorem slow : walk 60000 0 = %d := by decide +kernel
+-- An export starts from the definitions of a model and takes the theorems that they use.
+def kept : PLift (walk 60000 0 = %d) := ⟨slow⟩
+def Sized (code : Demo.Code) : Prop := code.size = 3
+end Slow
+""" % (2 * (sum(n % 7 for n in range(60000)),))
+SLOWLY = "import Slow\ndef Slowly (code : Demo.Code) : Prop := Slow.Sized code\n"
+SLOWER = "import Target\ntheorem certificate : Target.property Target.runtime := (by decide : Target.runtime.size = 3)\n"
+# A rule about a definition of Bytecode that the model above does not declare.
+READ = "import Bytecode\ndef Read (code : Demo.Code) : Prop := code.read 0 1 = 96\n"
+READS = "import Target\ntheorem certificate : Target.property Target.runtime := (rfl : Target.runtime.read 0 1 = 96)\n"
+
+
+def run(*args, cwd, status=(0,)):
+    env = dict(os.environ, XDG_CACHE_HOME=str(Path(cwd) / "cache"))
+    done = subprocess.run([ETHOTYPE, *args], cwd=cwd, env=env, capture_output=True, text=True, timeout=600)
+    assert done.returncode in status, (args, done.returncode, done.stdout[-500:], done.stderr[-1500:])
+    return done
+
+
+class Model:
+    """The text of one model, and how to write copies of rules on it."""
+
+    def __init__(self, work, text):
+        self.work, self.text, self.count = work, text, 0
+        lines = text.decode().splitlines()
+        self.lines, self.rows = lines, [json.loads(line) for line in lines]
+        self.free = 1 + max(row.get("in", 0) for row in self.rows)
+        self.term = 1 + max(row.get("ie", 0) for row in self.rows)
+        strings = {row["in"]: row["str"] for row in self.rows if "str" in row}
+
+        def name(i):
+            return "" if i == 0 else (name(strings[i]["pre"]) + "." + strings[i]["str"]).lstrip(".") if i in strings else "?"
+
+        self.names = {name(i): i for i in strings}
+        self.found = {name(row["def"]["name"]): i for i, row in enumerate(self.rows) if "def" in row}
+
+    def padded(self, size):
+        """The same model with names that nothing uses, in lines of 1 KiB, up to this size."""
+        def line(i):
+            row = {"in": self.free + i, "str": {"pre": 0, "str": ""}}
+            row["str"]["str"] = "p" * (1023 - len(json.dumps(row)))
+            return json.dumps(row) + "\n"
+
+        return self.text + "".join(map(line, range((size - len(self.text)) // 1024))).encode()
+
+    def extra(self, *more):
+        return self.text + "".join(json.dumps(row) + "\n" for row in more).encode()
+
+    def changed(self, i, edit):
+        row = json.loads(self.lines[i])
+        edit(row)
+        return ("\n".join([*self.lines[:i], json.dumps(row), *self.lines[i + 1:]]) + "\n").encode()
+
+    def copy(self, table, text=None, blocks=None, model=None):
+        """A saved copy of the rule with this table. Returns its folder."""
+        self.count += 1
+        folder = self.work / f"copy{self.count}"
+        save_copy(folder, "rule", table, blocks or large_blocks(text or self.text), model)
+        return folder
+
+
+def check(folder, code, proof, verdict, reason=""):
+    """The answer of ethotype check for a copy, which must be this verdict with its status."""
+    status = ("PASS", "FAIL", "UNKNOWN").index(verdict)
+    done = run("check", "rule", code, "--proof", proof, cwd=folder, status=(status,))
+    assert done.stdout.startswith(verdict) and reason in done.stdout, (verdict, reason, done.stdout, done.stderr[-500:])
+
+
+def noise(size):
+    """Text that zlib cannot make much smaller."""
+    blocks = (sha256(i.to_bytes(4, "big")).digest() for i in range(size // 32 + 1))
+    return b64encode(b"".join(blocks))[:size]
+
+
+def main(work):
+    for name, text in {"Wide.lean": MODEL, "Rule.lean": RULE, "Pass.lean": PASS, "Fail.lean": FAIL,
+                       "Read.lean": READ, "Reads.lean": READS, "three.hex": "60f400", "two.hex": "60f4"}.items():
+        (work / name).write_text(text)
+    export = ("lean-export", "--large", "Wide.lean", "wide.ndjson")
+    run("lean-export", "--define-large", "Wide.lean", "wide.ndjson", cwd=work)
+    run(*export, "--author", "Rule.lean", "rule.expr", cwd=work)
+    assert (work / "rule.expr.model").exists()
+    run("lean-export", "--author", "Read.lean", "read.expr", cwd=work)
+    with ThreadPoolExecutor(3) as pool:
+        list(pool.map(lambda args: run(*args, cwd=work), [
+            (*export, "rule.expr", "three.hex", "Pass.lean", "pass.pcc"),
+            (*export, "rule.expr", "two.hex", "Fail.lean", "fail.pcc"),
+            ("lean-export", "read.expr", "three.hex", "Reads.lean", "reads.pcc")]))
+    for name in ("pass", "fail", "reads"):
+        (work / f"{name}.zlib").write_bytes(zlib.compress((work / f"{name}.pcc").read_bytes(), 9))
+    three, two, passes, fails = work / "three.hex", work / "two.hex", work / "pass.zlib", work / "fail.zlib"
+    table, text = (work / "rule.expr").read_bytes(), (work / "wide.ndjson").read_bytes()
+    model = Model(work, text)
+    # The export leaves out Lean's own library and keeps the contract of Bytecode.
+    declared = {name for name in model.found}
+    assert {"Wide.Sized", "Wide.pick", "Demo.Code.size"} <= declared and not {"Nat.add", "Eq.mpr", "id"} & declared
+    assert len(text) < 1 << 18, len(text)
+
+    # The program cuts and lists the parts like the second implementation in formats.py.
+    key = run("lean-export", "--cut", "wide.ndjson", "parts", cwd=work).stdout.strip()
+    blocks = large_blocks(text)
+    listed = large_model_block(blocks)
+    assert listed == dag_cbor({"lean": LEAN, "parts": [Link(cid(blocks[0]))], "encoding": "pcc-ndjson-zlib-v1"})
+    assert len(listed) == 48 + 41 and key == cid(listed, DAG), key
+    assert (work / "parts/model.cbor").read_bytes() == listed
+    assert [(work / "parts/part-00.zlib").read_bytes()] == blocks and len(list((work / "parts").iterdir())) == 2
+
+    # Both verdicts, from a copy as ethotype fetch saves it. A proof for other bytes answers nothing.
+    one = model.copy(table)
+    check(one, three, passes, "PASS")
+    check(one, two, fails, "FAIL")
+    check(one, two, passes, "UNKNOWN")
+    check(one, three, fails, "UNKNOWN")
+    shown = run("show", "rule", cwd=one).stdout
+    assert "Wide.Sized code 3" in shown, shown
+
+    # Three and sixteen parts.
+    three_parts, sixteen = model.padded(5 << 19), model.padded(31 << 19)
+    assert [len(cut(three_parts)), len(cut(sixteen)), len(cut(model.padded(127 << 19)))] == [3, 16, 16]
+    wide = model.copy(table, sixteen)
+    assert len(list(wide.glob("part-*.zlib"))) == 16 and len((wide / "model.cbor").read_bytes()) == 48 + 41 * 16
+    with ThreadPoolExecutor(2) as pool:
+        list(pool.map(lambda copy: check(copy, three, passes, "PASS"), [model.copy(table, three_parts), wide]))
+
+    # The parts in another order are another model, with another CID. Here Lean can read it, because the two
+    # parts hold only names. Under the old CID it is nothing.
+    four = large_blocks(model.padded(7 << 19))
+    swapped = [four[0], four[2], four[1], four[3]]
+    assert len(unpack(four[1])) == len(unpack(four[2])) == 1 << 20 and four[1] != four[2]
+    assert property_cid(table, large_model_block(swapped)) != property_cid(table, large_model_block(four))
+    check(model.copy(table, blocks=swapped), three, passes, "PASS")
+    other = model.copy(table, blocks=swapped, model=large_model_block(four))
+    check(other, three, passes, "UNKNOWN", "part-01.zlib does not match its CID in model.cbor")
+
+    # What the program refuses before Lean sees anything.
+    parts = large_blocks(three_parts)
+    links = [Link(cid(part)) for part in parts]
+    encoding = dag_cbor("encoding") + dag_cbor("pcc-ndjson-zlib-v1")
+    lean, listing = dag_cbor("lean") + dag_cbor(LEAN), dag_cbor("parts") + dag_cbor(links)
+    canonical = b"\xa3" + lean + listing + encoding
+    assert canonical == large_model_block(parts)
+    no_list = "model.cbor is not the list of the parts of a model"
+    seventeen = [zlib.compress(part + b"\n", 9) for part in (b"%d" % i for i in range(17))]
+    long = noise(3 << 19) + b"\n"
+    refused = [
+        # Seventeen parts, and a list that is not written in the one canonical way.
+        (dict(blocks=seventeen), no_list),
+        (dict(blocks=parts, model=b"\xa3" + encoding + lean + listing), no_list),
+        (dict(blocks=parts, model=b"\xa3" + lean + dag_cbor("parts") + b"\x98\x03" + dag_cbor(links)[1:] + encoding),
+         no_list),
+        (dict(blocks=parts, model=canonical + b"\0"), no_list),
+        (dict(blocks=parts, model=large_model_block(parts, "Lean 4.36.0")), no_list),
+        # A part of more than 1 MiB, and more than 96 MiB in all.
+        (dict(blocks=[zlib.compress(long, 9)]), "Oversized"),
+        (dict(blocks=[zlib.compress(b"x" * (96 << 20) + b"\n", 9)]), "Invalid or oversized Lean definitions"),
+        # The same text cut elsewhere.
+        (dict(blocks=[zlib.compress(text[:text.index(b"\n") + 1], 9), zlib.compress(text[text.index(b"\n") + 1:], 9)]),
+         "not cut into their parts"),
+        (dict(blocks=[zlib.compress(text[:-1], 9)]), "whole lines"),
+        # Another Lean has another Init and Std.
+        (dict(blocks=parts, model=large_model_block(parts, "4.35.0")),
+         "These Lean definitions need Lean 4.35.0. This version of ethotype checks with Lean 4.36.0"),
+    ]
+    assert len(zlib.compress(long, 9)) > 1 << 20
+    for copy, reason in refused:
+        check(model.copy(table, **copy), three, passes, "UNKNOWN", reason)
+    # A part that is cut off or changed is not the block that the list links.
+    for damage in (lambda block: block[:-1], lambda block: block[:100] + bytes([block[100] ^ 1]) + block[101:]):
+        damaged = model.copy(table, three_parts)
+        (damaged / "part-01.zlib").write_bytes(damage((damaged / "part-01.zlib").read_bytes()))
+        check(damaged, three, passes, "UNKNOWN", "part-01.zlib does not match its CID in model.cbor")
+
+    # What Lean refuses. The reason is in the messages of the checker, and a wallet gets UNKNOWN.
+    false = [{"in": model.free, "str": {"pre": 0, "str": "False"}}, {"in": model.free + 1, "str": {"pre": 0, "str": "cheat"}},
+             {"ie": model.term, "const": {"name": model.free, "us": []}}]
+    cheat = {"name": model.free + 1, "levelParams": [], "type": model.term}
+    pick = model.rows[model.found["Wide.pick"]]["def"]
+    # The two numbers of a contract, in the order in which the model defines how to read them.
+    first, second = sorted(("Demo.Code.size", "Demo.Code.bytes"), key=model.found.get)
+    reads = model.rows[model.found[first]]["def"]["value"]
+    base = {"in": model.free, "str": {"pre": model.names["Nat"], "str": "succ_ne_zero"}}
+    cases = {
+        "is a new axiom": (table, model.extra(*false, {"axiom": {**cheat, "isUnsafe": False}})),
+        "is a new opaque": (table, model.extra(
+            *false, {"opaque": {**cheat, "value": model.term, "isUnsafe": False, "all": [model.free + 1]}})),
+        "the kernel rejected cheat": (table, model.extra(
+            *false, {"thm": {**cheat, "value": model.term, "all": [model.free + 1]}})),
+        "unsafe definition": (table, model.changed(model.found["Wide.pick"], lambda row: row["def"].update(safety="unsafe"))),
+        # A name of Init with another meaning.
+        "Nat.succ_ne_zero differs from the installed Lean": (table, model.extra(base, {"def": {**pick, "name": model.free}})),
+        # The contract of Bytecode with its two numbers the other way round. The checker itself has Bytecode.
+        f"{second} differs from the installed Lean": (table, model.changed(
+            model.found[second], lambda row: row["def"].update(value=reads))),
+        # Bytecode declares Demo.Code.read and the checker has it. This model does not, so no rule on it can use it.
+        "The rule uses Demo.Code.read, but neither its model nor Init and Std": ((work / "read.expr").read_bytes(), text),
+        "The rule uses PCC.maxRuntimeBytes, but neither": (
+            b"predicate-v1\nc Demo.Code\nc PCC.maxRuntimeBytes\nc True\nl 0 2\n", text),
+        "Lean.Expr is used but not declared": (table, model.extra(
+            {"in": model.free, "str": {"pre": 0, "str": "Lean"}}, {"in": model.free + 1, "str": {"pre": model.free, "str": "Expr"}},
+            {"ie": model.term, "const": {"name": model.free + 1, "us": []}})),
+        "unknown format": (table, text.replace(b'"version":"3.1.0"', b'"version":"9.9.9"', 1)),
+    }
+    assert reads != model.rows[model.found[second]]["def"]["value"]
+
+    def attack(item):
+        i, (reason, (rule, definitions)) = item
+        (work / f"bad{i}.ndjson").write_bytes(definitions)
+        (work / f"bad{i}.expr").write_bytes(rule)
+        done = run("lean-check", "--large", f"bad{i}.ndjson", "verify", f"bad{i}.expr", "three.hex", "pass.pcc",
+                   cwd=work, status=(2,))
+        assert reason in done.stderr and not done.stdout, (reason, done.stdout, done.stderr[-400:])
+        check(model.copy(rule, definitions), three, passes, "UNKNOWN")
+
+    with ThreadPoolExecutor(3) as pool:
+        list(pool.map(attack, enumerate(cases.items())))
+    # The blocks of Bytecode declare what they use of Init again. As a model in parts they are the same
+    # definitions, so the rule about Demo.Code.read has an answer there.
+    bytecode = b"".join(map(unpack, model_blocks("Bytecode").values()))
+    check(model.copy((work / "read.expr").read_bytes(), bytecode), three, work / "reads.zlib", "PASS")
+    # Definitions that leave out Init and Std are no model of the first kind.
+    done = run("lean-check", "--model", "wide.ndjson", "verify", "rule.expr", "three.hex", "pass.pcc", cwd=work, status=(2,))
+    assert "is used but not declared" in done.stderr and not done.stdout, done
+    budget(work, three)
+    print(f"Models in 1, 3 and 16 parts checked, {len(refused) + 3} changed copies and {len(cases)} kinds of definitions refused")
+
+
+def budget(work, three):
+    """The kernel has 20,000,000 steps for a model in parts, and the usual 5,000,000 for what follows."""
+    for name, text in {"Slow.lean": SLOW, "Slowly.lean": SLOWLY, "Slower.lean": SLOWER}.items():
+        (work / name).write_text(text)
+    export = ("lean-export", "--large", "Slow.lean", "slow.ndjson")
+    run("lean-export", "--define-large", "Slow.lean", "slow.ndjson", cwd=work)
+    run(*export, "--author", "Slowly.lean", "slowly.expr", cwd=work)
+    run(*export, "slowly.expr", "three.hex", "Slower.lean", "slower.pcc", cwd=work)
+    (work / "slower.zlib").write_bytes(zlib.compress((work / "slower.pcc").read_bytes(), 9))
+    (work / "slow").mkdir()
+    table, model = (work / "slowly.expr").read_bytes(), Model(work / "slow", (work / "slow.ndjson").read_bytes())
+    theorems = [row["thm"] for row in model.rows if "thm" in row]
+    assert len(theorems) == 2, theorems
+
+    def again(times):
+        """The same model with every theorem this many times more, under other names."""
+        rows = []
+        for i in range(times * len(theorems)):
+            name = model.free + i
+            rows += [{"in": name, "str": {"pre": 0, "str": f"again{i}"}},
+                     {"thm": {**theorems[i % len(theorems)], "name": name, "all": [name]}}]
+        return model.extra(*rows)
+
+    # Eight times the theorem is more than the kernel may do for a model. So twice is more than it may do for
+    # all that follows, and the rule still has its answer: the model has a count of its own.
+    twice, eight = again(1), again(7)
+    (work / "eight.ndjson").write_bytes(eight)
+
+    def refuse(_):
+        done = run("lean-check", "--large", "eight.ndjson", "verify", "slowly.expr", "three.hex", "slower.pcc",
+                   cwd=work, status=(2,))
+        assert "the kernel rejected again" in done.stderr and not done.stdout, done
+
+    with ThreadPoolExecutor(3) as pool:
+        list(pool.map(lambda job: job[0](*job[1:]), [
+            (check, model.copy(table, twice), three, work / "slower.zlib", "PASS"),
+            (check, model.copy(table, eight), three, work / "slower.zlib", "UNKNOWN"),
+            (refuse, None)]))
+
+
+if __name__ == "__main__":
+    with tempfile.TemporaryDirectory() as directory:
+        main(Path(directory).resolve())

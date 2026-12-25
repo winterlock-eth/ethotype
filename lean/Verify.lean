@@ -315,9 +315,7 @@ private def inspectPredicate (env : Environment) (model : Name) (path : String)
   IO.println text
 
 def main (args : List String) : IO Unit := do
-  let (definitions, args) := match args with
-    | "--model" :: path :: rest => (some path, rest)
-    | _ => (none, args)
+  let (definitions, args) ← Model.Source.take args
   let label :: rest := args | throw <| IO.userError "missing model"
   let model ← match label with
     | "Bytecode" => pure `Bytecode
@@ -328,11 +326,20 @@ def main (args : List String) : IO Unit := do
   unless env.header.moduleNames.toList.dropWhile (· != model) == model :: verifierModules do
     throw <| IO.userError "unexpected modules beside the model"
   let env ← match definitions with
-    | some path =>
-      let (loaded, declared) ← Model.load env.toKernelEnv path
+    | some { path, large } =>
       let some predicate := rest[1]? | throw <| IO.userError "missing predicate"
-      Model.covers declared predicate
-      pure <| Environment.ofKernelEnv loaded
+      match large with
+      | some (limit, budget) =>
+        -- The kernel gets the base and the model, and nothing of what this program has imported.
+        let (loaded, declared, base) ← Model.loadOnBase path limit budget
+        if let some n := Model.differs env.toKernelEnv loaded declared then
+          throw <| IO.userError s!"invalid definitions: {n} differs from the installed Lean"
+        Model.covers declared predicate (some base)
+        pure <| Environment.ofKernelEnv loaded
+      | none =>
+        let (loaded, declared) ← Model.load env.toKernelEnv path
+        Model.covers declared predicate
+        pure <| Environment.ofKernelEnv loaded
     | none => pure env
   let base := env.toKernelEnv
   match rest with

@@ -15,6 +15,8 @@ use std::{
 };
 
 const HEADER: &str = "# Saved by ethotype fetch\n";
+/// The list of links of a model in several parts. A copy keeps it, because it names the Lean of the model.
+pub const MODEL: &str = "model.cbor";
 /// The preview wrote this one.
 const OLD: &str = "# Saved by pcc fetch\n";
 
@@ -78,19 +80,37 @@ pub fn read(path: &Path) -> Result<Option<BTreeMap<String, Rule>>> {
     need!(cid(&root, Codec::Dag) == *key, "property.cbor does not match the property CID");
     // Decompression can't be undone reliably. So a copy also keeps the blocks that the CID covers, unless they
     // come with the program. Then the link in property.cbor says which model it is.
-    let blocks = ["model.zlib", "tail.zlib"]
-        .map(|part| path.join(part))
-        .iter()
-        .filter(|part| part.exists())
-        .map(|part| file(part, ipfs::MAX_BLOCK))
-        .collect::<Result<Vec<_>>>()?;
-    let rule = if blocks.is_empty() { property_dag::seeded(data, &root)? } else { models::pin(data, blocks)? };
+    let rule = if path.join(MODEL).exists() {
+        large(path, data)?
+    } else {
+        let blocks = ["model.zlib", "tail.zlib"]
+            .map(|part| path.join(part))
+            .iter()
+            .filter(|part| part.exists())
+            .map(|part| file(part, ipfs::MAX_BLOCK))
+            .collect::<Result<Vec<_>>>()?;
+        if blocks.is_empty() { property_dag::seeded(data, &root)? } else { models::pin(data, blocks)? }
+    };
     descriptor(key, &rule)?;
     let model = models::select(&rule)?;
     let size = model.parts.iter().map(|part| part.size).sum();
     check_export(model, file(&path.join("definitions.ndjson"), size)?)?;
     // statement.txt is a convenience rendering. Always inspect the checked term.
     Ok(Some(BTreeMap::from([(name.clone(), rule)])))
+}
+
+/// The rule of a copy whose model has several parts. Each part must be the block that model.cbor links.
+fn large(path: &Path, data: Vec<u8>) -> Result<Rule> {
+    let listed = property_dag::large(&file(&path.join(MODEL), property_dag::MAX_MANIFEST)?)?;
+    let listed = listed.ok_or_else(|| invalid!("{MODEL} is not the list of the parts of a model"))?;
+    let mut blocks = vec![];
+    for (name, key) in models::PARTS.iter().zip(&listed) {
+        let name = format!("{name}.zlib");
+        let block = file(&path.join(&name), ipfs::MAX_BLOCK)?;
+        need!(cid(&block, Codec::Raw) == *key, "{name} does not match its CID in {MODEL}");
+        blocks.push(block);
+    }
+    models::pin_large(data, blocks)
 }
 
 /// Write a new directory only after checking all data. The caller renders Lean.
@@ -113,6 +133,10 @@ pub fn save(path: &Path, name: &str, key: &str, rule: &Rule, statement: &str, ex
     // The blocks of an installed model come with every installation.
     let blocks = rule.own().into_iter().flat_map(|model| model.parts.iter().zip(&model.blocks));
     files.extend(blocks.map(|(part, data)| (format!("{}.zlib", part.name), &data[..])));
+    let listed = rule.own().filter(|model| model.encoding == models::Encoding::V1).map(identity::manifest);
+    if let Some(listed) = &listed {
+        files.push((MODEL.into(), listed));
+    }
     // The new name must be free. Not even an empty directory or a dangling link may exist there.
     // Renaming the finished copy over our own empty directory makes it appear all at once.
     let parent =
@@ -206,6 +230,58 @@ mod tests {
         assert!(read(&path).is_err());
         fs::remove_file(path.join("tail.zlib")).unwrap();
         assert_eq!(read(&path).unwrap_err().text, "This copy lacks the Lean definitions that property.cbor links");
+    }
+
+    #[test]
+    fn a_copy_keeps_a_model_in_several_parts() {
+        let home = sys::TempDir::new().unwrap();
+        let text: Vec<u8> = (0..200_000).flat_map(|i| format!("{i:011}\n").into_bytes()).collect();
+        let rule = models::pin_large(TERM, models::cut(&text).unwrap()).unwrap();
+        let (key, path) = (identity::property_id(&rule).unwrap(), home.path().join("copy"));
+        save(&path, "x", &key, &rule, "statement", None).unwrap();
+        let mut names: Vec<_> = fs::read_dir(&path).unwrap().map(|entry| entry.unwrap().file_name()).collect();
+        names.sort();
+        let expected = [
+            "definitions.ndjson",
+            "ethotype.toml",
+            "model.cbor",
+            "part-00.zlib",
+            "part-01.zlib",
+            "part-02.zlib",
+            "predicate.expr",
+            "property.cbor",
+            "statement.txt",
+        ];
+        assert_eq!(names, expected);
+        assert_eq!(fs::read(path.join("definitions.ndjson")).unwrap(), text);
+        assert_eq!(fs::read(path.join(MODEL)).unwrap(), identity::manifest(rule.own().unwrap()));
+        assert_eq!(read(&path).unwrap(), terms("x", &rule));
+        // Every file is checked against the CID, and the parts against their links.
+        for name in ["model.cbor", "part-00.zlib", "part-02.zlib", "definitions.ndjson"] {
+            let target = path.join(name);
+            let original = fs::read(&target).unwrap();
+            for changed in [&original[..original.len() - 1], &[&original[..], b"\n"].concat()] {
+                fs::write(&target, changed).unwrap();
+                assert!(read(&path).is_err(), "changed {name}");
+            }
+            fs::remove_file(&target).unwrap();
+            assert!(read(&path).is_err(), "missing {name}");
+            fs::write(&target, original).unwrap();
+        }
+        let (first, second) = (path.join("part-00.zlib"), path.join("part-01.zlib"));
+        let (one, two) = (fs::read(&first).unwrap(), fs::read(&second).unwrap());
+        fs::write(&first, &two).unwrap();
+        fs::write(&second, &one).unwrap();
+        assert_eq!(read(&path).unwrap_err().text, "part-00.zlib does not match its CID in model.cbor");
+        fs::write(&first, one).unwrap();
+        fs::write(&second, two).unwrap();
+        // A list for another Lean is refused by name, whatever else the copy holds.
+        let listed: Vec<_> = rule.own().unwrap().parts.iter().map(|part| part.cid.as_str()).collect();
+        fs::write(path.join(MODEL), identity::large_index("4.40.0", &listed)).unwrap();
+        let error = "These Lean definitions need Lean 4.40.0. This version of ethotype checks with Lean 4.36.0";
+        assert_eq!(read(&path).unwrap_err().text, error);
+        fs::write(path.join(MODEL), identity::manifest(rule.own().unwrap())).unwrap();
+        assert_eq!(read(&path).unwrap(), terms("x", &rule));
     }
 
     #[test]

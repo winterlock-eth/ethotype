@@ -5,7 +5,7 @@ use crate::{
     content::{hex, sha256},
     error::Result,
     invalid,
-    models::{self, Rule},
+    models::{self, Encoding, Export, Rule},
     need,
     sys::{self, Limits, TempDir},
     toolchain,
@@ -14,6 +14,10 @@ use std::{ffi::OsString, path::Path};
 
 /// macOS cannot limit address space. Lean's own -M limit applies everywhere.
 const LIMITS: Limits = Limits { cpu_seconds: Some(35), memory: Some(6 << 30) };
+const MEMORY_MB: u64 = 3072;
+/// For a rule on a model in several parts. The address space is twice Lean's own limit, as above.
+const LARGE: Limits =
+    Limits { cpu_seconds: Some(models::LARGE_CPU_SECONDS), memory: Some(models::LARGE_MEMORY_MB << 21) };
 
 #[derive(Debug, Clone, Copy)]
 pub enum Question<'a> {
@@ -27,7 +31,7 @@ pub enum Question<'a> {
 
 /// The answer of Lean without its line break. Everything else is an error, never a verdict.
 /// A rule brings its own model along. definitions names the export of one for a rule that does not.
-pub fn ask(question: Question, definitions: Option<&Path>, log: &mut Log, limit: Limit) -> Result<String> {
+pub fn ask(question: Question, definitions: Option<Export>, log: &mut Log, limit: Limit) -> Result<String> {
     let work = TempDir::new()?;
     // The verifier gets private copies, so nobody can exchange a file between two steps.
     let file = |name: &str, data: &[u8]| -> Result<OsString> {
@@ -35,7 +39,7 @@ pub fn ask(question: Question, definitions: Option<&Path>, log: &mut Log, limit:
         sys::create_new(&path, data)?;
         Ok(path.into())
     };
-    let mut own = definitions.map(Path::to_path_buf);
+    let mut own = definitions.map(|export| (export.path.to_path_buf(), export.encoding));
     let (action, mut args) = match question {
         Question::Inspect { name, .. } => ("inspect", name.map(OsString::from).into_iter().collect()),
         Question::Proof { action, code, proof, values, .. } => {
@@ -58,6 +62,8 @@ pub fn ask(question: Question, definitions: Option<&Path>, log: &mut Log, limit:
         }
         Question::Link { .. } => "Bytecode",
     };
+    // A model in several parts rests on Init and Std alone. Lean loads those for the kernel by itself.
+    let large = matches!(own, Some((_, Encoding::V1)));
     modules::stage(work.path(), log, limit)?;
     // Importing takes longest, so Lean imports the model once, for the compiled verifier
     // and for the kernel. The model must come first. -t0 is the default of importModules.
@@ -65,11 +71,12 @@ pub fn ask(question: Question, definitions: Option<&Path>, log: &mut Log, limit:
     let mut command = toolchain::command("lean")?;
     super::imports(&mut command, work.path())?;
     command.current_dir(work.path());
-    command.args(["-t0", "-M", "3072", "-j1", "-s", "65536", "--run"]).arg(program);
-    if let Some(definitions) = own {
-        command.arg("--model").arg(definitions);
+    let (memory, limits) = if large { (models::LARGE_MEMORY_MB, LARGE) } else { (MEMORY_MB, LIMITS) };
+    command.args(["-t0", "-M", &memory.to_string(), "-j1", "-s", "65536", "--run"]).arg(program);
+    if let Some((path, encoding)) = &own {
+        command.args(Export { path, encoding: *encoding }.args());
     }
-    let (status, output) = log.run(command.arg(module).arg(action).args(args), limit, LIMITS, true)?;
+    let (status, output) = log.run(command.arg(module).arg(action).args(args), limit, limits, true)?;
     need!(status.success(), "Lean did not accept this. It ended with {status}");
     answer(action, &output).ok_or_else(|| invalid!("Lean gave an unexpected answer"))
 }

@@ -2,7 +2,7 @@
 use crate::{
     content::{Codec, cid, text, valid},
     error::Result,
-    identity::{index, manifest, model_cid, predicate, root},
+    identity::{index, large_index, manifest, model_cid, predicate, root},
     invalid, ipfs,
     models::{self, MAX_EXPR, Model, Rule},
     need,
@@ -34,10 +34,42 @@ fn links(raw: &[u8]) -> Result<(String, String)> {
     Ok((model, expression))
 }
 
-/// The blocks of the model behind this link. Accept only the canonical list of links.
-fn blocks(get: Get, key: &str) -> Result<Vec<Vec<u8>>> {
+/// The largest list of links: sixteen parts and the name of a Lean.
+pub const MAX_MANIFEST: usize = 1024;
+
+/// The parts that the manifest of a model in several parts lists, in order. None if the bytes are no canonical
+/// manifest of that kind. Such a model means something only on the Lean that it names, so another Lean than
+/// ours is refused here, before anything is fetched or checked.
+pub fn large(raw: &[u8]) -> Result<Option<Vec<String>>> {
+    let version = raw.get(6).and_then(|head| raw.get(7..7 + usize::from(head.wrapping_sub(0x60)))).unwrap_or_default();
+    let count = raw.get(13 + version.len()).map_or(0, |head| usize::from(head.wrapping_sub(0x80)));
+    let plain = |c: &u8| c.is_ascii_digit() || c.is_ascii_lowercase() || b".-".contains(c);
+    if !(1..24).contains(&version.len()) || !version.iter().all(plain) || !(1..=models::MAX_PARTS).contains(&count) {
+        return Ok(None);
+    }
+    let links = raw.get(14 + version.len()..).unwrap_or_default().chunks(41).take(count);
+    let parts: Vec<_> = links.map(|link| link.get(5..).map(text).unwrap_or_default()).collect();
+    let version = String::from_utf8_lossy(version);
+    let listed: Vec<_> = parts.iter().map(String::as_str).collect();
+    if !parts.iter().all(|key| valid(key, Codec::Raw)) || large_index(&version, &listed) != raw {
+        return Ok(None);
+    }
+    let ours = models::LEAN;
+    need!(
+        version == ours,
+        "These Lean definitions need Lean {version}. This version of ethotype checks with Lean {ours}"
+    );
+    Ok(Some(parts))
+}
+
+/// Bind the table to the model behind this link. Accept only the canonical list of links.
+fn bind(get: Get, key: &str, data: Vec<u8>) -> Result<Rule> {
     let get = |key: &str, limit: usize| seed(key, limit).map_or_else(|| get(key, limit), Ok);
-    let raw = get(key, 256)?;
+    let raw = get(key, MAX_MANIFEST)?;
+    if let Some(parts) = large(&raw)? {
+        let blocks = parts.iter().map(|key| get(key, ipfs::MAX_BLOCK)).collect::<Result<Vec<_>>>()?;
+        return models::pin_large(data, blocks);
+    }
     for names in models::NAMES {
         let mut start = 1;
         let mut parts = vec![];
@@ -48,7 +80,8 @@ fn blocks(get: Get, key: &str) -> Result<Vec<Vec<u8>>> {
         }
         let parts: Vec<_> = parts.iter().map(|(name, key)| (*name, key.as_str())).collect();
         if parts.iter().all(|(_, key)| valid(key, Codec::Raw)) && index(&parts) == raw {
-            return parts.iter().map(|(_, key)| get(key, ipfs::MAX_BLOCK)).collect();
+            let blocks = parts.iter().map(|(_, key)| get(key, ipfs::MAX_BLOCK)).collect::<Result<Vec<_>>>()?;
+            return models::pin(data, blocks);
         }
     }
     Err(invalid!("Unknown kind of Lean definitions"))
@@ -65,7 +98,7 @@ pub fn read(get: Get, key: &str) -> Result<Rule> {
     let raw = get(key, 128)?;
     let (model, expression) = links(&raw)?;
     let data = get(&expression, MAX_EXPR)?;
-    let rule = models::pin(data, blocks(get, &model)?)?;
+    let rule = bind(get, &model, data)?;
     need!(predicate(&rule)? == raw, "Mismatched predicate or model");
     Ok(rule)
 }
@@ -73,7 +106,7 @@ pub fn read(get: Get, key: &str) -> Result<Rule> {
 /// The rule of a saved copy without blocks. A copy keeps none of an installed model. raw is its property.cbor.
 pub fn seeded(data: Vec<u8>, raw: &[u8]) -> Result<Rule> {
     let absent = |_: &str, _: usize| Err(invalid!("This copy lacks the Lean definitions that property.cbor links"));
-    models::pin(data, blocks(&absent, &links(raw)?.0)?)
+    bind(&absent, &links(raw)?.0, data)
 }
 
 /// The decompressed export of the rule's model.
@@ -240,6 +273,130 @@ mod tests {
         world.blocks.borrow_mut().insert(models::bytecode().parts[0].cid.clone(), b"no zlib".to_vec());
         world.blocks.borrow_mut().insert(model_cid(models::bytecode()), b"wrong".to_vec());
         assert_eq!(definitions(&get(&world), &key).unwrap().len(), 371317);
+    }
+
+    /// A rule on a model in several parts, and the text of that model.
+    fn large(lines: usize) -> (Rule, Vec<u8>) {
+        let text: Vec<u8> = (0..lines).flat_map(|i| format!("{i:011}\n").into_bytes()).collect();
+        (models::pin_large(TERM, models::cut(&text).unwrap()).unwrap(), text)
+    }
+
+    fn listed(model: &Model) -> Vec<&str> {
+        model.parts.iter().map(|part| part.cid.as_str()).collect()
+    }
+
+    #[test]
+    fn a_model_in_several_parts() {
+        for (lines, parts) in [(1, 1), (200_000, 3), (16 * 87381, 16)] {
+            let (world, (rule, text)) = (Fake::new(), large(lines));
+            let model = rule.own().unwrap();
+            // One list of links for these parts: the Lean, the parts in order, the encoding.
+            let links: Vec<u8> = model.parts.iter().flat_map(|part| crate::identity::link(&part.cid)).collect();
+            let head = [&b"\xa3\x64lean\x664.36.0\x65parts"[..], &[0x80 + parts as u8]].concat();
+            assert_eq!(manifest(model), [&head[..], &links, b"\x68encoding\x72pcc-ndjson-zlib-v1"].concat());
+            assert_eq!((model.parts.len(), manifest(model).len()), (parts, 48 + 41 * parts));
+            assert!(manifest(model).len() <= MAX_MANIFEST);
+            let key = publish(&world, &rule);
+            world.called("get");
+            let found = read(&get(&world), &key).unwrap();
+            assert_eq!((&found, found.own()), (&rule, rule.own()));
+            assert_eq!(world.called("get"), 3 + parts);
+            assert_eq!(definitions(&get(&world), &key).unwrap(), text);
+            // A part that is cut off or changed is another block than the one that the list links.
+            let part = &model.parts[parts - 1].cid;
+            let good = world.blocks.borrow()[part].clone();
+            let flipped = [&good[..good.len() - 1], &[good[good.len() - 1] ^ 1]].concat();
+            for bad in [&good[..good.len() - 1], &flipped, &models::deflate(b"other\n", 9)] {
+                world.blocks.borrow_mut().insert(part.clone(), bad.to_vec());
+                assert!(read(&get(&world), &key).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn the_order_of_the_parts_is_part_of_the_cid() {
+        let (world, (rule, text)) = (Fake::new(), large(200_000));
+        let model = rule.own().unwrap();
+        publish(&world, &rule);
+        let expression = world.block(TERM, Codec::Raw);
+        let parts = listed(model);
+        let swapped = large_index(models::LEAN, &[parts[1], parts[0], parts[2]]);
+        assert_ne!(cid(&swapped, Codec::Dag), model_cid(model));
+        let key = world.block(&root(&world.block(&swapped, Codec::Dag), &expression), Codec::Dag);
+        let other = read(&get(&world), &key).unwrap();
+        assert_ne!(other, rule);
+        let size = model.parts[0].size;
+        assert_eq!(
+            other.own().unwrap().definitions().unwrap(),
+            [&text[size..2 * size], &text[..size], &text[2 * size..]].concat()
+        );
+        // Parts of other sizes in another order are not cut like a model.
+        let moved = large_index(models::LEAN, &[parts[0], parts[2], parts[1]]);
+        let key = world.block(&root(&world.block(&moved, Codec::Dag), &expression), Codec::Dag);
+        assert!(read(&get(&world), &key).unwrap_err().text.contains("not cut into their parts"));
+    }
+
+    #[test]
+    fn only_the_canonical_list_of_parts() {
+        let (rule, _) = large(200_000);
+        let model = rule.own().unwrap();
+        let parts = listed(model);
+        let good = manifest(model);
+        assert_eq!(super::large(&good).unwrap().unwrap(), parts);
+        let links = &good[14 + models::LEAN.len()..good.len() - 28];
+        let (lean, list, encoding) = (&good[1..13], &good[13..good.len() - 28], &good[good.len() - 28..]);
+        let cases: Vec<Vec<u8>> = vec![
+            // The keys in another order.
+            [b"\xa3", encoding, lean, list].concat(),
+            [b"\xa3", list, lean, encoding].concat(),
+            // The length of the list in two bytes, and a list without an end.
+            [b"\xa3", lean, &b"\x65parts\x98\x03"[..], links, encoding].concat(),
+            [b"\xa3", lean, &b"\x65parts\x9f"[..], links, b"\xff", encoding].concat(),
+            // More or less than it says.
+            [&good[..], b"\0"].concat(),
+            good[..good.len() - 1].to_vec(),
+            [b"\xa4", lean, list, encoding, &b"\x61x\x61y"[..]].concat(),
+            [b"\xa3", lean, &b"\x65parts\x83"[..], &links[..82], encoding].concat(),
+            // No parts, too many parts, and a part that is no raw block.
+            [b"\xa3", lean, &b"\x65parts\x80"[..], encoding].concat(),
+            large_index(models::LEAN, &[parts[0]; 17]),
+            large_index(models::LEAN, &[&model_cid(model)]),
+            // The first encoding has no such list, and nothing else is known.
+            [&good[..good.len() - 1], b"0"].concat(),
+            [&good[..good.len() - 1], b"2"].concat(),
+            // A Lean that is no version.
+            large_index("", &parts),
+            large_index("4.36.0 ", &parts),
+            large_index("V4.36.0", &parts),
+            large_index("4.36.0-rc1-and-much-more", &parts),
+        ];
+        for bad in cases {
+            assert_eq!(super::large(&bad).unwrap(), None, "{}", hex(&bad));
+            let world = Fake::new();
+            publish(&world, &rule);
+            let key = world.block(&root(&world.block(&bad, Codec::Dag), &world.block(TERM, Codec::Raw)), Codec::Dag);
+            assert_eq!(read(&get(&world), &key).unwrap_err().text, "Unknown kind of Lean definitions");
+        }
+        assert!(super::large(&manifest(models::exit())).unwrap().is_none());
+    }
+
+    #[test]
+    fn another_lean_is_refused_by_name() {
+        let (rule, _) = large(1);
+        let parts = listed(rule.own().unwrap());
+        for version in ["4.35.0", "4.36.1", "4.37.0-rc1", "5"] {
+            let world = Fake::new();
+            publish(&world, &rule);
+            let other = large_index(version, &parts);
+            let key = world.block(&root(&world.block(&other, Codec::Dag), &world.block(TERM, Codec::Raw)), Codec::Dag);
+            world.called("get");
+            let error = read(&get(&world), &key).unwrap_err();
+            let text =
+                format!("These Lean definitions need Lean {version}. This version of ethotype checks with Lean 4.36.0");
+            assert_eq!((error.kind, error.text), (crate::error::Kind::Invalid, text));
+            // Nothing of such a model is fetched.
+            assert_eq!(world.called("get"), 3);
+        }
     }
 
     #[test]

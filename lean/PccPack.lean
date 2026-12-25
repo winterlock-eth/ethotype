@@ -30,6 +30,16 @@ def shared (base producer : Environment) (n : Name) : IO Bool := do
       throw <| IO.userError s!"{n} already exists in the installed {installed}. Rename your definition"
   return true
 
+/-- What a model file defines, apart from its theorems. Its export starts from these. -/
+def defined (env : Environment) (model : Name) : IO (List ConstantInfo) := do
+  let some i := env.getModuleIdx? model | throw <| IO.userError "missing model"
+  let own := env.header.moduleData[i]!.constants.toList.filter fun info =>
+    -- Notation and tactics of the author have no place in the meaning of a rule.
+    let syntactic := info.type.getUsedConstants.any (`Lean).isPrefixOf
+    (info matches .defnInfo _ | .inductInfo _) && !info.isUnsafe && !info.isPartial && !syntactic
+  if own.isEmpty then throw <| IO.userError s!"{model}.lean defines nothing"
+  return own
+
 partial def pack (base producer : Environment) (runtime : Option Nat) (e : Expr) : Pack Nat := do
   if let some i := (← get).ids[e]? then return i
   let sub := pack base producer runtime

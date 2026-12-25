@@ -8,7 +8,7 @@ use crate::{
     content::{hex, sha256},
     error::{Error, Kind, Result},
     identity, inputs, invalid, lean_source,
-    models::{self, Rule},
+    models::{self, Export, Rule},
     need,
     sys::{self, Limits, TempDir},
     toolchain,
@@ -23,7 +23,7 @@ use std::{
 #[derive(Debug, Clone, Copy)]
 pub struct Own<'a> {
     pub source: &'a Path,
-    pub definitions: &'a Path,
+    pub definitions: Export<'a>,
 }
 
 /// An error without a text, because Lean has already printed the reason.
@@ -79,6 +79,10 @@ impl<'a> Workshop<'a> {
     /// The output of Prove.lean with these arguments.
     fn produce(&mut self, args: &[OsString]) -> Result<Vec<u8>> {
         let program = self.write("Prove.lean", lean_source!("Prove.lean"))?;
+        self.run(&program, args)
+    }
+
+    fn run(&mut self, program: &Path, args: &[OsString]) -> Result<Vec<u8>> {
         let mut command = compiler(self.work.path())?;
         command.current_dir(self.work.path()).arg("--run").arg(program).args(args);
         let (status, output) = self.log.run(&mut command, self.limit, Limits::default(), true)?;
@@ -86,7 +90,7 @@ impl<'a> Workshop<'a> {
     }
 
     /// Ask the verifier about the table that Prove.lean wrote.
-    fn check(&mut self, question: check::Question, definitions: Option<&Path>) -> Result<String> {
+    fn check(&mut self, question: check::Question, definitions: Option<Export>) -> Result<String> {
         check::ask(question, definitions, self.log, self.limit)
             .map_err(|err| if err.kind == Kind::Invalid { invalid!("{REJECTED}") } else { err })
     }
@@ -124,6 +128,18 @@ pub fn define(source: &Path, log: &mut Log, limit: Limit) -> Result<Vec<u8>> {
     if status.success() { Ok(output) } else { Err(printed()) }
 }
 
+/// The definitions in an author's model as data for a model in several parts: everything that they need,
+/// apart from what Init and Std of the pinned Lean declare. `models::cut` makes the parts.
+pub fn define_large(source: &Path, log: &mut Log, limit: Limit) -> Result<Vec<u8>> {
+    let mut shop = Workshop::new(log, limit)?;
+    let (name, file) = model(&shop, source)?;
+    shop.compile(source, &[file])?;
+    let program = shop.write("PccExport.lean", lean_source!("PccExport.lean"))?;
+    let result = shop.path("definitions.ndjson");
+    shop.run(&program, &[name.into(), result.clone().into()])?;
+    sys::read_limited(&result, models::MAX_LARGE)?.ok_or_else(|| invalid!("The definitions in {name} exceed 96 MiB"))
+}
+
 /// A rule as its author wrote it.
 #[derive(Debug)]
 pub struct Authored {
@@ -141,7 +157,7 @@ pub fn author(source: &Path, inputs: &[String], own: Option<Own>, log: &mut Log,
     let mut sources = vec![];
     if let Some(own) = own {
         sources.push(model(&shop, own.source)?.1);
-        args.extend(["--model".into(), own.definitions.into()]);
+        args.extend(own.definitions.args());
     }
     let name = module(source).ok_or_else(|| invalid!("Expected Name.lean defining Name"))?;
     let header = String::from_utf8_lossy(&inputs::header(inputs)?).into_owned();
@@ -208,7 +224,7 @@ pub fn proof(
         let (module, file) = model(&shop, own.source)?;
         name = module;
         sources.push(file);
-        args.extend(["--model".into(), own.definitions.into()]);
+        args.extend(own.definitions.args());
     }
     let digest = hex(&sha256(code));
     shop.write("predicate.expr", rule)?;

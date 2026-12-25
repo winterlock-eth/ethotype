@@ -9,7 +9,7 @@ use crate::{
     composition, display,
     error::Result,
     invalid,
-    models::{self, Rule},
+    models::{self, Encoding, Export, Rule},
     need, sys,
 };
 use std::path::{Path, PathBuf};
@@ -46,21 +46,28 @@ fn rule(path: &str) -> Result<Rule> {
 }
 
 /// Take --model and its values from the front. The verifier runs in another folder, so the paths become absolute.
-fn model<const N: usize>(args: &[String]) -> Result<(Option<[PathBuf; N]>, &[String])> {
-    match args {
-        [flag, rest @ ..] if flag == "--model" && rest.len() > N => {
-            let (paths, rest) = rest.split_at(N);
-            let paths = paths.iter().map(std::path::absolute).collect::<std::io::Result<Vec<_>>>()?;
-            Ok((paths.try_into().ok(), rest))
-        }
-        _ => Ok((None, args)),
+/// --large is the same for the definitions of a model in several parts, which leave out Init and Std.
+fn model<const N: usize>(args: &[String]) -> Result<(Option<Paths<N>>, &[String])> {
+    let encoding = match args.first().map(String::as_str) {
+        Some("--model") => Encoding::V0,
+        Some("--large") => Encoding::V1,
+        _ => return Ok((None, args)),
+    };
+    if args.len() <= N + 1 {
+        return Ok((None, args));
     }
+    let (paths, rest) = args[1..].split_at(N);
+    let paths = paths.iter().map(std::path::absolute).collect::<std::io::Result<Vec<_>>>()?;
+    Ok((paths.try_into().ok().map(|paths| (paths, encoding)), rest))
 }
+
+/// The files of a model and how its definitions are written.
+type Paths<const N: usize> = ([PathBuf; N], Encoding);
 
 fn check(args: &[String]) -> Result<i32> {
     let (definitions, args) = model::<1>(args)?;
-    let definitions = definitions.as_ref().map(|[path]| path.as_path());
-    need!(definitions.is_none_or(Path::is_file), "Expected a file with Lean definitions");
+    let definitions = definitions.as_ref().map(|([path], encoding)| Export { path, encoding: *encoding });
+    need!(definitions.is_none_or(|export| export.path.is_file()), "Expected a file with Lean definitions");
     let words: Vec<&str> = args.iter().map(String::as_str).collect();
     let ask = |question| check::ask(question, definitions, &mut Log::Live, Limit::none());
     let mut answer = match words[..] {
@@ -88,7 +95,10 @@ fn check(args: &[String]) -> Result<i32> {
 
 fn export(args: &[String]) -> Result<i32> {
     let (own, args) = model::<2>(args)?;
-    let own = own.as_ref().map(|[source, definitions]| Own { source, definitions });
+    let own = own.as_ref().map(|([source, definitions], encoding)| Own {
+        source,
+        definitions: Export { path: definitions, encoding: *encoding },
+    });
     let words: Vec<&str> = args.iter().map(String::as_str).collect();
     let (log, limit) = (&mut Log::Live, Limit::none());
     let (output, data, answer, marker) = match words[..] {
@@ -96,6 +106,11 @@ fn export(args: &[String]) -> Result<i32> {
             fresh(output)?;
             (output, export::define(Path::new(source), log, limit)?, None, false)
         }
+        ["--define-large", source, output] if own.is_none() => {
+            fresh(output)?;
+            (output, export::define_large(Path::new(source), log, limit)?, None, false)
+        }
+        ["--cut", definitions, folder] if own.is_none() => return cut(Path::new(definitions), Path::new(folder)),
         ["--author", source, output, ..] => {
             fresh(output)?;
             let found = export::author(Path::new(source), &args[3..], own, log, limit)?;
@@ -132,6 +147,21 @@ fn export(args: &[String]) -> Result<i32> {
     if let Some(answer) = answer {
         sys::out(&format!("{answer}\n"))?;
     }
+    Ok(0)
+}
+
+/// Cut definitions from --define-large into the blocks of a model in several parts. The new folder gets the
+/// parts and the list of their links, under the names that a saved copy has for them.
+fn cut(definitions: &Path, folder: &Path) -> Result<i32> {
+    let text = sys::read_limited(definitions, models::MAX_LARGE)?.ok_or_else(|| invalid!("Oversized definitions"))?;
+    let rule = models::pin_large("predicate-v1\n", models::cut(&text)?)?;
+    let model = models::select(&rule)?;
+    std::fs::create_dir(folder).map_err(|err| crate::error::Error::file(folder, err))?;
+    for (part, block) in model.parts.iter().zip(&model.blocks) {
+        sys::create_new(&folder.join(format!("{}.zlib", part.name)), block)?;
+    }
+    sys::create_new(&folder.join(crate::bundle::MODEL), &crate::identity::manifest(model))?;
+    sys::out(&format!("{}\n", crate::identity::model_cid(model)))?;
     Ok(0)
 }
 

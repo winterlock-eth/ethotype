@@ -187,7 +187,9 @@ pub fn prove(rule: &Rule, code: &[u8], source: &Path, components: &[(usize, Rule
         None => None,
     };
     let own = match (&model, &definitions) {
-        (Some(source), Some(definitions)) => Some(export::Own { source, definitions }),
+        (Some(source), Some((path, encoding))) => {
+            Some(export::Own { source, definitions: models::Export { path, encoding: *encoding } })
+        }
         (None, Some(_)) => {
             return Err(invalid!(
                 "This rule brings its own Lean definitions. To write a proof, put their source file \

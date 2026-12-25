@@ -60,26 +60,27 @@ private def basics : List Name := [
 -- these need. A rule may use nothing else, see PCC.Model.covers.
 private def definitions (model : Name) : IO Unit := do
   let env ← importModules #[{module := model}, {module := `Bytecode}] {}
-  let some i := env.getModuleIdx? model | throw <| IO.userError "missing model"
-  let own := env.header.moduleData[i]!.constants.toList.filter fun info =>
-    -- Notation and tactics of the author have no place in the meaning of a rule.
-    let syntactic := info.type.getUsedConstants.any (`Lean).isPrefixOf
-    (info matches .defnInfo _ | .inductInfo _) && !info.isUnsafe && !info.isPartial && !syntactic
-  if own.isEmpty then throw <| IO.userError s!"{model}.lean defines nothing"
+  let own ← defined env model
   for name in own.map (·.name) ++ basics do
     unless env.contains name do throw <| IO.userError s!"missing {name}"
     IO.println (name.toString false)
 
 -- The environment that checks this rule or proof. The packer spells out everything else.
 -- `definitions` is the export of the author's own model.
-private def installed (definitions : Option String) (producer : Environment) : IO Environment := do
-  let some path := definitions | importModules #[{module := `ExitModel}] {}
+private def installed (definitions : Option PCC.Model.Source) (producer : Environment) : IO Environment := do
+  let some { path, large } := definitions | importModules #[{module := `ExitModel}] {}
+  let differs := fun (reason : String) =>
+    IO.userError s!"The Lean source of the model differs from the definitions that the rule pins. {reason}"
+  if let some (limit, budget) := large then
+    let (loaded, declared, _) ← PCC.Model.loadOnBase path limit budget
+    if let some n := PCC.Model.differs producer.toKernelEnv loaded declared then throw <| differs s!"See {n}"
+    return Environment.ofKernelEnv loaded
   try discard <| PCC.Model.load producer.toKernelEnv path
-  catch e => throw <| IO.userError s!"The Lean source of the model differs from the definitions that the rule pins. {e}"
+  catch e => throw <| differs (toString e)
   let base ← importModules #[{module := `Bytecode}] {}
   return Environment.ofKernelEnv (← PCC.Model.load base.toKernelEnv path).1
 
-private def produce (own : Option String) (args : List String) : IO Unit := do
+private def produce (own : Option PCC.Model.Source) (args : List String) : IO Unit := do
   if let ["definitions", model] := args then return ← definitions model.toName
   if let ["author", name, header, path] := args then
     let count := (← PCC.inputShape header).arity
@@ -120,6 +121,5 @@ private def produce (own : Option String) (args : List String) : IO Unit := do
 
 def main (args : List String) : IO Unit := do
   initSearchPath (← findSysroot)
-  match args with
-  | "--model" :: own :: rest => produce (some own) rest
-  | _ => produce none args
+  let (own, rest) ← PCC.Model.Source.take args
+  produce own rest

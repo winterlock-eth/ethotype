@@ -168,6 +168,22 @@ The root and definitions index use DAG-CBOR. Each predicate is a raw expression 
 
 A rule like `code.size < 512` uses the smaller Bytecode model. Its graph consists of a 99-byte root, a 180-byte predicate, a 76-byte index and one 54,761-byte compressed block. That totals 55,116 bytes. Other bytecode rules reuse the index and model. The two environments have separate exports, so a catalog using both pins both sets of blocks.
 
+### Models in several parts
+
+The index above names its blocks `model` and `tail` and its encoding `pcc-ndjson-zlib-v0`. Such a model repeats everything that it uses, also from Lean's own library, and fits into two blocks. A larger model, for example of the whole EVM, uses the second encoding. Its index is a DAG-CBOR map with three keys in canonical order.
+
+```
+{"lean": "4.36.0", "parts": [link, link, …], "encoding": "pcc-ndjson-zlib-v1"}
+```
+
+In bytes that is `a3`, `64 "lean"`, `66 "4.36.0"`, `65 "parts"`, `81` to `90` for one to sixteen links of 41 bytes each, `68 "encoding"` and `72 "pcc-ndjson-zlib-v1"`: 48 bytes and 41 for each part. A wallet accepts no other spelling, so one list of parts has one index and one CID. The parts are a list. The same parts in another order are another model.
+
+The parts are one export, cut at line ends and compressed with zlib level 9. A part takes whole lines of at most 1 MiB together. If that gives more than sixteen parts, it is 2 MiB, and so on up to 6 MiB. A longer line is a part of its own. So the text alone says where its parts end, and a wallet refuses parts that end elsewhere. Each part is one block of at most 1 MiB, and all parts unpack to at most 96 MiB.
+
+Such a model leaves out what the modules `Init` and `Std` of the named Lean declare. The wallet loads it on exactly these two modules. If a part declares one of their names again, the declaration must be the same. The same holds for the names of Bytecode and of the rest of Lean, which the wallet knows but does not load. A rule on such a model can use what the model declares and what `Init` and `Std` declare. A wallet with another Lean answers UNKNOWN and names the Lean that the model needs.
+
+Loading a large model takes longer. A check of a rule on a model of this kind can use 120 seconds of processor time and 4096 MB, and the kernel has four times its usual budget for the model alone. The rule and the proof then have the usual budget. `ethotype build` writes the first encoding only.
+
 [Rebuild and check the exported definitions](../tools/exit-model/README.md) with the pinned QED reader. QED checks the reconstructed declaration hashes and axiom sets at build time. The CID identifies an exact encoding, so changing serialization or compression can change it. Wallets compare the property to the reviewed model locally and can check a runtime without downloading the exported definitions, Rust or QED.
 
 The compact `proof-v2` format requires rebuilding and reannouncing earlier proofs. This proof format change preserves property CIDs. The two rules in [wallet-rules](../examples/wallet-rules/) keep their existing CIDs. Bytecode-only predicates previously linked to ExitModel now have new CIDs. Rebuild and republish those properties, proof announcements and affected catalogs. Review the new CIDs before updating wallet pins.

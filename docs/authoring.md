@@ -68,7 +68,7 @@ Rules and proofs can then `import Opcodes`. The file itself can import `Bytecode
 
 Wallets need no update. They fetch the definitions with the rule and check them with Lean's kernel. The CID of the rule covers them, so any change to a definition gives the rule a new CID. Rules that use none of your definitions keep the CID that they have without the file.
 
-Whoever writes a proof for such a rule needs your Lean file and the same line in their `ethotype.toml`. The compressed export is limited to 1 MiB.
+Whoever writes a proof for such a rule needs your Lean file and the same line in their `ethotype.toml`. The compressed export is limited to 1 MiB. Wallets also read [models in up to sixteen such blocks](ipfs.md#models-in-several-parts), which `build` does not write yet.
 
 [This example](../examples/own-model/) asks whether a contract is free of instructions that run foreign code.
 

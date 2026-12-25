@@ -6,12 +6,13 @@
 use crate::{
     content::{Codec, cid},
     error::Result,
-    inputs, invalid, lean_source, need,
+    inputs, invalid, ipfs, lean_source, need, toolchain,
 };
 use flate2::{Compress, Compression, Decompress, FlushCompress, FlushDecompress, Status};
 use std::{
+    ffi::OsString,
     ops::Deref,
-    path::Path,
+    path::{Path, PathBuf},
     sync::{Arc, LazyLock},
 };
 
@@ -19,6 +20,55 @@ pub const MAX_EXPR: usize = 1 << 18;
 pub const MAX_DEFINITIONS: usize = 1 << 24;
 /// The blocks of a model, in decompression order.
 pub const NAMES: [&[&str]; 2] = [&["model"], &["model", "tail"]];
+
+/// What the second encoding allows, and what a check of a rule on such a model may use. These numbers are here
+/// and nowhere else. Lean gets them as arguments.
+pub const MAX_PARTS: usize = 16;
+/// All parts together, unpacked.
+pub const MAX_LARGE: usize = 96 << 20;
+pub const LARGE_CPU_SECONDS: u64 = 120;
+pub const LARGE_MEMORY_MB: u64 = 4096;
+/// What the kernel may spend on loading the model. The rule and the proof get what they get on every model.
+pub const LARGE_KERNEL: u64 = 20_000_000;
+/// The Lean whose modules Init and Std a model of the second encoding rests on. Its list of links names it.
+pub const LEAN: &str = toolchain::VERSION;
+/// How much text a part takes before it is compressed. A model is cut with the first of these sizes that gives
+/// at most sixteen parts. So the text alone says where its parts end, and every reader can check that.
+const STEPS: [usize; 6] = [1 << 20, 2 << 20, 3 << 20, 4 << 20, 5 << 20, 6 << 20];
+/// The files of the parts in a saved copy.
+pub const PARTS: [&str; MAX_PARTS] = [
+    "part-00", "part-01", "part-02", "part-03", "part-04", "part-05", "part-06", "part-07", "part-08", "part-09",
+    "part-10", "part-11", "part-12", "part-13", "part-14", "part-15",
+];
+
+/// How the blocks of a model are listed and what they leave out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Encoding {
+    /// pcc-ndjson-zlib-v0. One or two blocks that repeat everything they use, also of Lean's own library.
+    V0,
+    /// pcc-ndjson-zlib-v1. Up to sixteen parts that leave out what Init and Std of one Lean declare.
+    V1,
+}
+
+/// The export of a model as a file for Lean.
+#[derive(Debug, Clone, Copy)]
+pub struct Export<'a> {
+    pub path: &'a Path,
+    pub encoding: Encoding,
+}
+
+impl Export<'_> {
+    /// What tells the Lean programs to load it.
+    pub fn args(&self) -> Vec<OsString> {
+        match self.encoding {
+            Encoding::V0 => vec!["--model".into(), self.path.into()],
+            Encoding::V1 => {
+                let (size, kernel) = (MAX_LARGE.to_string(), LARGE_KERNEL.to_string());
+                vec!["--large".into(), self.path.into(), size.into(), kernel.into()]
+            }
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Part {
@@ -32,6 +82,7 @@ pub struct Part {
 pub struct Model {
     /// The Lean module of an installed model, otherwise empty.
     pub module: &'static str,
+    pub encoding: Encoding,
     /// In decompression order.
     pub parts: Vec<Part>,
     /// The compressed blocks themselves.
@@ -40,7 +91,7 @@ pub struct Model {
 
 impl PartialEq for Model {
     fn eq(&self, other: &Self) -> bool {
-        self.module == other.module && self.parts == other.parts
+        self.module == other.module && self.encoding == other.encoding && self.parts == other.parts
     }
 }
 
@@ -49,11 +100,11 @@ impl Eq for Model {}
 impl Model {
     /// The export of the model.
     pub fn definitions(&self) -> Result<Vec<u8>> {
-        self.blocks
-            .iter()
-            .map(|block| unpack(block, MAX_DEFINITIONS))
-            .collect::<Result<Vec<_>>>()
-            .map(|all| all.concat())
+        let limit = match self.encoding {
+            Encoding::V0 => MAX_DEFINITIONS,
+            Encoding::V1 => MAX_LARGE,
+        };
+        self.blocks.iter().map(|block| unpack(block, limit)).collect::<Result<Vec<_>>>().map(|all| all.concat())
     }
 
     /// The model in these compressed blocks. Its CIDs and sizes follow from the bytes.
@@ -70,8 +121,54 @@ impl Model {
             })
             .collect::<Result<Vec<_>>>()?;
         need!(parts.iter().map(|part| part.size).sum::<usize>() <= MAX_DEFINITIONS, "Oversized Lean definitions");
-        Ok(Self { module: "", parts, blocks })
+        Ok(Self { module: "", encoding: Encoding::V0, parts, blocks })
     }
+
+    /// The model in these parts of the second encoding. They must end where `layout` ends them, so that nobody
+    /// can list the same text in other pieces.
+    fn large(blocks: Vec<Vec<u8>>) -> Result<Self> {
+        need!((1..=MAX_PARTS).contains(&blocks.len()), "Expected 1 to {MAX_PARTS} parts of Lean definitions");
+        let (mut text, mut parts) = (vec![], vec![]);
+        for (name, block) in PARTS.iter().zip(&blocks) {
+            need!(block.len() <= ipfs::MAX_BLOCK, "Invalid or oversized Lean definitions");
+            let part = unpack(block, MAX_LARGE - text.len())?;
+            parts.push(Part { name, cid: cid(block, Codec::Raw), size: part.len() });
+            text.extend(part);
+        }
+        let ruled = layout(&text)?.iter().map(|part| part.len()).eq(parts.iter().map(|part| part.size));
+        need!(ruled, "These Lean definitions are not cut into their parts where the encoding cuts them");
+        Ok(Self { module: "", encoding: Encoding::V1, parts, blocks })
+    }
+}
+
+/// Whole lines of at most step bytes in each part. A longer line is a part of its own.
+fn split(text: &[u8], step: usize) -> Vec<&[u8]> {
+    let (mut parts, mut start, mut end) = (vec![], 0, 0);
+    for line in text.split_inclusive(|&c| c == b'\n') {
+        if end > start && end - start + line.len() > step {
+            parts.push(&text[start..end]);
+            start = end;
+        }
+        end += line.len();
+    }
+    parts.push(&text[start..end]);
+    parts
+}
+
+/// The parts of the export of a model in the second encoding, before they are compressed.
+fn layout(text: &[u8]) -> Result<Vec<&[u8]>> {
+    let whole = text.ends_with(b"\n") && text.len() <= MAX_LARGE;
+    need!(whole, "Expected at most 96 MiB of Lean definitions in whole lines");
+    let found = STEPS.iter().map(|&step| split(text, step)).find(|parts| parts.len() <= MAX_PARTS);
+    found.ok_or_else(|| invalid!("These Lean definitions need more than {MAX_PARTS} parts"))
+}
+
+/// Cut the export of a model into the blocks of the second encoding, in order.
+pub fn cut(text: &[u8]) -> Result<Vec<Vec<u8>>> {
+    let blocks: Vec<_> = layout(text)?.iter().map(|part| deflate(part, 9)).collect();
+    let fit = blocks.iter().all(|block| block.len() <= ipfs::MAX_BLOCK);
+    need!(fit, "A part of these Lean definitions exceeds 1 MiB after compression");
+    Ok(blocks)
 }
 
 /// The two models that are compiled with the installation: the module and the blocks with the same definitions.
@@ -182,12 +279,17 @@ pub fn pin(data: impl Into<Vec<u8>>, blocks: Vec<Vec<u8>>) -> Result<Rule> {
     Ok(Rule { data: data.into(), model })
 }
 
+/// Bind a predicate table to the model in these parts of the second encoding, which rests on our Lean.
+pub fn pin_large(data: impl Into<Vec<u8>>, blocks: Vec<Vec<u8>>) -> Result<Rule> {
+    Ok(Rule { data: data.into(), model: Arc::new(Model::large(blocks)?) })
+}
+
 /// Write the rule's own model for the checker. None for an installed one.
-pub fn stage(rule: &Rule, work: &Path) -> Result<Option<std::path::PathBuf>> {
+pub fn stage(rule: &Rule, work: &Path) -> Result<Option<(PathBuf, Encoding)>> {
     let Some(model) = rule.own() else { return Ok(None) };
     let path = work.join("definitions.ndjson");
     std::fs::write(&path, model.definitions()?).map_err(|err| crate::error::Error::file(&path, err))?;
-    Ok(Some(path))
+    Ok(Some((path, model.encoding)))
 }
 
 /// The model that a valid rule links. Nothing in the table chooses it. A rule that needs a declaration which its
@@ -235,5 +337,109 @@ mod tests {
         assert!(pin(*b"rule", blocks(&exit)).unwrap().own().is_none());
         assert!(pin(*b"rule", blocks(&[crate::lean_source!("bytecode/model.zlib")])).unwrap().own().is_none());
         assert!(pin(*b"rule", blocks(&exit[..1])).unwrap().own().is_some());
+    }
+
+    /// Lines of 1 KiB that zlib makes little smaller, so that a part holds no more than 1 MiB of them.
+    fn noise(lines: usize) -> Vec<u8> {
+        let mut text = Vec::with_capacity(lines << 10);
+        for line in 0..lines {
+            for word in 0..32u8 {
+                let digest = crate::content::sha256(&[&line.to_le_bytes()[..], &[word]].concat());
+                text.extend(digest.iter().map(|byte| b"abcdefghijklmnopqrstuvwxyz234567"[usize::from(byte & 31)]));
+            }
+            *text.last_mut().unwrap() = b'\n';
+        }
+        text
+    }
+
+    fn large(blocks: &[Vec<u8>]) -> Result<Rule> {
+        pin_large(*b"rule", blocks.to_vec())
+    }
+
+    #[test]
+    fn a_model_in_one_three_and_sixteen_parts() {
+        for (lines, parts) in [(1, 1), (1024, 1), (1025, 2), (2500, 3), (16 << 10, 16)] {
+            let text = noise(lines);
+            let blocks = cut(&text).unwrap();
+            assert_eq!(blocks.len(), parts, "{lines} lines");
+            assert!(blocks.iter().all(|block| block.len() <= ipfs::MAX_BLOCK));
+            let rule = large(&blocks).unwrap();
+            let model = rule.own().unwrap();
+            assert_eq!((model.encoding, model.parts.len()), (Encoding::V1, parts));
+            assert_eq!(model.parts.last().unwrap().name, PARTS[parts - 1]);
+            assert_eq!(model.definitions().unwrap(), text);
+            // The same blocks as a model of the first encoding are another model, or none.
+            assert!(pin(*b"rule", blocks).is_ok_and(|other| other != rule) || parts > 2);
+        }
+        // More text is cut into larger parts, which must still fit into a block each.
+        let text = b"definitions\n".repeat((40 << 20) / 12);
+        let blocks = cut(&text).unwrap();
+        let sizes: Vec<_> = blocks.iter().map(|block| unpack(block, MAX_LARGE).unwrap().len()).collect();
+        assert_eq!((sizes.len(), sizes[0], sizes[13]), (14, 3 << 20, text.len() - 13 * (3 << 20)));
+        assert_eq!(large(&blocks).unwrap().own().unwrap().definitions().unwrap(), text);
+        assert!(cut(&noise((16 << 10) + 1)).unwrap_err().text.contains("exceeds 1 MiB after compression"));
+    }
+
+    #[test]
+    fn too_many_or_too_large_parts() {
+        let text = noise((16 << 10) + 1);
+        let blocks: Vec<_> = text.chunks(1 << 20).map(|part| deflate(part, 9)).collect();
+        assert_eq!(blocks.len(), 17);
+        assert_eq!(large(&blocks).unwrap_err().text, "Expected 1 to 16 parts of Lean definitions");
+        assert!(large(&blocks[..16]).is_ok() && large(&[]).is_err());
+        let lines = [&vec![b'x'; 5 << 20][..], b"\n"].concat().repeat(17);
+        assert_eq!(cut(&lines).unwrap_err().text, "These Lean definitions need more than 16 parts");
+        assert_eq!(cut(&lines[..lines.len() - (5 << 20) - 1]).unwrap().len(), 16);
+        // A part is one block of at most 1 MiB.
+        let big = deflate(&text[..2 << 20], 9);
+        assert!(big.len() > ipfs::MAX_BLOCK && large(&[big]).is_err());
+        // All parts together unpack to at most 96 MiB.
+        let mut line = vec![b'x'; MAX_LARGE];
+        *line.last_mut().unwrap() = b'\n';
+        let whole = cut(&line).unwrap();
+        assert!(whole.len() == 1 && large(&whole).is_ok());
+        line.insert(0, b'x');
+        assert!(cut(&line).is_err());
+        assert_eq!(large(&[deflate(&line, 9)]).unwrap_err().text, "Invalid or oversized Lean definitions");
+        let half = deflate(&line[MAX_LARGE / 2..], 9);
+        assert!(large(std::slice::from_ref(&half)).is_ok());
+        assert_eq!(large(&[half.clone(), half]).unwrap_err().text, "Invalid or oversized Lean definitions");
+    }
+
+    #[test]
+    fn parts_are_cut_in_one_way() {
+        let text = noise(2500);
+        let blocks = cut(&text).unwrap();
+        let pieces = |sizes: &[usize]| -> Vec<Vec<u8>> {
+            let mut rest = &text[..];
+            let cut = sizes.iter().map(|lines| {
+                let (part, after) = rest.split_at(lines << 10);
+                rest = after;
+                deflate(part, 9)
+            });
+            cut.collect()
+        };
+        assert_eq!(pieces(&[1024, 1024, 452]), blocks);
+        for other in [&[1024, 1023, 453][..], &[1000, 1024, 476], &[1024, 1024, 451, 1], &[1024, 452, 1024]] {
+            let error = large(&pieces(other)).unwrap_err();
+            assert_eq!(error.text, "These Lean definitions are not cut into their parts where the encoding cuts them");
+        }
+        // Text that fits into one part is one part, however small zlib makes two.
+        let small = b"definitions\n".repeat(100);
+        let halves = [deflate(&small[..600], 9), deflate(&small[600..], 9)];
+        assert!(large(&[deflate(&small, 9)]).is_ok() && large(&halves).is_err());
+        // Whole parts in another order are cut like a model. It is another one, with another CID.
+        let swapped = [blocks[1].clone(), blocks[0].clone(), blocks[2].clone()];
+        let (first, second) = (large(&blocks).unwrap(), large(&swapped).unwrap());
+        assert_ne!(first.own().unwrap().definitions().unwrap(), second.own().unwrap().definitions().unwrap());
+        assert_ne!(crate::identity::model_cid(first.own().unwrap()), crate::identity::model_cid(second.own().unwrap()));
+        // A part holds whole lines.
+        assert!(large(&[deflate(b"a\nb", 9)]).is_err() && large(&[deflate(b"a", 9), deflate(b"b\n", 9)]).is_err());
+        assert!(cut(b"a\nb").is_err() && cut(b"").is_err() && large(&[deflate(b"", 9)]).is_err());
+        // A line that no step can take is a part of its own.
+        let wide = [&vec![b'x'; 7 << 20][..], b"\nshort\n", &vec![b'y'; 7 << 20], b"\n"].concat();
+        let found = cut(&wide).unwrap();
+        assert_eq!(found.len(), 3);
+        assert!(large(&found).is_ok() && large(&[found[0].clone(), found[2].clone()]).is_ok());
     }
 }

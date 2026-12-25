@@ -3,10 +3,12 @@ import json
 import os
 from pathlib import Path
 import shutil
+import zlib
 
 from chain import rpc
 from flow import PUBLISHER, cli, expect_proof, fetch, received, runtime_digest, scenario
-from formats import ROOT
+from formats import ROOT, cid, large_blocks, large_model_block, property_block, property_cid
+from local import put
 
 EXAMPLE = ROOT / "examples/own-model"
 
@@ -80,6 +82,40 @@ def run_flow():
                      status=int(verdict == "FAIL"))
         expect_proof(result, verdict, None, key, runtime_digest(runtime))
         print("Offline", result)
+        in_parts(lab, developer / "Simple.hex")
+
+
+def in_parts(lab, runtime):
+    """The same definitions as a model in several parts, which leaves out Lean's own library.
+
+    No command publishes such a model yet, so its blocks go to the author's node one by one. The wallet has
+    only the CID of the rule and fetches everything else.
+    """
+    folder = lab.work / "parts"
+    folder.mkdir()
+    for name in ("Opcodes.lean", "OwnCodeOnly.lean", "Proof.lean"):
+        shutil.copy(EXAMPLE / name, folder)
+    author = dict(lab.community, HOME=str(folder))
+    model = ("lean-export", "--large", "Opcodes.lean", "definitions.ndjson")
+    cli(author, PUBLISHER, "lean-export", "--define-large", "Opcodes.lean", "definitions.ndjson", quiet=True)
+    cli(author, PUBLISHER, *model, "--author", "OwnCodeOnly.lean", "rule.expr", quiet=True)
+    cli(author, PUBLISHER, *model, "rule.expr", runtime, "Proof.lean", "proof.pcc", quiet=True)
+    table, blocks = (folder / "rule.expr").read_bytes(), large_blocks((folder / "definitions.ndjson").read_bytes())
+    listed = large_model_block(blocks)
+    for block in (*blocks, table):
+        put(lab.community, block)
+    put(lab.community, listed, "dag-cbor")
+    prop = put(lab.community, property_block(table, listed), "dag-cbor")
+    assert prop == property_cid(table, listed), prop
+    proof = Path(lab.client["HOME"]) / "parts.pcc"
+    proof.write_bytes(zlib.compress((folder / "proof.pcc").read_bytes(), 9))
+    before = received(lab.client)
+    result = lab.wallet("check", prop, "--runtime", runtime, "--proof", proof)
+    expect_proof(result, "PASS", None, cid(proof.read_bytes()), runtime_digest(runtime))
+    assert received(lab.client) > before
+    shown = lab.wallet("show", prop)
+    assert "Opcodes." in shown and prop in shown, shown
+    print(f"In {len(blocks)} part: {result}")
 
 
 if __name__ == "__main__":

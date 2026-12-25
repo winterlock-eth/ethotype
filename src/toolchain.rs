@@ -23,7 +23,8 @@ use std::{
     time::Duration,
 };
 
-const VERSION: &str = "4.36.0";
+/// The pinned Lean. A model in several parts names it too, see `models::LEAN`.
+pub const VERSION: &str = "4.36.0";
 const RELEASE: &str = "https://github.com/leanprover/lean4/releases/download/v4.36.0/";
 /// SHA-256 of the official archives, the same on github.com and releases.lean-lang.org.
 const ARCHIVES: [(&str, &str, &str, &str); 4] = [
