@@ -768,7 +768,8 @@ For any token:
    rests on Blanc's `afterSstore_getAcct`: SSTORE changes the storage field of one account
    and no other field of any. `deletions` rests on Blanc's lemmas that SSTORE and SLOAD leave
    the accounts marked for removal. `transient` is by unfolding what the two do to the
-   state. For a log entry and for RETURN the three hold by computation.
+   state. A log entry leaves the three by computation. RETURN charges gas and sets the
+   output; that the charge changes the gas alone is Blanc's `Devm.eq_setGas_of_burn`.
 3. `ExactTransfer.paid_of_stored` in `lib/Paid.lean`. A write of the caller's word minus the
    amount, which that word covers, and then a write of the recipient's word plus the amount,
    as read after the first write, give `Paid` and `Untouched`: for two keys and for one.
