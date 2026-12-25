@@ -174,8 +174,8 @@ index 7398ffc..6d59a93 100644
      · subst accumulator
        exact ⟨0, output, Run.stop counter output, Nat.zero_le bound⟩
 # ethotype experiments/evm-lift
-diff -ru /home/johba/ethotype/experiments/evm-lift/Proofs/Authorization/Payment.lean src/evm-lift/Proofs/Authorization/Payment.lean
---- /home/johba/ethotype/experiments/evm-lift/Proofs/Authorization/Payment.lean	2026-12-23 07:47:19.389170279 +0000
+diff -ru experiments/evm-lift/Proofs/Authorization/Payment.lean src/evm-lift/Proofs/Authorization/Payment.lean
+--- experiments/evm-lift/Proofs/Authorization/Payment.lean	2026-12-23 07:47:19.389170279 +0000
 +++ src/evm-lift/Proofs/Authorization/Payment.lean	2026-12-25 09:58:23.863070987 +0000
 @@ -26,7 +26,7 @@
    rw [afterSload_getStorVal] at sent
@@ -186,8 +186,8 @@ diff -ru /home/johba/ethotype/experiments/evm-lift/Proofs/Authorization/Payment.
      (fresh : b.stack = [] ∧ b.memory = .empty) (fork : CoveredFork s.benvStat.fork)
      (bound : s.data.length < 2^256)
      (direct : Direct b) (run : Exec 0 s b (.ok d)) : Outcome s b d := by
-diff -ru /home/johba/ethotype/experiments/evm-lift/Proofs/Withdrawal/Liveness.lean src/evm-lift/Proofs/Withdrawal/Liveness.lean
---- /home/johba/ethotype/experiments/evm-lift/Proofs/Withdrawal/Liveness.lean	2026-12-23 07:47:19.400170263 +0000
+diff -ru experiments/evm-lift/Proofs/Withdrawal/Liveness.lean src/evm-lift/Proofs/Withdrawal/Liveness.lean
+--- experiments/evm-lift/Proofs/Withdrawal/Liveness.lean	2026-12-23 07:47:19.400170263 +0000
 +++ src/evm-lift/Proofs/Withdrawal/Liveness.lean	2026-12-25 10:00:02.371991963 +0000
 @@ -85,7 +85,7 @@
    have size : m.size = 160 := payload_size s n

@@ -1,0 +1,19 @@
+indexes = ["bafyreiggowx2ekv2pd4jeuebkgkuog4reqohenvh6jeaysjsbke7ham3vy"]
+
+[properties.quiet-transfer]
+cid = "bafyreic47hp4c3evw2ew226on2gr7hgfj7dkmnbrgotr6zqkvhtuuctv2a"
+summary = "Do transfer and transferFrom run without starting any call or contract creation?"
+fail = "Some execution of transfer or transferFrom starts a call or a contract creation."
+details = "Asked of a token, for example by a lending market that must not be re-entered. For every message whose calldata begins with the selector of transfer(address,uint256) or transferFrom(address,address,uint256), and for every execution of it, whatever its outcome: no instruction starts a message. That covers CALL, CALLCODE, DELEGATECALL, STATICCALL, CREATE and CREATE2, to any address. Caller, value, gas, state and block are arbitrary. The rule says nothing about what a transfer does to balances, and nothing about other functions. Model: the EVM of Jaune for the forks Prague, Osaka, BPO1 and BPO2. It says nothing about later forks such as Amsterdam."
+
+[properties.manager-only-entry]
+cid = "bafyreig7cb6un5gzki6pbf4cnchisuacvkpxbbsomd5v3vb54shitvtwmm"
+summary = "Can only the Uniswap v4 pool manager of Ethereum mainnet make a callback of this hook succeed?"
+fail = "Some message from another account than the pool manager makes a callback of the hook succeed."
+details = "Asked of a Uniswap v4 hook, for example by a router before it trades through a pool with that hook. For every message whose calldata begins with the selector of one of the ten callbacks of IHooks, and for every execution of it that ends without an error: the caller is 0x000000000004444c5dc75cB358380D2e3dE08A90, the pool manager on Ethereum mainnet. Value, gas, state and block are arbitrary. The rule does not say that a callback can succeed at all, and nothing about what a callback does. Another chain has another pool manager and needs another rule. Model: the EVM of Jaune for the forks Prague, Osaka, BPO1 and BPO2. It says nothing about later forks such as Amsterdam."
+
+[properties.exact-transfer]
+cid = "bafyreiccghqd4ndvq5vifuuuigqd3pboyxkw4zxli45x6fbbo2od2d7fha"
+summary = "Does a successful transfer take exactly the amount from the caller, add it to the recipient if it fits below 2^256, and change nothing else?"
+fail = "No mapping of balances fits: balanceOf does not read it, or some successful transfer moves another amount or changes something else."
+details = "Asked of a token by a lending market or by a wallet that shows a transfer before the user signs. The token keeps its balances in a Solidity mapping at some slot, and balanceOf answers from it. After every successful transfer(address,uint256): the balance of the caller is lower by exactly the amount. The balance of the recipient is higher by exactly the amount, when the sum stays below 2^256. A transfer to oneself leaves the balance as it was. No other word of the token's storage has changed, and no storage, ether balance, nonce or code of any account, and no transient storage. The rule says nothing about transferFrom, about events or about the value that transfer returns. Model: the EVM of Jaune for the forks Prague, Osaka, BPO1 and BPO2. It says nothing about later forks such as Amsterdam."

@@ -8,16 +8,22 @@ script calls the Lean programs of the branch one by one. Run `python3 build.py` 
 
   python3 export.py            write everything and compare with published.json
   python3 export.py --record   write everything and replace published.json
+  python3 export.py --roots    also choose the start of the general library again
 
 What is written:
 
   model     what `Jaune.ExecChronology` defines and everything that needs, without Lean's
             own Init and Std. No rule and no file of this folder is in it.
   rules     one table for each rule: the rule as one term over the model.
-  general   a library on the model: what the proofs about the contracts use from Mathlib,
-            Jaune, Blanc and `lib/`, with the proofs of the theorems.
-  weth9, wethhook   one library for each contract on the general one: its certificate and
-            its theorems.
+  general   a library on the model: what the names in general.roots need from Mathlib,
+            Jaune, Blanc and `lib/`, with the proofs of the theorems. The names are what the
+            first three proofs used from outside the folders of their contracts.
+  weth9, wethhook   one library for each contract on the general one: its certificate, its
+            theorems and whatever else they need that the general library lacks.
+
+The general library stays as it is when a contract is added: general.roots is a file, and a
+new contract gets a library of its own on top. `--roots` writes that file again from the proofs
+of all contracts. That changes the general library, and with it every library and proof on it.
   proofs    one table for each rule and contract. It names the library of the contract.
   blocks    all of that as IPFS blocks, an index of the proofs and manifest.json.
 
@@ -44,6 +50,7 @@ SOURCE = Path(os.environ.get("ETHOTYPE_SOURCE", Path.home() / "ethotype"))
 OUT = Path(os.environ.get("ETHOTYPE_FULL_MODEL_EXPORT", build.CACHE / "export"))
 PROGRAM = SOURCE / "target/release/ethotype"
 RECORD = HERE / "published.json"
+ROOTS = HERE / "general.roots"
 
 MODEL = "Jaune.ExecChronology"
 # The limits that the program gives Lean for a model in several parts and for a library:
@@ -64,9 +71,9 @@ CONTRACTS = {
 }
 CHECKER = ["Bytecode", "ExitModel", "PccCodec", "PccModel", "PccPack", "Predicate"]
 
-# What the theorems about the contracts use from elsewhere. These names are the start of the
-# general library. A name that a command line cannot spell is left to the library of the
-# contract, which then holds it itself.
+# What the theorems about the contracts use from elsewhere, for `--roots`. These names are the
+# start of the general library. A name that a command line cannot spell is left to the library
+# of the contract, which then holds it itself.
 FRONTIER = """import Lean
 open Lean
 
@@ -139,6 +146,7 @@ def compile_into(folder, name, text, environment):
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--record", action="store_true", help="replace published.json")
+    parser.add_argument("--roots", action="store_true", help="replace general.roots, which changes every library")
     arguments = parser.parse_args()
     if not PROGRAM.exists():
         raise SystemExit(f"{PROGRAM} is missing. Build Ethotype's branch full-model and name it in ETHOTYPE_SOURCE")
@@ -174,8 +182,12 @@ def main():
     theorems = [theorem for proofs in CONTRACTS.values() for _, _, theorem in proofs]
     compile_into(own, "Shelf", "".join(f"import {module}\n" for proofs in CONTRACTS.values()
                                        for _, module, _ in proofs), environment)
-    roots = lean(environment, "--run", "Frontier.lean", "Shelf", *CONTRACTS, "--", *theorems,
-                 cwd=work, capture=True).split()
+    if arguments.roots:
+        ROOTS.write_text(lean(environment, "--run", "Frontier.lean", "Shelf", *CONTRACTS, "--", *theorems,
+                              cwd=work, capture=True))
+        print(f"wrote {ROOTS.name}")
+    # The order of the names decides the order of the text, and so the CID.
+    roots = ROOTS.read_text().split()
     print(f"the general library starts from {len(roots)} names")
     lean(environment, "--run", "PccExport.lean", *below, "library", "Shelf", work / "general.ndjson", *roots, cwd=work)
     f = formats()
