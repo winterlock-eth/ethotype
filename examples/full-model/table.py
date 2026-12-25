@@ -36,6 +36,9 @@ def main():
     table.unlink(missing_ok=True)
     environment = build.lean_environment()
     environment["LEAN_PATH"] = os.pathsep.join([str(folder), str(checker), environment["LEAN_PATH"]])
+    # The program keeps its files in a home of its own. Lean stays the installed one: without this,
+    # elan would look for its toolchains in the new home and download Lean again.
+    environment.setdefault("ELAN_HOME", str(Path.home() / ".elan"))
     environment["HOME"] = str(export.OUT / "home")
     (folder / "Question.lean").write_text(f"import {module}\n")
 

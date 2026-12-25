@@ -57,17 +57,26 @@ MODEL = "Jaune.ExecChronology"
 # bytes of text, and steps of the kernel.
 MODEL_LIMITS = ["100663296", "20000000"]
 LIBRARY_LIMITS = ["100663296", "120000000"]
-# name in a catalog -> (module, the definition that is the rule)
+# name in a catalog -> (module, the definition that is the rule, where the checker takes each
+# Nat input of the rule from, Lean options that the proof of such a rule needs)
 RULES = {
-    "quiet-transfer": ("rules.QuietTransfer", "QuietTransfer"),
-    "manager-only-entry": ("rules.ManagerOnlyEntry", "ManagerOnlyEntryMainnet"),
-    "exact-transfer": ("rules.ExactTransferTerm", "ExactTransferTerm"),
+    "quiet-transfer": ("rules.QuietTransfer", "QuietTransfer", [], []),
+    "manager-only-entry": ("rules.ManagerOnlyEntry", "ManagerOnlyEntryMainnet", [], []),
+    "exact-transfer": ("rules.ExactTransferTerm", "ExactTransferTerm", [], []),
+    # The term of this rule has a `match`. The elaborator unfolds it only without smart unfolding.
+    "signer-only-payment": ("rules.SignerOnlyPayment", "SignerOnlyPayment", ["storage:0", "wallet:signer"],
+                            ["smartUnfolding false"]),
 }
-# folder of a contract -> (rule, module, theorem) for each proof
+# folder of a contract -> (rule, module, theorem) for each proof. A rule with inputs holds for some
+# inputs and not for others, and its theorem says for which: `theorem x1 … xn : Rule code x1 … xn ↔
+# evaluate x1 … xn = true`. Such a proof has three things more: the evaluator, written with the
+# inputs as x1 … xn, some inputs that it accepts and some that it refuses.
 CONTRACTS = {
     "weth9": [("quiet-transfer", "weth9.QuietTransfer", "Weth9.quiet_transfer"),
               ("exact-transfer", "weth9.ExactTransferTerm", "Weth9.exact_transfer_term")],
     "wethhook": [("manager-only-entry", "wethhook.ManagerOnlyEntry", "Wethhook.manager_only_entry")],
+    "account": [("signer-only-payment", "account.SignerOnlyPayment", "Account.signer_only_payment",
+                 "decide (x2 ≠ 0 ∧ x1 = x2)", ["7", "7"], ["7", "8"])],
 }
 CHECKER = ["Bytecode", "ExitModel", "PccCodec", "PccModel", "PccPack", "Predicate"]
 
@@ -105,15 +114,32 @@ partial def main (args : List String) : IO Unit := do
   for n in found do IO.println (n.toString false)
 """
 
-TARGET = f"""import Predicate
+
+
+def target(inputs):
+    """The bytes and the rule of one proof, as the checker has them."""
+    return f"""import Predicate
 import Bytecode
 import {MODEL}
 namespace Target
 set_option maxRecDepth 8192 in
 noncomputable def runtime : ByteArray := runtimeBytes%
-def property : ByteArray → Prop := predicate% {MODEL}
+def property : ByteArray → {"Nat → " * inputs}Prop := predicate% {MODEL}
 end Target
 """
+
+
+def proof(module, theorem, inputs, options, evaluator):
+    """The theorem in the form that the checker takes. The elaborator compares the bytes of the
+    theorem with those of the target one by one, which takes a deep recursion."""
+    options = "".join(f"set_option {option} in\n" for option in ["maxRecDepth 100000", *options])
+    if not inputs:
+        return (f"import Target\nimport {module}\n\n{options}"
+                f"theorem certificate : Target.property Target.runtime := {theorem}\n")
+    names = " ".join(f"x{at + 1}" for at in range(inputs))
+    return (f"import Target\nimport {module}\n\ndef evaluate ({names} : Nat) : Bool := {evaluator}\n\n{options}"
+            f"theorem certificate ({names} : Nat) :\n    Target.property Target.runtime {names} ↔ "
+            f"evaluate {names} = true :=\n  {theorem} {names}\n")
 
 
 def formats():
@@ -157,6 +183,9 @@ def main():
     (OUT / "home").chmod(0o700)
     environment = build.lean_environment()
     environment["LEAN_PATH"] = os.pathsep.join([str(own), str(mods), environment["LEAN_PATH"]])
+    # The program keeps its files in a home of its own. Lean stays the installed one: without this,
+    # elan would look for its toolchains in the new home and download Lean again.
+    environment.setdefault("ELAN_HOME", str(Path.home() / ".elan"))
     environment["HOME"] = str(OUT / "home")
 
     # The checker's own modules, compiled alone as the program compiles them.
@@ -173,15 +202,15 @@ def main():
     below = ["--large", model, *MODEL_LIMITS]
 
     # The rules, each as a table over the model.
-    compile_into(own, "Question", "".join(f"import {module}\n" for module, _ in RULES.values()), environment)
-    for label, (_, name) in RULES.items():
-        lean(environment, "--run", "Prove.lean", *below, "author", name, "predicate-v1",
+    compile_into(own, "Question", "".join(f"import {module}\n" for module, *_ in RULES.values()), environment)
+    for label, (_, name, inputs, _) in RULES.items():
+        lean(environment, "--run", "Prove.lean", *below, "author", name, " ".join(["predicate-v1", *inputs]),
              work / "rules" / f"{label}.expr", cwd=work)
 
     # The libraries.
-    theorems = [theorem for proofs in CONTRACTS.values() for _, _, theorem in proofs]
+    theorems = [theorem for proofs in CONTRACTS.values() for _, _, theorem, *_ in proofs]
     compile_into(own, "Shelf", "".join(f"import {module}\n" for proofs in CONTRACTS.values()
-                                       for _, module, _ in proofs), environment)
+                                       for _, module, *_ in proofs), environment)
     if arguments.roots:
         ROOTS.write_text(lean(environment, "--run", "Frontier.lean", "Shelf", *CONTRACTS, "--", *theorems,
                               cwd=work, capture=True))
@@ -215,7 +244,7 @@ def main():
     on_general = [*below, "--library", general, work / "general.ndjson", *LIBRARY_LIMITS]
     for contract, proofs in CONTRACTS.items():
         lean(environment, "--run", "PccExport.lean", *on_general, "library", "Shelf", work / f"{contract}.ndjson",
-             *[theorem for _, _, theorem in proofs], cwd=work)
+             *[theorem for _, _, theorem, *_ in proofs], cwd=work)
         libraries[contract] = library(contract, general)
 
     # The rules as blocks.
@@ -231,29 +260,38 @@ def main():
         code = bytes.fromhex((HERE / contract / f"{contract}.hex").read_text().strip().removeprefix("0x"))
         digest = sha256(code).hexdigest()
         top = ["--library", libraries[contract], work / f"{contract}.ndjson", *LIBRARY_LIMITS]
-        for label, module, theorem in listed:
+        for label, module, theorem, *more in listed:
+            inputs, options = RULES[label][2:]
+            evaluator, accepted, refused = more if inputs else (None, [], None)
             folder = work / "proofs" / f"{label}-{contract}"
             folder.mkdir()
             shutil.copy(work / "rules" / f"{label}.expr", folder / "predicate.expr")
             (folder / "runtime.hex").write_text(code.hex())
             local = dict(environment, LEAN_PATH=os.pathsep.join([str(folder), environment["LEAN_PATH"]]))
-            compile_into(folder, "Target", TARGET, local)
-            # The elaborator compares the bytes of the theorem with those of the target one by one.
-            compile_into(folder, "Proof", f"import Target\nimport {module}\n\nset_option maxRecDepth 100000 in\n"
-                         f"theorem certificate : Target.property Target.runtime := {theorem}\n", local)
+            compile_into(folder, "Target", target(len(inputs)), local)
+            compile_into(folder, "Proof", proof(module, theorem, len(inputs), options, evaluator), local)
             lean(local, "--run", work / "Prove.lean", *on_general, *top, "certificate", "runtime.hex", digest,
                  "proof.pcc", cwd=folder)
-            verdict = run([PROGRAM, "lean-check", "--large", model, "--library", work / "general.ndjson", "--library",
-                           work / f"{contract}.ndjson", "verify", "predicate.expr", "runtime.hex", "proof.pcc"],
-                          folder, environment, capture=True).strip()
+
+            def check(values):
+                return run([PROGRAM, "lean-check", "--large", model, "--library", work / "general.ndjson",
+                            "--library", work / f"{contract}.ndjson", "verify", "predicate.expr", "runtime.hex",
+                            "proof.pcc", *values], folder, environment, capture=True).strip()
+
+            verdict = check(accepted)
             table = (folder / "proof.pcc").read_bytes()
             head = table.split(b"\n")[0].decode().split(" ")
-            if verdict != "PASS" or head != ["proof-v3", "PASS", str(len(code)), digest, libraries[contract]]:
+            # The head of a proof with an evaluator ends with the row of the table where the theorem starts.
+            sign, fields = ("EVAL", 6) if inputs else ("PASS", 5)
+            named = ["proof-v3", sign, str(len(code)), digest, libraries[contract]]
+            if verdict != "PASS" or head[:5] != named or len(head) != fields:
                 raise SystemExit(f"{label} for {contract}: the checker says {verdict} for {head}")
-            proof = keep(zlib.compress(table, 9))
-            index[f.lookup_key(rules[label], digest)] = f.Link(proof)
+            if inputs and check(refused) != "FAIL":
+                raise SystemExit(f"{label} for {contract}: the checker does not say FAIL for {refused}")
+            block = keep(zlib.compress(table, 9))
+            index[f.lookup_key(rules[label], digest)] = f.Link(block)
             proofs[f"{label}/{contract}"] = {"property": rules[label], "runtime_sha256": digest,
-                                             "runtime_bytes": len(code), "proof": proof,
+                                             "runtime_bytes": len(code), "proof": block,
                                              "library": libraries[contract], "checker": verdict}
     index_cid = keep(f.dag_cbor(index), f.DAG)
 
