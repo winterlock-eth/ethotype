@@ -181,6 +181,8 @@ pub mod fake {
         pub proofs: BTreeMap<(String, String), Vec<String>>,
         /// Whether a proof index is known. offer brings one.
         pub indexed: bool,
+        /// Proofs that only an index lists, by the CID of the index. Nobody finds them before a catalog names it.
+        pub indexes: BTreeMap<String, BTreeMap<(String, String), Vec<String>>>,
         /// Contracts by address.
         pub contracts: BTreeMap<String, Snapshot>,
         /// Values and dependencies by address and source.
@@ -221,6 +223,20 @@ pub mod fake {
             self.proofs.entry((prop.into(), hex(&sha256(code)))).or_default().push(key.clone());
             self.indexed = true;
             key
+        }
+
+        /// A proof that only this index lists. Returns its CID.
+        pub fn list(&mut self, index: &str, prop: &str, code: &[u8], proof: &[u8]) -> String {
+            let key = self.block(proof, Codec::Raw);
+            let listed = self.indexes.entry(index.into()).or_default();
+            listed.entry((prop.into(), hex(&sha256(code)))).or_default().push(key.clone());
+            key
+        }
+
+        /// The indexes that a catalog has named, if they are known here.
+        fn named(&self) -> impl Iterator<Item = &BTreeMap<(String, String), Vec<String>>> {
+            let (named, remembered) = library::indexes();
+            named.into_iter().chain(remembered).filter_map(|index| self.indexes.get(&index))
         }
 
         /// Write a file into the folder and return its path as an argument.
@@ -298,7 +314,9 @@ pub mod fake {
 
         fn discover(&self, prop: &str, digest: &str, visit: &mut dyn FnMut(String) -> Result<bool>) -> Result {
             self.call(format!("discover {prop}"));
-            for key in self.proofs.get(&(prop.into(), digest.into())).into_iter().flatten() {
+            let wanted = (prop.to_string(), digest.to_string());
+            let listed = self.named().filter_map(|index| index.get(&wanted)).flatten();
+            for key in self.proofs.get(&wanted).into_iter().flatten().chain(listed) {
                 if !visit(key.clone())? {
                     break;
                 }
@@ -307,7 +325,7 @@ pub mod fake {
         }
 
         fn indexed(&self) -> Result<bool> {
-            Ok(self.indexed)
+            Ok(self.indexed || self.named().next().is_some())
         }
 
         fn subject(&self, target: &Target) -> Result<Snapshot> {

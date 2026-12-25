@@ -73,7 +73,7 @@ In an author project, write `file = "RightToExit.lean"` instead of `cid`. Phrase
 
 Use the full name printed by `ethotype list winterlock.app` from any directory. To [save the property](saving.md) for offline inspection, run `ethotype fetch winterlock.app/right-to-exit`. This creates a new directory. Inside it, use `ethotype show right-to-exit`.
 
-To use a short name, save the property CID in the current directory’s `ethotype.toml`. This keeps the same rule even if the publisher changes the catalog.
+To use a short name, save the property CID in the current directory’s `ethotype.toml`. This keeps the same rule even if the publisher changes the catalog. A check that finds no proof with the proof indexes it knows reads that catalog once more, only to learn where the proofs are.
 
 ```sh
 ethotype add winterlock.app/right-to-exit

@@ -188,6 +188,8 @@ fn shown(target: &Target) -> String {
 struct Given<'a> {
     /// The name of the rule.
     reference: Option<&'a str>,
+    /// The domain that a saved choice came from.
+    source: Option<&'a str>,
     wallet: &'a Wallet,
     proof: Option<&'a Proof>,
 }
@@ -221,13 +223,18 @@ impl<'a> Question<'a> {
         Ok(())
     }
 
-    /// Unverified evidence. Proofs in this directory come first, then published ones.
-    fn candidates(&self, codes: &[Vec<u8>], visit: &mut dyn FnMut(Vec<Claim>) -> Result<bool>) -> Result {
+    /// Unverified evidence. Proofs in this directory come first, then published ones. Returns the domain of a
+    /// saved choice if its catalog was needed to find proofs and could not be read.
+    fn candidates(
+        &self,
+        codes: &[Vec<u8>],
+        visit: &mut dyn FnMut(Vec<Claim>) -> Result<bool>,
+    ) -> Result<Option<&'a str>> {
         if let ([code], None) = (codes, self.given.proof) {
             for (path, proof) in self.world.saved(self.given.reference.unwrap_or(self.prop), code) {
                 self.world.progress(&format!("Checking {} with Lean…", display::filename(&path)));
                 if !visit(vec![Claim { positions: vec![0], rule: self.rule.clone(), proof }])? {
-                    return Ok(());
+                    return Ok(None);
                 }
             }
         }
@@ -236,10 +243,28 @@ impl<'a> Question<'a> {
             Some(Proof::Cid(_)) => self.world.progress("Fetching this proof from IPFS…"),
             None => self.world.progress("Looking for a published proof…"),
         }
-        resolver::resolve(self.world, self.prop, &self.rule, codes, self.given.proof, &mut |claims| {
-            self.world.progress("Checking the proof with Lean…");
-            visit(claims)
-        })
+        // Whether one of the published proofs gave an answer.
+        let mut published = || {
+            let mut done = false;
+            resolver::resolve(self.world, self.prop, &self.rule, codes, self.given.proof, &mut |claims| {
+                self.world.progress("Checking the proof with Lean…");
+                done = !visit(claims)?;
+                Ok(!done)
+            })?;
+            Ok::<_, Error>(done)
+        };
+        let (Some(domain), None, false) = (self.given.source, self.given.proof, published()?) else {
+            return Ok(None);
+        };
+        // The catalog that the choice was saved from says where its proofs are. This machine may never have read
+        // it, or it names another index by now. Only its indexes count. The rule stays the saved one.
+        let (named, remembered) = library::indexes();
+        self.world.progress(&format!("Reading the catalog of {domain}…"));
+        let Ok(indexes) = catalog::indexes(self.world, domain) else { return Ok(Some(domain)) };
+        if indexes.iter().any(|index| !named.contains(index) && !remembered.contains(index)) {
+            published()?;
+        }
+        Ok(None)
     }
 
     /// One outcome per snapshot. record receives what is known about the first one.
@@ -254,7 +279,7 @@ impl<'a> Question<'a> {
         );
         let provenance = world.provenance(first);
         let (mut attempted, mut results) = (false, vec![]);
-        self.candidates(&codes, &mut |claims| {
+        let unread = self.candidates(&codes, &mut |claims| {
             attempted = true;
             world.require()?;
             let verdicts = world.verify(self.prop, &codes, &rows, &claims)?;
@@ -285,18 +310,26 @@ impl<'a> Question<'a> {
         if !results.is_empty() {
             return Ok(results);
         }
+        let unread = unread.map(|domain| format!(" The catalog of {domain} could not be read."));
         let reason = if self.given.proof.is_some() {
             "The supplied proof is not valid for this contract and rule.".into()
         } else if attempted {
-            "No valid proof found for this contract and rule. Lean refused the ones that exist.".into()
+            let refused = "No valid proof found for this contract and rule. Lean refused the ones that exist.";
+            format!("{refused}{}", unread.unwrap_or_default())
         } else {
             // Without an index nothing was looked up. That is not the same as nothing found, and the user can change it.
-            let mut reason = String::from(if world.indexed()? {
-                "No published proof found for this contract and rule."
-            } else {
-                "No proof can be found without a catalog that says where proofs are, or a proof file. \
-                 Name the rule as DOMAIN/NAME, or use --proof CID_OR_FILE."
-            });
+            let mut reason = match (world.indexed()?, unread) {
+                (true, unread) => {
+                    format!("No published proof found for this contract and rule.{}", unread.unwrap_or_default())
+                }
+                (false, unread) => {
+                    let advice = " Name the rule as DOMAIN/NAME, or use --proof CID_OR_FILE.".to_string();
+                    format!(
+                        "No proof can be found without a catalog that says where proofs are, or a proof file.{}",
+                        unread.unwrap_or(advice)
+                    )
+                }
+            };
             if let Some(name) = self.given.reference.filter(|name| content::slug(name)) {
                 let chain = record.target.is_empty() || record.target.starts_with("0x");
                 let file = if chain { "FILE".into() } else { display::shell(&record.target) };
@@ -386,6 +419,7 @@ fn check_all(world: &dyn World, source: Option<&str>, target: &Target, wallet: &
         Some(terms) => world.described(terms)?.entries,
         None => catalog::load(world, source, false)?.entries,
     };
+    let sources = if source.is_none() && terms.is_none() { saved_sources(world) } else { BTreeMap::new() };
     let snapshot = world.subject(target)?;
     let mut used = BTreeSet::new();
     let mut results: BTreeMap<&str, Outcome> = BTreeMap::new();
@@ -393,7 +427,8 @@ fn check_all(world: &dyn World, source: Option<&str>, target: &Target, wallet: &
         if !results.contains_key(prop.as_str()) {
             let mut ask = || {
                 let local = terms.as_mut().and_then(|terms| terms.remove(label));
-                let given = Given { reference: Some(label), wallet, proof: None };
+                let source = sources.get(label).map(String::as_str);
+                let given = Given { reference: Some(label), source, wallet, proof: None };
                 let question = Question::new(world, prop, local, given)?;
                 used.extend(question.labels()?);
                 question.verdict(&snapshot, &mut Record::default(), false)
@@ -441,6 +476,12 @@ fn resolve(world: &dyn World, reference: &str, browse: bool) -> Result<(String, 
     }
     need!(!is_domain(reference), "Choose a property from ethotype list {reference}, then use {reference}/NAME");
     Ok((catalog::lookup(world, reference, browse)?, None))
+}
+
+/// The domains that the choices in ethotype.toml were saved from, by their names. ethotype add writes them.
+fn saved_sources(world: &dyn World) -> BTreeMap<String, String> {
+    let file = world.folder().join(catalog::FILE);
+    if file.is_file() { catalog::local(&file).map(|(_, sources)| sources).unwrap_or_default() } else { BTreeMap::new() }
 }
 
 fn read_rule(world: &dyn World, key: &str, local: Option<Rule>) -> Result<Rule> {
@@ -650,7 +691,9 @@ fn check_command(world: &dyn World, args: &Args) -> Result<i32> {
     let target = target_of(&target).map_err(|err| usage(&err.text))?;
     let (prop, local) = resolve(world, &reference, false)?;
     need!(valid(&prop, Codec::Dag), "Expected a property CID. Use --catalog for a catalog CID");
-    let given = Given { reference: Some(&reference), wallet: &wallet, proof: proof.as_ref() };
+    let sources = if local.is_none() { saved_sources(world) } else { BTreeMap::new() };
+    let source = sources.get(&reference).map(String::as_str);
+    let given = Given { reference: Some(&reference), source, wallet: &wallet, proof: proof.as_ref() };
     if also.is_empty() {
         return check(world, &prop, local, &target, given, args.has("--json"));
     }
@@ -1034,6 +1077,111 @@ mod tests {
         world.offer(&prop, b"\0", &deflate(b"proof", 9));
         world.verdicts.borrow_mut().push_back(Fail);
         assert_eq!(run(&world, &["check", &prop, &code]).0, 1);
+    }
+
+    /// A folder with one choice, the way ethotype add saves it from DOMAIN. Returns its CID and a runtime file.
+    fn choice(world: &Fake) -> (String, String) {
+        let prop = world.publish(&term());
+        world.file(catalog::FILE, format!("[properties]\nrule = {{ cid = \"{prop}\", source = \"{DOMAIN}\" }}\n"));
+        (prop, world.file("one.hex", "0x00"))
+    }
+
+    /// Let the catalog at DOMAIN name this index. By now it lists another rule under the name of the choice.
+    fn name_index(world: &mut Fake, index: Option<&str>) {
+        let mut listed = catalog(&[("rule", &key(&other()))]);
+        listed.indexes = index.into_iter().map(String::from).collect();
+        world.domains.insert(DOMAIN.into(), world.block(&listed.raw(), Codec::Raw));
+    }
+
+    #[test]
+    fn a_saved_choice_asks_its_source_where_the_proofs_are() {
+        // This machine has never read the catalog. The library is in a folder, like for a real command.
+        let (mut world, cache) = (Fake::new(), sys::TempDir::new().unwrap());
+        library::start(Some(cache.path().join("library")));
+        let (prop, code) = choice(&world);
+        let index = cid(b"index", Codec::Dag);
+        name_index(&mut world, Some(&index));
+        let proof = world.list(&index, &prop, b"\0", &deflate(b"proof", 9));
+        world.verdicts.borrow_mut().push_back(Pass);
+        let (status, out, _) = run(&world, &["check", "rule", &code]);
+        assert!(status == 0 && out.starts_with(&format!("PASS source=runtime proof={proof} ")), "{out}");
+        // Only the index came from the catalog. The rule is the saved one, not what the catalog lists today.
+        let asked = world.verified.take();
+        assert_eq!((asked.len(), &asked[0].0, &asked[0].3[0].rule), (1, &prop, &term()));
+        let calls = world.calls.take();
+        let count = |word: &str| calls.iter().filter(|call| call.starts_with(word)).count();
+        assert_eq!((count("discover"), count("domain")), (2, 1));
+        // The next command knows the index and asks nobody.
+        library::start(Some(cache.path().join("library")));
+        world.verdicts.borrow_mut().push_back(Fail);
+        assert_eq!(run(&world, &["check", "rule", &code]).0, 1);
+        assert_eq!(world.called("domain"), 0);
+        // So does a check of everything in the folder, on a machine that knows nothing.
+        library::start(None);
+        world.verdicts.borrow_mut().push_back(Pass);
+        let (status, out, _) = run(&world, &["check", "--local", &code]);
+        assert!(status == 0 && out.starts_with(&format!("rule PASS source=runtime proof={proof} ")), "{out}");
+        // Lean still decides. A proof that it refuses is no answer.
+        library::start(None);
+        let (status, out, _) = run(&world, &["check", "rule", &code]);
+        assert!(status == 2 && out.contains("Lean refused the ones that exist."), "{out}");
+    }
+
+    #[test]
+    fn a_source_is_only_asked_if_it_can_help() {
+        let (mut world, index) = (Fake::new(), cid(b"index", Codec::Dag));
+        let (prop, code) = choice(&world);
+        // The catalog names no index. Nothing new to look at, and the answer is the one without a catalog.
+        name_index(&mut world, None);
+        let (status, out, _) = run(&world, &["check", "rule", &code]);
+        assert!(status == 2 && out.starts_with(&format!("UNKNOWN source=runtime {NOWHERE}")), "{out}");
+        let calls = world.calls.take();
+        let count = |word: &str| calls.iter().filter(|call| call.starts_with(word)).count();
+        assert_eq!((count("discover"), count("domain")), (1, 1));
+        // A proof that the user supplies or that a known index lists needs no catalog.
+        name_index(&mut world, Some(&index));
+        world.list(&index, &prop, b"\0", &deflate(b"listed", 9));
+        let supplied = world.file("proof.pcc", "example");
+        world.verdicts.borrow_mut().extend([Unknown, Pass]);
+        assert_eq!(run(&world, &["check", "rule", &code, "--proof", &supplied]).0, 2);
+        let known = world.offer(&prop, b"\0", &deflate(b"known", 9));
+        let (status, out, _) = run(&world, &["check", "rule", &code]);
+        assert!(status == 0 && out.contains(&format!("proof={known}")), "{out}");
+        assert_eq!(world.called("domain"), 0);
+        // A rule that was not saved from a domain has nobody to ask.
+        let alone = world.publish(&other());
+        let (status, out, _) = run(&world, &["check", &alone, &code]);
+        assert!(status == 2 && out.starts_with("UNKNOWN source=runtime No published proof found"), "{out}");
+        assert_eq!(world.called("domain"), 0);
+    }
+
+    #[test]
+    fn an_unreadable_source_leaves_the_answer_unknown() {
+        let unread = format!("The catalog of {DOMAIN} could not be read.");
+        let without = "No proof can be found without a catalog that says where proofs are, or a proof file.";
+        let mut world = Fake::new();
+        let (prop, code) = choice(&world);
+        let hint = format!("To prove it yourself, run ethotype prove rule {}", display::shell(&code));
+        // The domain does not answer, its catalog is gone, or what it points to is no catalog.
+        for step in 0..3 {
+            let (status, out, _) = run(&world, &["check", "rule", &code]);
+            assert_eq!((status, out), (2, format!("UNKNOWN source=runtime {without} {unread} {hint}\n")), "{step}");
+            let (status, out, _) = run(&world, &["check", "rule", &code, "--json"]);
+            let result: Value = serde_json::from_str(&out).unwrap();
+            assert_eq!((status, &result["verdict"]), (2, &json!("UNKNOWN")));
+            assert_eq!(result["reason"], json!(format!("{without} {unread} {hint}")));
+            let next = if step == 0 { cid(b"gone", Codec::Raw) } else { world.block(b"no catalog", Codec::Raw) };
+            world.domains.insert(DOMAIN.into(), next);
+        }
+        assert!(world.verified.take().is_empty());
+        // Other indexes are still asked. What they do not have is not found, and the catalog might have said more.
+        world.indexed = true;
+        let (status, out, _) = run(&world, &["check", "rule", &code]);
+        let nothing = "No published proof found for this contract and rule.";
+        assert_eq!((status, out), (2, format!("UNKNOWN source=runtime {nothing} {unread} {hint}\n")));
+        world.offer(&prop, b"\0", &deflate(b"bad", 9));
+        let (status, out, _) = run(&world, &["check", "rule", &code]);
+        assert!(status == 2 && out.ends_with(&format!("Lean refused the ones that exist. {unread}\n")), "{out}");
     }
 
     #[test]
