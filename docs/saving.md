@@ -17,7 +17,7 @@ To choose a different directory, use `ethotype fetch winterlock.app/right-to-exi
 
 Run `ethotype list` outside a project, or `ethotype list --all` anywhere. The overview includes a command to reopen each fetched directory. If you move a directory or have a copy from an earlier release, run `ethotype list` inside it once to remember its location. Missing copies disappear from the overview. Ethotype only looks at recorded paths.
 
-Winterlock comes with the CLI. After a successful DNS or ENS catalog lookup, Ethotype remembers the latest list of names and CIDs it saw for that domain. Use `ethotype list DOMAIN` to refresh it. The offline overview is for discovery. A full reference such as `winterlock.app/right-to-exit` still resolves online and checks never fall back to a cached selection. Use `ethotype add` to pin a choice or `ethotype fetch` to keep the rule itself.
+No catalog comes with the CLI. Until you read one, the overview only says how: `ethotype list DOMAIN`, for example `ethotype list winterlock.app`. After a successful DNS or ENS catalog lookup, Ethotype remembers the latest list of names and CIDs it saw for that domain, and the [proof indexes](ipfs.md#proof-indexes) that the catalog names. Use `ethotype list DOMAIN` to refresh it. The offline overview is for discovery. A full reference such as `winterlock.app/right-to-exit` still resolves online and checks never fall back to a cached selection. Use `ethotype add` to pin a choice or `ethotype fetch` to keep the rule itself.
 
 For scripts, `ethotype list --all --json` returns `catalogs` and `fetched`. A single catalog or project listing with `--json` returns its name-to-CID map.
 

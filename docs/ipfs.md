@@ -4,9 +4,10 @@
 
 **Can I switch implementations within 48 hours if the vendor disappears?**
 
-The wallet chooses the rule, reads the deployed runtime from its Ethereum node and checks a proof it discovers over IPFS. It finds the proof index of a publisher in their [catalog](catalogs.md#describe-the-rules-and-point-to-the-proofs).
+The wallet chooses the rule, reads the deployed runtime from its Ethereum node and checks a proof it discovers over IPFS. It finds the proof index of a publisher in their [catalog](catalogs.md#describe-the-rules-and-point-to-the-proofs). A property CID alone names no catalog, and none comes with Ethotype. So read the publisher's catalog once, or name the index in [`ETHOTYPE_INDEXES`](#proof-indexes).
 
 ```sh
+ethotype list winterlock.app    # once, to learn where its proofs are
 property=bafyreic747h3bqm26rrealdkcn2ioe3bqtqx7cflwf7qxm6qj2sywfv6q4
 ethotype check "$property" "$address"
 ```
@@ -76,7 +77,7 @@ ethotype check "$property" runtime.hex
 ethotype check "$property" runtime.hex --proof "$proof_cid"
 ```
 
-With a property CID these checks need only IPFS and the installed verifier. A result marked `source=runtime` applies to the supplied bytes. The caller must establish which contract or deployment those bytes belong to. A rule using the exit interpreter still assumes its EVM semantics.
+With a property CID these checks need only IPFS, the installed verifier and, without `--proof`, a [proof index](#proof-indexes) that Ethotype knows. A result marked `source=runtime` applies to the supplied bytes. The caller must establish which contract or deployment those bytes belong to. A rule using the exit interpreter still assumes its EVM semantics.
 
 ## Proof indexes
 
@@ -109,7 +110,7 @@ export ETHOTYPE_INDEXES="$index"
 ethotype check "$property" runtime.hex
 ```
 
-Better, name the index in your [catalog](catalogs.md#describe-the-rules-and-point-to-the-proofs). Whoever checks a rule through the catalog then needs no setting. Ethotype searches the indexes in `ETHOTYPE_INDEXES` first, up to 32 sources separated by commas, then those of the catalog in use. Without the setting it also searches the [Winterlock snapshot](#mirror-the-winterlock-examples) and the indexes of every catalog it has read. This includes the indexes for any premises of a linked proof. Pinning a proof alone does not advertise it to all readers. A check with no verified answer returns UNKNOWN.
+Better, name the index in your [catalog](catalogs.md#describe-the-rules-and-point-to-the-proofs). Whoever checks a rule through the catalog then needs no setting. Ethotype searches the indexes in `ETHOTYPE_INDEXES` first, up to 32 sources separated by commas, then those of the catalog in use. Without the setting it also searches the indexes of every catalog it has read. This includes the indexes for any premises of a linked proof. No index comes with Ethotype. A check that knows none answers UNKNOWN and says that it needs a catalog or a proof file. Pinning a proof alone does not advertise it to all readers. A check with no verified answer returns UNKNOWN.
 
 HTTPS readers resolve links locally in verified Ethotype snapshots and flat UnixFS proof directories. For an IPNS name, the gateway must return the raw index at `/ipns/<name>?format=raw` with its CID in `X-Ipfs-Roots`. Ethotype checks the block against that CID and treats the name resolution as an untrusted hint. Use a fixed snapshot for a specific release or Kubo for signed IPNS resolution and sharded directories.
 

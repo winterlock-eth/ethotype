@@ -17,9 +17,6 @@ use std::{
     path::{Path, PathBuf},
 };
 
-const STARTER: &str = "winterlock.app";
-const SNAPSHOT: &str = include_str!("winterlock.toml");
-
 thread_local! {
     /// Catalogs that this command has read, the last one at the end. A command runs in one thread.
     static SEEN: RefCell<Vec<(String, Catalog)>> = const { RefCell::new(vec![]) };
@@ -44,11 +41,10 @@ pub fn about(key: &str) -> Option<(String, Note)> {
     seen.or_else(|| remembered().iter().find_map(|(source, known)| describe(source, known)))
 }
 
-/// Proof indexes from the catalogs read by this command, then the installed and remembered ones.
+/// Proof indexes from the catalogs read by this command, then the remembered ones. None comes with the program.
 pub fn indexes() -> (Vec<String>, Vec<String>) {
     let named = SEEN.with_borrow(|seen| seen.iter().rev().flat_map(|(_, known)| known.indexes.clone()).collect());
-    let known = [starter()].into_iter().chain(remembered().into_values()).flat_map(|known| known.indexes);
-    (named, known.collect())
+    (named, remembered().into_values().flat_map(|known| known.indexes).collect())
 }
 
 #[cfg(not(test))]
@@ -134,42 +130,25 @@ fn remembered() -> BTreeMap<String, Catalog> {
     records().0
 }
 
-/// The catalog that is part of this program. Its proof indexes work before any catalog was read.
-fn starter() -> Catalog {
-    let entries = catalog::parse(SNAPSHOT).map(|(entries, _)| entries).unwrap_or_default();
-    let indexes = catalog::document(SNAPSHOT).ok().and_then(|whole| whole.get("indexes")?.as_array().cloned());
-    let indexes = indexes.into_iter().flatten().filter_map(|index| index.as_str().map(String::from));
-    Catalog { entries, notes: BTreeMap::new(), indexes: indexes.collect() }
-}
-
-/// The names in one catalog, and whether they are cached or bundled.
-pub struct Known {
-    pub source: &'static str,
-    pub properties: BTreeMap<String, String>,
-}
-
 pub struct Overview {
-    pub catalogs: BTreeMap<String, Known>,
+    /// The names in each remembered catalog, by domain. Nothing is known before the user reads a catalog.
+    pub catalogs: BTreeMap<String, BTreeMap<String, String>>,
     pub fetched: Vec<Saved>,
 }
 
 /// Summarize local metadata without DNS, IPFS, RPC or running Lean.
 pub fn overview() -> Overview {
     let (catalogs, fetched) = records();
-    let mut catalogs: BTreeMap<_, _> = catalogs
-        .into_iter()
-        .map(|(domain, known)| (domain, Known { source: "cached", properties: known.entries }))
-        .collect();
-    catalogs.entry(STARTER.into()).or_insert_with(|| Known { source: "bundled", properties: starter().entries });
-    Overview { catalogs, fetched }
+    Overview { catalogs: catalogs.into_iter().map(|(domain, known)| (domain, known.entries)).collect(), fetched }
 }
 
 impl Overview {
     pub fn json(&self) -> Value {
+        // The cache is the only source. The field stays, because scripts may read it.
         let catalogs: BTreeMap<_, _> = self
             .catalogs
             .iter()
-            .map(|(domain, known)| (domain, json!({"source": known.source, "properties": known.properties})))
+            .map(|(domain, properties)| (domain, json!({"source": "cached", "properties": properties})))
             .collect();
         let fetched: Vec<_> = self
             .fetched
@@ -185,7 +164,7 @@ mod tests {
     use super::*;
     use crate::{
         content::{Codec, cid},
-        identity,
+        identity, json,
         models::Rule,
         sys::TempDir,
         world::fake::Fake,
@@ -224,27 +203,28 @@ mod tests {
     }
 
     #[test]
-    fn starter_is_always_there() {
+    fn nothing_is_known_before_the_user_reads_it() {
         let (_folder, root) = cache();
         let info = overview();
-        assert!(info.fetched.is_empty());
-        assert_eq!(info.catalogs.keys().collect::<Vec<_>>(), [STARTER]);
-        assert_eq!((info.catalogs[STARTER].source, info.catalogs[STARTER].properties.len()), ("bundled", 3));
+        assert!(info.catalogs.is_empty() && info.fetched.is_empty());
+        assert_eq!(json::canonical(&info.json()), r#"{"catalogs":{},"fetched":[]}"#);
+        assert_eq!(indexes(), (vec![], vec![]));
+        assert_eq!(about(&key()), None);
         assert!(!root.exists());
-        assert_eq!(starter().indexes.len(), 1);
     }
 
     #[test]
     fn remembered_catalogs_replace_older_ones() {
         let (_folder, root) = cache();
-        for domain in ["example.org", "alice.eth", STARTER] {
+        for domain in ["example.org", "alice.eth"] {
             remember_catalog(domain, &plain("rule").raw()).unwrap();
         }
         remember_catalog("example.org", &plain("new").raw()).unwrap();
         let info = overview();
-        assert_eq!(info.catalogs.len(), 3);
-        assert!(info.catalogs.values().all(|known| known.source == "cached"));
-        assert_eq!(info.catalogs["example.org"].properties, plain("new").entries);
+        assert_eq!(info.catalogs.keys().collect::<Vec<_>>(), ["alice.eth", "example.org"]);
+        assert_eq!(info.catalogs["example.org"], plain("new").entries);
+        let expected = json!({"source": "cached", "properties": plain("new").entries});
+        assert_eq!(info.json()["catalogs"]["example.org"], expected);
         assert_eq!(fs::metadata(&root).unwrap().permissions().mode() & 0o077, 0);
         assert!(remember_catalog("../escape", b"{}").is_err());
     }
@@ -258,10 +238,10 @@ mod tests {
         fs::write(root.join("invalid.json"), &raw).unwrap();
         fs::write(root.join("large.org.json"), vec![b' '; catalog::LIMIT + 1]).unwrap();
         symlink(root.join("test.eth.json"), root.join("link.eth.json")).unwrap();
-        assert_eq!(overview().catalogs.keys().collect::<Vec<_>>(), ["test.eth", STARTER]);
+        assert_eq!(overview().catalogs.keys().collect::<Vec<_>>(), ["test.eth"]);
         start(None);
         remember_catalog("disabled.eth", &raw).unwrap();
-        assert_eq!(overview().catalogs.keys().collect::<Vec<_>>(), [STARTER]);
+        assert!(overview().catalogs.is_empty());
     }
 
     #[test]
@@ -301,6 +281,6 @@ mod tests {
         // A later command finds the remembered copy.
         start(Some(root));
         assert_eq!(about(&key()), Some(("example.org".into(), note("New?"))));
-        assert_eq!(indexes(), (vec![], vec![starter().indexes[0].clone(), index]));
+        assert_eq!(indexes(), (vec![], vec![index]));
     }
 }

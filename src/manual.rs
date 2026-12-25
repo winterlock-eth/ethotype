@@ -63,7 +63,7 @@ ethotype \- verify security properties of smart contract bytecode
     );
     page.raw(PURPOSE);
     page.raw(
-        r"Run ethotype list to explore offline or ethotype help tutorial for a complete local proof.
+        r"Run ethotype list DOMAIN to read the rules that a domain publishes, or ethotype help tutorial for a complete local proof.
 Run ethotype help COMMAND or ethotype COMMAND \-\-help for any command below.
 Use ethotype help publish proof for a nested command.
 .SH CONCEPTS",
@@ -77,7 +77,8 @@ Use ethotype help publish proof for a nested command.
     page.paragraph(
         "Catalog",
         "A map from names to property CIDs. A domain can change the catalog it publishes. \
-         The bundled and cached lists are browsing aids. Checks never use a cached domain selection.",
+         No catalog comes with Ethotype. It remembers the ones that you read, and these cached lists \
+         are browsing aids. Checks never use a cached domain selection.",
     );
     page.paragraph(
         "Evidence",
@@ -163,7 +164,8 @@ For catalog or batch checks, FAIL takes precedence over UNKNOWN, then PASS. etho
         "ETHOTYPE_INDEXES",
         "Comma-separated list of up to 32 proof index CIDs or IPNS names. \
          Searched before the indexes named by the catalog in use. Without it, Ethotype also searches the \
-         indexes of every catalog it has read. Include indexes for linked proofs. \
+         indexes of every catalog it has read. No index comes with Ethotype, so a check that knows none \
+         answers UNKNOWN. Include indexes for linked proofs. \
          A reader can always supply a specific top-level proof with --proof.",
     );
     page.paragraph(

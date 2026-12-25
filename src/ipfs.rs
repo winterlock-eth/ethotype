@@ -272,6 +272,11 @@ fn lookup(source: &str, key: &str, kubo: Kubo) -> Result<Option<String>> {
     Ok(path.strip_prefix("/ipfs/").filter(|proof| valid(proof, Codec::Raw)).map(String::from))
 }
 
+/// Whether discover has an index to ask. No index comes with the program, so without one it finds nothing.
+pub fn indexed(named: &[String], known: &[String]) -> Result<bool> {
+    Ok(!indexes(sys::setting("INDEXES"), named, known).map_err(ours)?.is_empty())
+}
+
 /// Proof CIDs from the indexes, one after the other, until visit returns false. Only the verifier accepts a proof.
 /// named: indexes of the catalog in use. known: those of other known catalogs.
 pub fn discover(

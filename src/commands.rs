@@ -170,7 +170,7 @@ pub static COMMANDS: [Command; 19] = [
         name: "list",
         summary: "Find catalogs, fetched copies and local names",
         usage: &["[DOMAIN_OR_CID | --all] [--json]"],
-        about: "Outside a project, browse bundled and last-seen names offline. \
+        about: "Outside a project, browse the catalogs that you have read and your fetched copies offline. \
                 Inside a project or fetched directory, list local names. \
                 Supply a domain or catalog CID to read it via HTTPS, or through your own IPFS node if IPFS_PATH is \
                 set. A listing alone does not download the rules.",
@@ -235,8 +235,9 @@ pub static COMMANDS: [Command; 19] = [
         about: concat!(
             "Check a contract on Ethereum mainnet or a file with its runtime bytecode. Proofs in this directory \
              are tried first, then those that the catalog's proof indexes list. Set ETHOTYPE_INDEXES to \
-             search your own list of index CIDs or IPNS names before them. Set ETH_RPC_URL to use your own \
-             RPC endpoint or another chain. Rules that read storage need an address. ",
+             search your own list of index CIDs or IPNS names before them. A rule given as a CID alone has \
+             no catalog. Then Ethotype looks in the indexes of the catalogs that you have read. Set \
+             ETH_RPC_URL to use your own RPC endpoint or another chain. Rules that read storage need an address. ",
             exits!()
         ),
         more: "PROPERTY is DOMAIN/NAME, CATALOG_CID/NAME, a CID or a local name.\n\

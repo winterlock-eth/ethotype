@@ -20,7 +20,7 @@ catalog=bafkreifpo3nhnatix5tr2fu377wr3qdxdg7hx7xvtjnevkisxb6vo5nodu
 ethotype list "$catalog"
 ```
 
-This snapshot is a plain list of names. Its successor also carries descriptions and the proof index. With Kubo running and `IPFS_PATH` set, this command publishes it and prints the DNSLink record.
+This snapshot is a plain list of names. Its successor also carries descriptions and the proof index. So a check through this snapshot finds a proof only after you have read the current catalog, or with [the index](ipfs.md#mirror-the-winterlock-examples) in `ETHOTYPE_INDEXES`. With Kubo running and `IPFS_PATH` set, this command publishes it and prints the DNSLink record.
 
 ```sh
 ethotype publish catalog catalogs/winterlock.app.toml --domain winterlock.app
@@ -100,7 +100,7 @@ ethotype show account-exit
 ethotype outdated
 ```
 
-Updates require the new property CID you reviewed. Run `ethotype update example.org/account-exit --expect "$reviewed_cid"`. A removed listing leaves the saved choice intact. Commit the file with the wallet. Saving a CID fixes the choice of rule. Availability still depends on IPFS.
+Updates require the new property CID you reviewed. Run `ethotype update example.org/account-exit --expect "$reviewed_cid"`. A removed listing leaves the saved choice intact. Commit the file with the wallet. Saving a CID fixes the choice of rule. Availability still depends on IPFS. The file does not say where the proofs are. Ethotype remembers that from the catalog, on the machine that read it. On another machine, run `ethotype list example.org` once or set `ETHOTYPE_INDEXES`.
 
 ## Use the same proof across catalogs
 

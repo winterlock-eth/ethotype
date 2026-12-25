@@ -290,7 +290,13 @@ impl<'a> Question<'a> {
         } else if attempted {
             "No valid proof found for this contract and rule. Lean refused the ones that exist.".into()
         } else {
-            let mut reason = String::from("No published proof found for this contract and rule.");
+            // Without an index nothing was looked up. That is not the same as nothing found, and the user can change it.
+            let mut reason = String::from(if world.indexed()? {
+                "No published proof found for this contract and rule."
+            } else {
+                "No proof can be found without a catalog that says where proofs are, or a proof file. \
+                 Name the rule as DOMAIN/NAME, or use --proof CID_OR_FILE."
+            });
             if let Some(name) = self.given.reference.filter(|name| content::slug(name)) {
                 let chain = record.target.is_empty() || record.target.starts_with("0x");
                 let file = if chain { "FILE".into() } else { display::shell(&record.target) };
@@ -809,6 +815,9 @@ mod tests {
 
     const TERM: &str = "predicate-v1\nc Demo.Code\nc True\nl 0 1\n";
     const DOMAIN: &str = "example.org";
+    /// What a check says if no proof index is known.
+    const NOWHERE: &str = "No proof can be found without a catalog that says where proofs are, or a proof file. \
+                           Name the rule as DOMAIN/NAME, or use --proof CID_OR_FILE.";
     const FIRST: &str = "0x0101010101010101010101010101010101010101";
     const SECOND: &str = "0x0202020202020202020202020202020202020202";
 
@@ -996,6 +1005,52 @@ mod tests {
                 )
             )
         );
+        // Without an index nothing was looked up. The way to prove it stays.
+        world.indexed = false;
+        let (status, out, _) = run(&world, &["check", "rule", &code]);
+        assert!(status == 2 && out.starts_with(&format!("UNKNOWN source=runtime {NOWHERE}")), "{out}");
+        assert!(out.ends_with(&format!(" {hint}\n")), "{out}");
+    }
+
+    #[test]
+    fn a_rule_alone_does_not_say_where_its_proofs_are() {
+        let mut world = Fake::new();
+        let (prop, code) = (world.publish(&term()), world.file("one.hex", "0x00"));
+        for people in [false, true] {
+            world.people = people;
+            let (status, out, _) = run(&world, &["check", &prop, &code]);
+            assert_eq!(status, 2);
+            assert!(
+                out.contains(&format!("UNKNOWN{}{NOWHERE}", if people { "  " } else { " source=runtime " })),
+                "{out}"
+            );
+        }
+        let (status, out, _) = run(&world, &["check", &prop, &code, "--json"]);
+        let result: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!((status, &result["verdict"]), (2, &json!("UNKNOWN")));
+        assert!(result["reason"].as_str().unwrap().starts_with(NOWHERE), "{out}");
+        assert!(world.verified.take().is_empty());
+        // A catalog that was read, the project file or the user names an index. Then the same rule has an answer.
+        world.offer(&prop, b"\0", &deflate(b"proof", 9));
+        world.verdicts.borrow_mut().push_back(Fail);
+        assert_eq!(run(&world, &["check", &prop, &code]).0, 1);
+    }
+
+    #[test]
+    fn nothing_is_listed_before_the_user_reads_it() {
+        let world = Fake::new();
+        for args in [&["list"][..], &["list", "--all"]] {
+            let (status, out, _) = run(&world, args);
+            assert_eq!(
+                (status, &out[..]),
+                (
+                    0,
+                    "No known catalogs. Read one with ethotype list DOMAIN, for example ethotype list winterlock.app.\n"
+                )
+            );
+        }
+        assert_eq!(run(&world, &["list", "--all", "--json"]).1, "{\"catalogs\":{},\"fetched\":[]}\n");
+        assert!(world.calls.take().is_empty());
     }
 
     #[test]

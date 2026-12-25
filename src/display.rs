@@ -247,10 +247,17 @@ pub fn library_overview(data: &Overview) -> String {
         }
         lines.push(String::new());
     }
+    if data.catalogs.is_empty() {
+        // No catalog comes with the program. The domain is only an example.
+        lines.push(
+            "No known catalogs. Read one with ethotype list DOMAIN, for example ethotype list winterlock.app.".into(),
+        );
+        return lines.join("\n");
+    }
     lines.push("Known catalogs  ·  offline view".into());
-    for (domain, known) in &data.catalogs {
-        lines.push(format!("  {domain}  ({})", known.source));
-        lines.extend(known.properties.keys().map(|label| format!("    {domain}/{label}")));
+    for (domain, properties) in &data.catalogs {
+        lines.push(format!("  {domain}  (cached)"));
+        lines.extend(properties.keys().map(|label| format!("    {domain}/{label}")));
     }
     lines.push("\nRefresh a catalog with ethotype list DOMAIN. Read a rule with ethotype show DOMAIN/NAME.".into());
     lines.join("\n")
@@ -370,6 +377,12 @@ mod tests {
         assert!(
             listing(&known, None, false)
                 .ends_with("\n\nUse ethotype list --all for known catalogs and fetched copies.")
+        );
+        let data = Overview { catalogs: BTreeMap::from([("a.b".to_string(), known.entries)]), fetched: vec![] };
+        let text = library_overview(&data);
+        assert!(
+            text.starts_with("Known catalogs  ·  offline view\n  a.b  (cached)\n    a.b/a\n    a.b/long\n\n"),
+            "{text}"
         );
     }
 

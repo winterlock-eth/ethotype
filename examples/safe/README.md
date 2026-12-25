@@ -6,9 +6,11 @@ The wallet chooses the expected address independently of what it reads from the 
 
 ## Check the live account
 
-Run from the repository root. Ethotype discovers the proof over HTTPS by default.
+Run from the repository root. Ethotype discovers the proof over HTTPS by default. The catalog of the
+publisher says where the proofs are, so read it once.
 
 ```sh
+ethotype list winterlock.app
 account=0x4f29aA4c299e17176b48c41D67ee97aE673d29bC
 implementation=0x41675C099F32341bf84BFc5382aF534df5C7461a
 property=bafyreignlfvc44wskllxtprxwk2qibwmz5nmu4jpmmeeo6u7heck4cklay

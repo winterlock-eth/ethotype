@@ -62,6 +62,12 @@ pub trait World {
         ipfs::discover(prop, digest, &named, &known, visit)
     }
 
+    /// Whether discover has an index to ask. The user, a catalog that was read or the project file names them.
+    fn indexed(&self) -> Result<bool> {
+        let (named, known) = library::indexes();
+        ipfs::indexed(&named, &known)
+    }
+
     fn subject(&self, target: &Target) -> Result<Snapshot> {
         ethereum::subject(target)
     }
@@ -173,6 +179,8 @@ pub mod fake {
         pub rules: BTreeMap<String, Rule>,
         /// Proof CIDs by property CID and hash of the code.
         pub proofs: BTreeMap<(String, String), Vec<String>>,
+        /// Whether a proof index is known. offer brings one.
+        pub indexed: bool,
         /// Contracts by address.
         pub contracts: BTreeMap<String, Snapshot>,
         /// Values and dependencies by address and source.
@@ -211,6 +219,7 @@ pub mod fake {
         pub fn offer(&mut self, prop: &str, code: &[u8], proof: &[u8]) -> String {
             let key = self.block(proof, Codec::Raw);
             self.proofs.entry((prop.into(), hex(&sha256(code)))).or_default().push(key.clone());
+            self.indexed = true;
             key
         }
 
@@ -295,6 +304,10 @@ pub mod fake {
                 }
             }
             Ok(())
+        }
+
+        fn indexed(&self) -> Result<bool> {
+            Ok(self.indexed)
         }
 
         fn subject(&self, target: &Target) -> Result<Snapshot> {
