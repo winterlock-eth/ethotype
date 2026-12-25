@@ -11,6 +11,11 @@ The second rule is `manager-only-entry` for hooks of Uniswap v4. It is stated in
 `Wethhook.manager_only_entry : ManagerOnlyEntryMainnet Wethhook.code` in
 `wethhook/ManagerOnlyEntry.lean`.
 
+The third rule is `exact-transfer` for ERC-20 tokens. It is stated in
+`rules/ExactTransfer.lean` and checked on four small contracts. It is **not proved** for a
+deployed token. For WETH9 one of its two parts is proved and the other is proved up to the
+first branch: `weth9/ExactTransferFacts.lean`.
+
 ## What is here
 
 | Path | Contents |
@@ -45,6 +50,13 @@ The second rule is `manager-only-entry` for hooks of Uniswap v4. It is stated in
 | `rules/ManagerOnlyEntry.lean` | The rule `ManagerOnlyEntry (code : ByteArray) (manager : Nat) : Prop` and its form for Ethereum mainnet. Imports the model only. |
 | `rules/ManagerOnlyEntryCandidates.lean` | The statements the rule was weighed against, and four ways to give it to a checker. Imports the model only. |
 | `rules/ManagerOnlyEntrySanity.lean` | How the statements relate, and contracts for which the rule fails, holds for every manager, and holds for exactly one. |
+| `rules/ExactTransfer.lean` | The rule `ExactTransfer (code : ByteArray) : Prop`. Imports the model only. Stated, not proved for a deployed token. |
+| `rules/ExactTransferCandidates.lean` | The statements the rule was weighed against and how each relates to it. Imports the model only. |
+| `rules/ExactTransferSanity.lean` | Contracts for which the rule fails, holds for lack of successes, and holds: a token of 164 bytes written by hand, with its certificate and its proof. |
+| `lib/Stored.lean` | What SLOAD, SSTORE, STOP and RETURN leave of the world, as two relations that a walk can chain. For any code. |
+| `lib/Paid.lean` | A debit and a credit in those terms give what `exact-transfer` says about a frame. For any code. |
+| `weth9/ExactTransferFacts.lean` | What is proved of `exact-transfer` for WETH9: what `balanceOf` answers, and the walk of `transfer` up to the `require` on the caller's balance. |
+| `weth9/ExactTransferAudit.lean` | Runs the audit on those two facts and on the checks of the statement. |
 
 ## The model
 
@@ -544,3 +556,231 @@ manager from storage fails the rule as stated.
 
 ArrakisPrivateHook, `0x192499a79cadb2e9ba221a252a3e3b7adc714880`, has not been examined on
 the model.
+
+## exact-transfer
+
+**Stated. Not proved for a deployed token.**
+
+"After a successful `transfer`, the caller's balance is lower by exactly the amount, the
+recipient's balance is higher by exactly the amount when it has room for it, and nothing else
+in the world state has changed."
+
+```lean
+def ExactTransfer (code : ByteArray) : Prop :=
+  ∃ base : B256, Reads code base ∧ Moves code base
+
+def Reads (code : ByteArray) (base : B256) : Prop :=
+  ∀ (msg : Msg) (post : Devm) (_ : Exec 0 (initSevm msg) (initDevm msg) (.ok post)),
+    msg.code = code → Covered msg.benv.stat.fork →
+    msg.data.length < 2 ^ 256 → msg.data.take 4 = balanceOf →
+    post.output =
+      ((initDevm msg).getStorVal msg.currentTarget (slot base (account msg.data))).toBytes
+
+def Moves (code : ByteArray) (base : B256) : Prop :=
+  ∀ (msg : Msg) (post : Devm) (_ : Exec 0 (initSevm msg) (initDevm msg) (.ok post)),
+    msg.code = code → Covered msg.benv.stat.fork →
+    msg.data.length < 2 ^ 256 → msg.data.take 4 = transfer →
+    Paid base msg post ∧ Untouched base msg post
+
+structure Paid (base : B256) (msg : Msg) (post : Devm) : Prop where
+  apart : sender base msg ≠ receiver base msg →
+    after msg post (sender base msg) + amount msg.data = before msg (sender base msg) ∧
+    (before msg (receiver base msg) + amount msg.data < 2 ^ 256 →
+      after msg post (receiver base msg) = before msg (receiver base msg) + amount msg.data)
+  same : sender base msg = receiver base msg →
+    amount msg.data ≤ before msg (sender base msg) ∧
+    after msg post (sender base msg) = before msg (sender base msg)
+
+structure Untouched (base : B256) (msg : Msg) (post : Devm) : Prop where
+  rest : ∀ key, key ≠ sender base msg → key ≠ receiver base msg →
+    post.getStorVal msg.currentTarget key = (initDevm msg).getStorVal msg.currentTarget key
+  foreign : ∀ owner key, owner ≠ msg.currentTarget →
+    post.getStorVal owner key = (initDevm msg).getStorVal owner key
+  accounts : ∀ a, (post.getAcct a).nonce = ((initDevm msg).getAcct a).nonce ∧
+    (post.getAcct a).bal = ((initDevm msg).getAcct a).bal ∧
+    (post.getAcct a).code = ((initDevm msg).getAcct a).code
+  transient : post.world.transientStorage = (initDevm msg).world.transientStorage
+  deletions : post.accountsToDelete = (initDevm msg).accountsToDelete
+
+def slot (base : B256) (holder : Adr) : B256 := (holder.toB256.toBytes ++ base.toBytes).keccak
+def argument (data : Bytes) (i : Nat) : B256 := Bytes.toB256 (data.sliceD i 32 0)
+def account (data : Bytes) : Adr := (argument data 4).toAdr
+def amount (data : Bytes) : Nat := (argument data 36).toNat
+def sender (base : B256) (msg : Msg) : B256 := slot base msg.caller
+def receiver (base : B256) (msg : Msg) : B256 := slot base (account msg.data)
+def before (msg : Msg) (key : B256) : Nat :=
+  ((initDevm msg).getStorVal msg.currentTarget key).toNat
+def after (msg : Msg) (post : Devm) (key : B256) : Nat :=
+  (post.getStorVal msg.currentTarget key).toNat
+```
+
+The token keeps its balances in a Solidity mapping from addresses to numbers at some slot
+`base`. The balance of a holder is the storage word at `slot base holder`: the Keccak-256 of
+the address as 32 bytes followed by `base`. The proof finds `base`. The rule does not name
+it.
+
+`Reads` says that `balanceOf` answers from that mapping: every successful call returns the 32
+bytes of the holder's word. This is what makes those words the balances that a market or a
+wallet reads.
+
+`Moves` says what `transfer` does. Take any message that runs `code` and whose calldata
+begins with `a9059cbb`. Take any execution of the frame that the machine starts for it and
+that ends without an error. Then `Paid` and `Untouched` hold. Caller, value, gas, depth, the
+static flag, the account the code runs for, the world state and the block are arbitrary.
+"Successful" is what it is for `manager-only-entry` above.
+
+`Paid` has two cases, by storage keys and not by addresses.
+
+- The caller's word and the recipient's are two words. Then the caller's word is lower by
+  exactly the amount, as a number, with no condition: it was at least the amount. The
+  recipient's word is higher by exactly the amount, as a number, if the sum is below 2^256.
+  If the sum is 2^256 or more the rule says nothing about the recipient's word.
+- The two are one word. That is so when the caller is the recipient. Then the word is
+  unchanged, and it was at least the amount.
+
+`Untouched` says that nothing else in the world state has changed: no other word of the
+token's storage, which covers every other balance, the allowances and the total supply; no
+storage of another account; no nonce, ether balance or code of any account; no transient
+storage; and no account is marked for removal.
+
+### The choices in the statement
+
+**What a balance is.** The rule could speak about storage words alone, about any map from
+addresses to keys, or about Solidity's map with the slot as an input. Words alone
+(`Words`) say nothing about what `balanceOf` answers: a contract that reports one mapping and
+moves numbers in another satisfies it. Any map (`Keyed`) admits a contract that keeps one
+word for all holders. With Solidity's map two addresses share a word only if Keccak-256 maps
+their 64 bytes to one value, and `Reads` ties the words to what a reader of `balanceOf`
+sees: `seen_sender` and `seen_receiver` in the candidates file say what three calls return,
+`balanceOf` before, `transfer`, `balanceOf` after. The slot is per contract, not per
+compiler: 3 in WETH9, 2 in DAI. A token with another layout, Vyper's or a library's, does
+not satisfy the rule as stated: it needs its own `slot`.
+
+**Wrap-around.** WETH9 adds without a check. From a state where the recipient's word is
+2^256 − 1, a transfer of 1 succeeds and leaves the recipient with 0. No transaction should
+reach such a state, if the balances of WETH9 add up to at most the ether it holds. That is a
+statement about all transactions and not about one frame, and it is not proved here. So the
+rule takes the condition "the sum is below 2^256" as a hypothesis for the recipient's word
+only. `Strict`
+drops the hypothesis: it is the rule plus "no frame succeeds without room"
+(`strictly_iff`). `Wrapping` says the word is the sum modulo 2^256. `Strict` implies
+`Wrapping`, and `Wrapping` implies the rule.
+
+**Keccak-256.** The model computes Keccak-256, and so can Lean's kernel. The rule assumes
+nothing about it. A statement that tells the cases apart by addresses, as the first sketch
+did, would need "two addresses never have one key". By the count of pairs of addresses that
+is more likely false than true, and nobody knows a pair. The rule tells the cases apart by
+keys instead, so it is true as it stands of a token whose two holders share a word.
+
+**What else moves.** `Untouched` is part of the rule, so the rule stands alone. It does not
+say that the frame starts no message: that is `quiet-transfer`. A frame that called another
+contract and came back with every account as it was would satisfy `exact-transfer` and not
+`quiet-transfer`.
+
+**The arguments.** The recipient is the low 160 bits of the calldata word at byte 4. The
+amount is the word at byte 36. Bytes after the end of the calldata count as zero, as
+CALLDATALOAD reads them. A token that rejects short calldata, or a recipient with bits above
+160, has no successful frame there and the rule holds for lack of one. A token that accepts
+them, as WETH9 does, has to move what the padded words say.
+
+**One function.** The rule is about `transfer`. `transferFrom` needs its own rule: its
+sender is an argument, and what happens to the allowance differs between tokens.
+
+What the rule does not say:
+
+- that `transfer` or `balanceOf` can succeed. A contract that reverts every call satisfies
+  the rule. `shut` in the sanity file is one;
+- what `transfer` returns. A token that ends a refused transfer without an error and answers
+  `false` does not satisfy the rule. `WhenAccepted` is the statement for such a token;
+- that the Transfer event is logged, or anything else about logs;
+- that a successful `transfer` carries no ether. The ether of a message has moved before the
+  frame starts. `Unpaid` is that statement;
+- anything about `transferFrom`, `approve`, minting or burning;
+- that the frame starts no message. `quiet-transfer` says that;
+- what the recipient's word is after a transfer without room;
+- that balances stay below 2^256 from one transaction to the next, or that they add up to
+  a supply;
+- anything about forks before Prague or about Amsterdam.
+
+The candidates, in `rules/ExactTransferCandidates.lean`:
+
+| Statement | Relation to the rule | Difference |
+| --- | --- | --- |
+| `Words` | follows from it (`words_of_rule`) | Without `Reads`. |
+| `Keyed` | follows from it (`keyed_of_rule`) | Any map from addresses to storage keys. |
+| `Strict` | implies it (`rule_of_strict`) | The recipient's balance is exact in every successful frame. |
+| `Wrapping` | between the two (`wrapping_of_strict`, `rule_of_wrapping`) | The sum modulo 2^256 where the rule is silent. |
+| `Lenient` | follows from it (`lenient_of_rule`) | Paying oneself more than one has is allowed. |
+| `WhenAccepted` | follows from it (`whenAccepted_of_rule`) | Only frames that do not answer `false`. |
+| `Sketch` | follows from `Strict` if no two addresses have one key (`sketch_of_strictly`) | The first sketch. It says nothing about a transfer to oneself, other storage or ether. |
+| `Unpaid` | independent | A successful `transfer` carries no ether. |
+
+The checks, in `rules/ExactTransferSanity.lean`:
+
+- `transfer_exists`, `balanceOf_exists`: for any code there is a message that meets every
+  hypothesis, and its frame has an execution.
+- `still_not_rule`: STOP does not satisfy the rule, whatever the slot. A transfer of one
+  unit in an empty world succeeds and no word changes.
+- `shut_rule`: REVERT satisfies the rule, because no call succeeds.
+- `tiny_rule`: a token of 164 bytes written by hand satisfies the rule. Its `balanceOf`
+  reads a mapping at slot 3. Its `transfer` checks the caller's word, lowers it, then reads
+  the recipient's word and raises it without a check, as WETH9 does. The proof is of the
+  kind a deployed token needs: a certificate of three trees that the kernel checks, Blanc's
+  soundness theorem, a walk of the two paths, and `lib/Paid.lean` for the last step.
+
+No theorem in the sanity file shows a successful `transfer` of `tiny`. Lean's evaluator runs
+the model on one, outside the kernel: with 100 and 5 in the two words, a transfer of 30
+leaves 70 and 35.
+
+## WETH9 and exact-transfer
+
+**Not proved.** `ExactTransfer Weth9.code` needs `Reads Weth9.code 3` and
+`Moves Weth9.code 3`. The first is proved. The second is proved up to the `require`.
+
+| Theorem in `weth9/ExactTransferFacts.lean` | Says |
+| --- | --- |
+| `Weth9.reads : ExactTransfer.Reads Weth9.code balances` | `balanceOf` answers with the holder's word in the mapping at slot 3. |
+| `Weth9.transfer_requires` | A successful `transfer` carries no ether, and the caller's word covers the amount. |
+| `Weth9.unpaid : ExactTransfer.Unpaid Weth9.code` | The first half of the line above, as the candidate. |
+
+A successful `transfer` passes six trees of the certificate:
+
+| Entry | What it does | Storage and hashes |
+| --- | --- | --- |
+| 0 | The dispatcher: calldata size, selector, nine comparisons. | |
+| 30 | Rejects ether, reads the two arguments, calls entry 17. After the return: writes `true` to memory and RETURNs. | |
+| 17 | Pushes the caller as the source, calls entry 11. | |
+| 11 | The body of `transferFrom`. Reverts if the source's balance is below the amount. Jumps to entry 4 if the source is the caller. | KECCAK256, SLOAD |
+| 4 | Jumps to entry 5: the allowance is not looked at. | |
+| 5 | Lowers the source's balance, raises the recipient's, logs Transfer. | KECCAK256, SLOAD, SSTORE, KECCAK256, SLOAD, SSTORE, LOG3 |
+
+`Weth9.transfer_requires` walks entries 0, 30, 17 and 11 up to the `require`. In scratch the
+same walk goes on through entries 4 and 5 to the state after the first SSTORE. It needs
+three seconds and 2 GB.
+
+What a proof of `Moves Weth9.code 3` adds:
+
+1. **Entry 5 as a lemma.** For any source, recipient and amount on the stack: a run of
+   entry 5 that returns has written the source's word minus the amount and then the
+   recipient's word plus the amount, in the terms of `lib/Stored.lean`, and has logged once.
+   About 90 instructions. LOG3 needs one small lemma: a log entry keeps the world. About 120
+   lines.
+2. **Entries 11 and 4 as a lemma.** With the source equal to the caller the two jumps are
+   taken. The walk exists in `transfer_requires`; it has to keep the run instead of ending
+   at the `require`. About 60 lines.
+3. **The two returns.** Entry 17 after its call, entry 30 after its call, and RETURN, which
+   `Storage.halted_return` covers. The memory does not matter here. About 60 lines.
+4. **The theorem.** `ExactTransfer.paid_of_stored` from the two writes. About 30 lines.
+
+`Strict Weth9.code` is false. Lean's evaluator runs the model on the state that breaks it,
+outside the kernel: the caller's word is 1, the recipient's is 2^256 − 1, the amount is 1.
+The frame succeeds and both words are 0. A kernel proof of this needs a successful execution
+built step by step with Blanc's `rx_` lemmas, about 300 steps. On the same state DAI's code
+ends with an error.
+
+### Another token
+
+DAI is the token to prove `Strict` for: it adds with a check. Its `balanceOf` is at slot 2.
+Its bytes are not lifted yet. A second token reuses the rule, `lib/Stored.lean`,
+`lib/Paid.lean`, `build.py` and the audit as they are, and needs its own certificate and its
+own walk.
