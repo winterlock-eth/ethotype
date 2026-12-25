@@ -287,12 +287,12 @@ theorem entry10 {sevm : Sevm} (shanghai : ShanghaiOnwards sevm.benvStat.fork) {b
 /-- **`transfer` of DAI moves the amount from the caller's word to the recipient's and leaves
 everything else.** This is `Moves` for DAI with the mapping at slot 2. -/
 theorem moves : ExactTransfer.Moves Dai.code balances := by
-  intro msg post run image fork size selected
+  intro msg post run image fork _ selected
   have covered := covered_blanc fork
   have shanghai : ShanghaiOnwards (initSevm msg).benvStat.fork := covered.shanghaiOnwards
   obtain ⟨f, entry, h⟩ := Success.run_of_exec cert_fits image covered run
   obtain rfl : t_0000_c0 = f := Option.some.inj entry
-  obtain ⟨-, _, h⟩ := dispatched size selected transfer_route
+  obtain ⟨-, _, h⟩ := dispatched selected transfer_route
     (show cert.prog[38]? = some t_06b4_c38 from rfl) h
   generalize Mem.empty.write (Bytes.toB256 [0x40]).toNat free.toBytes = M0 at h
   -- entry 38: JUMPDEST, PUSH2 0700, PUSH1 04, DUP1, CALLDATASIZE, SUB, PUSH1 40, DUP2, LT,

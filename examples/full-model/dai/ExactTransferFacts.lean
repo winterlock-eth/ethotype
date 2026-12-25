@@ -1,3 +1,4 @@
+import rules.ExactTransferCandidates
 import dai.QuietTransfer
 import lib.CutRoute
 import lib.Success
@@ -15,7 +16,11 @@ parts. This file holds what both walks share and the first part.
 selector that the comparisons send to an entry goes on in the tree of that entry, with the
 selector word alone on the stack and a memory that holds only the free memory pointer, 0x80.
 The walk passes the 19 instructions before the comparisons. A message with ether and calldata
-shorter than four bytes end with REVERT there.
+shorter than four bytes end with REVERT there, so neither is a successful execution. The
+bound on the calldata length is not used: whatever the size word is, below four it reverts.
+
+**No ether: `Dai.unpaid`.** The first half of that is the candidate `Unpaid` of
+`rules/ExactTransferCandidates.lean` for DAI: a successful `transfer` carries no ether.
 
 **`Reads`, proved: `Dai.reads`.** `balanceOf` answers with the word of the holder in the
 mapping at slot 2. After the dispatcher the walk passes three trees:
@@ -62,7 +67,7 @@ theorem getter_halts : NoHaltSet cert.prog [29] = true := by decide +kernel
 calldata that begins with the four bytes `a b c d`, goes on in the tree of the entry that the
 comparisons send them to. The message carries no ether. The stack holds the selector word and
 the memory holds the free memory pointer and nothing else. -/
-theorem dispatched {msg : Msg} {post : Devm} (size : msg.data.length < 2 ^ 256) {a b c d : UInt8}
+theorem dispatched {msg : Msg} {post : Devm} {a b c d : UInt8}
     (take : msg.data.take 4 = [a, b, c, d]) {j : Nat} {g : SFunc}
     (sent : Selector.route (Bytes.toB256 [a, b, c, d]) (Selector.afterNexts 4 t_001a_c0) =
       some (Bytes.toB256 [a, b, c, d], j))
@@ -73,20 +78,16 @@ theorem dispatched {msg : Msg} {post : Devm} (size : msg.data.length < 2 ^ 256) 
       (St (initDevm msg) [Bytes.toB256 [a, b, c, d]]
         (Mem.empty.write (Bytes.toB256 [0x40]).toNat free.toBytes) G) g
       (.done (.halted post)) := by
-  have four : 4 ≤ msg.data.length := by
-    have length := congrArg List.length take
-    simp only [List.length_take, List.length_cons, List.length_nil] at length
-    omega
   -- PUSH1 80, PUSH1 40, MSTORE, CALLVALUE, DUP1, ISZERO, PUSH2 0010, JUMPI
   winv 7 at run
   rcases ric_branch run with ⟨-, _, run⟩ | ⟨unpaid, _, run⟩
   · exact (SFunc.RunCutP.false_of_noOk run (by decide)).elim
   refine ⟨Words.zero_of_iszero unpaid, ?_⟩
-  -- JUMPDEST, POP, PUSH1 04, CALLDATASIZE, LT, PUSH2 0142, JUMPI
+  -- JUMPDEST, POP, PUSH1 04, CALLDATASIZE, LT, PUSH2 0142, JUMPI: the arm that jumps reverts
   winv 6 at run
-  rcases ric_branch run with ⟨-, _, run⟩ | ⟨short, -⟩
+  rcases ric_branch run with ⟨-, _, run⟩ | ⟨-, _, run⟩
   swap
-  · exact absurd (Success.size_not_lt size four) short
+  · exact (SFunc.RunCutP.false_of_noOk run (by decide)).elim
   -- PUSH1 00, CALLDATALOAD, PUSH1 e0, SHR
   winv 4 at run
   rw [show (Bytes.toB256 [0xe0]).toNat = 224 from by decide,
@@ -97,17 +98,26 @@ theorem dispatched {msg : Msg} {post : Devm} (size : msg.data.length < 2 ^ 256) 
   cases entry'
   exact ⟨_, run⟩
 
+/-- DAI satisfies the candidate `Unpaid`: its dispatcher rejects ether before it reads the
+selector. -/
+theorem unpaid : ExactTransfer.Unpaid Dai.code :=
+  fun _ _ sent => sent.run.elim fun run => by
+    obtain ⟨f, entry, h⟩ := Success.run_of_exec cert_fits sent.image (covered_blanc sent.fork) run
+    obtain rfl : t_0000_c0 = f := Option.some.inj entry
+    exact (dispatched sent.selected transfer_route
+      (show cert.prog[38]? = some t_06b4_c38 from rfl) h).1
+
 /-! ## The walk of `balanceOf` -/
 
 /-- **`balanceOf` of DAI answers with the word of the holder in the mapping at slot 2.**
 This is `Reads` for DAI, the companion fact of the rule. -/
 theorem reads : ExactTransfer.Reads Dai.code balances := by
-  intro msg post run image fork size selected
+  intro msg post run image fork _ selected
   have covered := covered_blanc fork
   have shanghai : ShanghaiOnwards (initSevm msg).benvStat.fork := covered.shanghaiOnwards
   obtain ⟨f, entry, h⟩ := Success.run_of_exec cert_fits image covered run
   obtain rfl : t_0000_c0 = f := Option.some.inj entry
-  obtain ⟨-, _, h⟩ := dispatched size selected balanceOf_route
+  obtain ⟨-, _, h⟩ := dispatched selected balanceOf_route
     (show cert.prog[54]? = some t_0449_c54 from rfl) h
   have fp : Pointer.Held free 96 (Mem.empty.write (Bytes.toB256 [0x40]).toNat free.toBytes) :=
     Pointer.init free
@@ -185,6 +195,7 @@ theorem reads : ExactTransfer.Reads Dai.code balances := by
   exact Storage.read_written M1 128 v
 
 #print axioms dispatched
+#print axioms unpaid
 #print axioms reads
 
 end Dai
