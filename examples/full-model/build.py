@@ -68,6 +68,8 @@ LIFTS = {
         "weth9", "Weth9", "5566bf50796faf93c9b6f6adacd3b32c70bfe16b48ffc59db6cd144cbdc89739"),
     "wethhook": lift_spec(
         "wethhook", "Wethhook", "91c081a7c4a440e2cfaf44e4d515b6620d21376de3f726dd3dd9080e2c77ae72"),
+    "account": lift_spec(
+        "account", "Account", "21f1259e0255fe972db477894d213bb7ef2ad4912c0c971f5a9b95893746c9bc"),
 }
 
 
