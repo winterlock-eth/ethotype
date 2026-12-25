@@ -135,7 +135,11 @@ ethotype check \-\-json accepts one property and one target. A verified result r
         "UNKNOWN for a check. Evidence or inputs were insufficient to decide. \
          Other Ethotype commands use 2 for operational errors.",
     );
-    page.paragraph(&USAGE_ERROR.to_string(), "Invalid command syntax or conflicting options. No verdict was produced.");
+    page.paragraph(
+        &USAGE_ERROR.to_string(),
+        "Invalid command syntax or conflicting options. For a check or an evaluation also a target that is \
+         neither an address nor a file, or a file that does not exist. Nothing was checked.",
+    );
     page.paragraph("130", "Interrupted by the user.");
     page.raw(
         ".PP

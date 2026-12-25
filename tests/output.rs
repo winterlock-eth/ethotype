@@ -106,14 +106,15 @@ fn lost_output_is_never_a_verdict() {
         lost.extend([">/dev/full", ">/dev/full 2>&1", ">/dev/full 2>&-", ">&- 2>/dev/full"]);
     }
     let (pass, fail) = (format!("{evaluate}7"), format!("{evaluate}8"));
-    for args in
-        [&pass[..], &fail, "check x/y x.hex", "check size-limit absent", "list", "help", "--version", "help check"]
-    {
+    for args in [&pass[..], &fail, "check x/y x.hex", "list", "help", "--version", "help check"] {
         for streams in &lost {
             assert_eq!(status(folder.path(), args, streams), Some(2), "{args} {streams}");
         }
     }
-    for streams in &lost {
-        assert_eq!(status(folder.path(), "chek", streams), Some(64), "{streams}");
+    // A wrong command line stays one, also for a file that does not exist.
+    for args in ["chek", "check size-limit absent"] {
+        for streams in &lost {
+            assert_eq!(status(folder.path(), args, streams), Some(64), "{args} {streams}");
+        }
     }
 }

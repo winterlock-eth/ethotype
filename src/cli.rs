@@ -85,7 +85,8 @@ fn publish_proof(world: &dyn World, prop: &str, args: &Args, using: &[(usize, St
 }
 
 /// The value of --proof, a CID or a file. The file is read before anything else happens.
-fn proof_source(args: &Args) -> Result<Option<Proof>> {
+/// For a check, a file that does not exist is a wrong command line: nothing was checked, so UNKNOWN would mislead.
+fn proof_source(args: &Args, check: bool) -> Result<Option<Proof>> {
     let Some(text) = args.get("--proof") else { return Ok(None) };
     if text.is_empty() {
         return Err(args.command.error("Empty --proof argument. Supply a local .pcc file or raw proof CID"));
@@ -97,7 +98,10 @@ fn proof_source(args: &Args) -> Result<Option<Proof>> {
         return Err(args.command.error("Expected a raw proof CID or a local .pcc file"));
     }
     let source = path(text);
-    need!(source.is_file(), "No proof file at {}. Supply a local .pcc file or raw proof CID", source.display());
+    if !source.is_file() {
+        let text = format!("No proof file at {}. Supply a local .pcc file or raw proof CID", source.display());
+        return Err(if check { args.command.error(&text) } else { invalid!("{text}") });
+    }
     let block = sys::read_limited(&source, ipfs::MAX_BLOCK)?.filter(|block| !block.is_empty());
     Ok(Some(Proof::Block(block.ok_or_else(|| invalid!("Empty proof file or block exceeds 1 MiB"))?)))
 }
@@ -105,7 +109,7 @@ fn proof_source(args: &Args) -> Result<Option<Proof>> {
 fn prepare(world: &dyn World, args: &Args) -> Result {
     let out = path(args.need("--out")?);
     need!(!sys::present(&out), "Refusing to overwrite {}", out.display());
-    let proof = proof_source(args)?;
+    let proof = proof_source(args, false)?;
     let code = read_runtime(&path(args.need("RUNTIME")?))?;
     let (prop, local) = resolve(world, args.need("PROPERTY")?, false)?;
     let rule = read_rule(world, &prop, local)?;
@@ -144,6 +148,13 @@ fn evaluate(world: &dyn World, args: &Args) -> Result<i32> {
         let value = inputs::uint256(value).map_err(|err| args.command.error(&err.text))?;
         observed.insert(name.to_string(), value);
     }
+    // As for a check: a file that does not exist is a wrong command line, and no answer about a contract.
+    for name in ["FILE", "RUNTIME"] {
+        let text = args.need(name)?;
+        if !path(text).is_file() {
+            return Err(args.command.error(&format!("{text} is not a file")));
+        }
+    }
     let packet = sys::read_limited(&path(args.need("FILE")?), predicate::MAX_BYTES)?.unwrap_or_default();
     let code = read_runtime(&path(args.need("RUNTIME")?))?;
     let (holds, prop) = predicate::evaluate(&packet, args.need("--expect")?, &code, &observed)?;
@@ -152,9 +163,13 @@ fn evaluate(world: &dyn World, args: &Args) -> Result<i32> {
     Ok(status([verdict]))
 }
 
+fn is_address(text: &str) -> bool {
+    text.strip_prefix("0x").is_some_and(|hex| hex.len() == 40 && hex.bytes().all(|c| c.is_ascii_hexdigit()))
+}
+
 /// An address on the chain, or a file with runtime bytecode.
 fn target_of(text: &str) -> Result<Target> {
-    if text.strip_prefix("0x").is_some_and(|hex| hex.len() == 40 && hex.bytes().all(|c| c.is_ascii_hexdigit())) {
+    if is_address(text) {
         return Ok(Target::Address(text.into()));
     }
     need!(Path::new(text).is_file(), "{text} is neither a contract address nor a file with runtime bytecode as hex");
@@ -608,7 +623,7 @@ fn check_command(world: &dyn World, args: &Args) -> Result<i32> {
     }
     let every = whole || reference.as_deref().is_some_and(is_domain);
     let also = args.all("--also");
-    if !also.is_empty() && (every || !target.starts_with("0x")) {
+    if !also.is_empty() && (every || !target.starts_with("0x") || !also.iter().all(|address| is_address(address))) {
         return Err(usage("--also requires one property and deployed addresses"));
     }
     if args.has("--json") && (every || !also.is_empty()) {
@@ -620,11 +635,13 @@ fn check_command(world: &dyn World, args: &Args) -> Result<i32> {
             if args.has("--proof") {
                 return Err(usage("--proof requires a single property"));
             }
-            return check_all(world, fixed.or(domain.as_deref()), &target_of(&target)?, &wallet);
+            let target = target_of(&target).map_err(|err| usage(&err.text))?;
+            return check_all(world, fixed.or(domain.as_deref()), &target, &wallet);
         }
     };
-    let proof = proof_source(args)?;
-    let target = target_of(&target)?;
+    let proof = proof_source(args, true)?;
+    // A name that is neither an address nor a file is a wrong command line. Nothing was checked.
+    let target = target_of(&target).map_err(|err| usage(&err.text))?;
     let (prop, local) = resolve(world, &reference, false)?;
     need!(valid(&prop, Codec::Dag), "Expected a property CID. Use --catalog for a catalog CID");
     let given = Given { reference: Some(&reference), wallet: &wallet, proof: proof.as_ref() };
@@ -760,7 +777,8 @@ fn run_in(world: &dyn World, args: &[String]) -> i32 {
         Err(err) => err,
     };
     if err.kind == Kind::Usage {
-        world.progress(&err.text);
+        // It can repeat words of the command line, such as the name of a file.
+        world.progress(&harmless(&err.text));
         return commands::USAGE_ERROR;
     }
     let (command, options) = args.split_first().map_or(("", args), |(command, options)| (command.as_str(), options));
@@ -880,6 +898,35 @@ mod tests {
     }
 
     #[test]
+    fn a_file_that_does_not_exist_is_no_verdict() {
+        let (world, code, proof) = project();
+        let missing = format!("{code}.missing");
+        // Neither is a malformed address or a folder a target.
+        for target in ["absent.hex", "0x1234", "."] {
+            for more in [&[][..], &["--json"]] {
+                let (status, out, err) = run(&world, &[&["check", "rule", target], more].concat());
+                assert_eq!((status, &out[..]), (64, ""), "{target}");
+                assert!(err.contains("is neither a contract address nor a file"), "{err}");
+            }
+        }
+        for args in [
+            &["check", "rule", &missing][..],
+            &["check", "rule", &missing, "--json"],
+            &["check", "rule", "--runtime", &missing],
+            &["check", "rule", "--runtime", &missing, "--proof", &proof],
+            &["check", "rule", &code, "--proof", &missing],
+            &["check", "--local", &missing],
+            &["evaluate", &missing, &code, "--expect", "x", "--input", "a=1"],
+            &["evaluate", &code, &missing, "--expect", "x", "--input", "a=1"],
+        ] {
+            let (status, out, err) = run(&world, args);
+            assert_eq!((status, &out[..]), (64, ""), "{args:?}");
+            assert!(err.contains(&missing) && err.contains("--help"), "{err}");
+        }
+        assert!(world.calls.take().is_empty() && world.verified.take().is_empty());
+    }
+
+    #[test]
     fn an_incomplete_check_reports_what_it_knows() {
         let (mut world, code, _) = project();
         let rule = Rule::plain(TERM.replacen("v1", "v1 storage:0", 1));
@@ -991,7 +1038,9 @@ mod tests {
                 let args: Vec<_> = args.into_iter().chain(["--expect", "x", "--input", "a=1"]).collect();
                 let args = if args[0] == "check" { &args[..3] } else { &args[..] };
                 let (status, out, err) = run(&world, args);
-                assert!(status == 2 && !verdict(&out) && !verdict(&err), "{args:?}\n{out}{err}");
+                // A name that is no file is a wrong command line. A rule that nobody knows is an answer.
+                let expected = if args[0] == "check" && args[1] != "rule" { 2 } else { 64 };
+                assert!(status == expected && !verdict(&out) && !verdict(&err), "{args:?}\n{out}{err}");
             }
         }
     }
@@ -1001,12 +1050,10 @@ mod tests {
         let (world, code, _) = project();
         for args in [
             &["check", "missing", &code][..],
-            &["check", "rule", "absent.hex"],
-            &["check", "rule", "0x1234"],
-            &["check", "rule", "."],
             &["check", "rule", FIRST],
             &["check", "example.org/rule", &code],
-            &["evaluate", "absent.json", &code, "--expect", "x", "--input", "a=1"],
+            // A file that is no saved check.
+            &["evaluate", &code, &code, "--expect", "x", "--input", "a=1"],
         ] {
             let (status, out, _) = run(&world, args);
             assert_eq!((status, out.lines().count()), (2, 1), "{args:?}");
@@ -1041,6 +1088,8 @@ mod tests {
             &["check", DOMAIN, FIRST, "--also", SECOND],
             &["check", &dag, &code, "--also", SECOND],
             &["check", &dag, FIRST, "--also", SECOND, "--json"],
+            &["check", &dag, FIRST, "--also", "0x1234"],
+            &["check", &dag, FIRST, "--also", SECOND, "--also", &code],
             &["check", &dag, FIRST, "--input", "bad"],
             &["evaluate", &code, &code, "--expect", &raw, "--input", "a=1", "--input", "a=1"],
             &["update", "example.org/rule"],
