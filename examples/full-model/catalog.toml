@@ -1,4 +1,4 @@
-indexes = ["bafyreiggowx2ekv2pd4jeuebkgkuog4reqohenvh6jeaysjsbke7ham3vy"]
+indexes = ["bafyreidutdlvmtabki5ifpoftbwlhb2fdzyxxjpxqp77hhoilfla7js7ua"]
 
 [properties.quiet-transfer]
 cid = "bafyreic47hp4c3evw2ew226on2gr7hgfj7dkmnbrgotr6zqkvhtuuctv2a"
@@ -17,3 +17,9 @@ cid = "bafyreiccghqd4ndvq5vifuuuigqd3pboyxkw4zxli45x6fbbo2od2d7fha"
 summary = "Does a successful transfer take exactly the amount from the caller, add it to the recipient if it fits below 2^256, and change nothing else?"
 fail = "No mapping of balances fits: balanceOf does not read it, or some successful transfer moves another amount or changes something else."
 details = "Asked of a token by a lending market or by a wallet that shows a transfer before the user signs. The token keeps its balances in a Solidity mapping at some slot, and balanceOf answers from it. After every successful transfer(address,uint256): the balance of the caller is lower by exactly the amount. The balance of the recipient is higher by exactly the amount, when the sum stays below 2^256. A transfer to oneself leaves the balance as it was. No other word of the token's storage has changed, and no storage, ether balance, nonce or code of any account, and no transient storage. The rule says nothing about transferFrom, about events or about the value that transfer returns. Model: the EVM of Jaune for the forks Prague, Osaka, BPO1 and BPO2. It says nothing about later forks such as Amsterdam."
+
+[properties.signer-only-payment]
+cid = "bafyreifynhoyxtnikdyijtntjlwwxll6prpxxw7uxnavsm4jt53agcld2a"
+summary = "Does every successful call with calldata to this account need a signature of your signer over the recipient and the amount?"
+fail = "Storage slot 0 of the account does not hold your signer, or some call with calldata succeeds without such a signature."
+details = "Asked by a wallet of a single-signer account before it shows the account as the user's own. Name your signer with --input signer=ADDRESS. The rule holds when storage slot 0 of the account holds that address, the address is not zero, and this is true of every message that runs the code for the account and of every execution of it that ends without an error: With empty calldata, no account of the world has changed. With calldata, the calldata has 160 bytes: recipient, amount, v, r, s, and ECRECOVER resolves the signature to your signer, over 0x19 0x00, the account, the chain id, the nonce in slot 2, the recipient and the amount. About what such a call then does the rule says little: the world at the end is one that a message of that amount to the recipient leaves, from some state in which slot 2 holds the next nonce. It does not say that the call was in that state, or that nothing else changed. It assumes that address 1 holds no EIP-7702 delegation. Model: the EVM of Jaune for the forks Prague, Osaka, BPO1 and BPO2. It says nothing about later forks such as Amsterdam."

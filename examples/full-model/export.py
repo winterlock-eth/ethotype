@@ -75,6 +75,8 @@ CONTRACTS = {
     "weth9": [("quiet-transfer", "weth9.QuietTransfer", "Weth9.quiet_transfer"),
               ("exact-transfer", "weth9.ExactTransferTerm", "Weth9.exact_transfer_term")],
     "wethhook": [("manager-only-entry", "wethhook.ManagerOnlyEntry", "Wethhook.manager_only_entry")],
+    "dai": [("quiet-transfer", "dai.QuietTransfer", "Dai.quiet_transfer"),
+            ("exact-transfer", "dai.ExactTransferTerm", "Dai.exact_transfer_term")],
     "account": [("signer-only-payment", "account.SignerOnlyPayment", "Account.signer_only_payment",
                  "decide (x2 ≠ 0 ∧ x1 = x2)", ["7", "7"], ["7", "8"])],
 }
@@ -149,11 +151,11 @@ def formats():
     return found
 
 
-def run(command, cwd, environment, capture=False):
+def run(command, cwd, environment, capture=False, statuses=(0,)):
     print("$ " + " ".join(str(part) if len(str(part)) < 60 else str(part)[:57] + "…" for part in command), flush=True)
     done = subprocess.run(list(map(str, command)), cwd=cwd, env=environment, text=True,
                           stdout=subprocess.PIPE if capture else None)
-    if done.returncode:
+    if done.returncode not in statuses:
         raise SystemExit(f"failed with status {done.returncode}")
     return done.stdout
 
@@ -274,9 +276,10 @@ def main():
                  "proof.pcc", cwd=folder)
 
             def check(values):
+                # The program ends with status 1 when it says FAIL.
                 return run([PROGRAM, "lean-check", "--large", model, "--library", work / "general.ndjson",
                             "--library", work / f"{contract}.ndjson", "verify", "predicate.expr", "runtime.hex",
-                            "proof.pcc", *values], folder, environment, capture=True).strip()
+                            "proof.pcc", *values], folder, environment, capture=True, statuses=(0, 1)).strip()
 
             verdict = check(accepted)
             table = (folder / "proof.pcc").read_bytes()

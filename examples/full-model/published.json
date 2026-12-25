@@ -3,12 +3,15 @@
  "libraries": {
   "general": "bafyreid2kjz6t4af6yoftt3dnyk7zgfbl2qwr3eaplhad722xvwn34n7tu",
   "weth9": "bafyreicmj4nk4gdow7ja4ln7bplpnhasiycte5verkiddy2dv7x2nnteua",
-  "wethhook": "bafyreibh2kqr3kdlponqrlzlbx5clr46okbrjzmvz3etbr3jzbd6didfae"
+  "wethhook": "bafyreibh2kqr3kdlponqrlzlbx5clr46okbrjzmvz3etbr3jzbd6didfae",
+  "dai": "bafyreihbsez7scywlbr2qx2anyrrfgx2kncutap22jai6fe5qsyf2fmh2a",
+  "account": "bafyreifetnwjnzsecvl5jgrnejacpirbanijfpeurgalefzgrgx6r3yv5y"
  },
  "rules": {
   "quiet-transfer": "bafyreic47hp4c3evw2ew226on2gr7hgfj7dkmnbrgotr6zqkvhtuuctv2a",
   "manager-only-entry": "bafyreig7cb6un5gzki6pbf4cnchisuacvkpxbbsomd5v3vb54shitvtwmm",
-  "exact-transfer": "bafyreiccghqd4ndvq5vifuuuigqd3pboyxkw4zxli45x6fbbo2od2d7fha"
+  "exact-transfer": "bafyreiccghqd4ndvq5vifuuuigqd3pboyxkw4zxli45x6fbbo2od2d7fha",
+  "signer-only-payment": "bafyreifynhoyxtnikdyijtntjlwwxll6prpxxw7uxnavsm4jt53agcld2a"
  },
  "proofs": {
   "quiet-transfer/weth9": {
@@ -34,7 +37,31 @@
    "proof": "bafkreihl3ne5hv3dtwizjizkostaalzdh5ssrdhmqmn6ayvwq5llxabhum",
    "library": "bafyreibh2kqr3kdlponqrlzlbx5clr46okbrjzmvz3etbr3jzbd6didfae",
    "checker": "PASS"
+  },
+  "quiet-transfer/dai": {
+   "property": "bafyreic47hp4c3evw2ew226on2gr7hgfj7dkmnbrgotr6zqkvhtuuctv2a",
+   "runtime_sha256": "5ce810033426a017721777f241665c27bdd4663ca8a1c27558b4b372a1731f4e",
+   "runtime_bytes": 7904,
+   "proof": "bafkreif5zqjywzr6repwltsc7hfjsj6oqb46qjyvu2w2tp2cqgr4skotta",
+   "library": "bafyreihbsez7scywlbr2qx2anyrrfgx2kncutap22jai6fe5qsyf2fmh2a",
+   "checker": "PASS"
+  },
+  "exact-transfer/dai": {
+   "property": "bafyreiccghqd4ndvq5vifuuuigqd3pboyxkw4zxli45x6fbbo2od2d7fha",
+   "runtime_sha256": "5ce810033426a017721777f241665c27bdd4663ca8a1c27558b4b372a1731f4e",
+   "runtime_bytes": 7904,
+   "proof": "bafkreiap6nhaw643ewwbzt5jfnl5zrx6ltxyiqs5z362s7iybvgkisibeq",
+   "library": "bafyreihbsez7scywlbr2qx2anyrrfgx2kncutap22jai6fe5qsyf2fmh2a",
+   "checker": "PASS"
+  },
+  "signer-only-payment/account": {
+   "property": "bafyreifynhoyxtnikdyijtntjlwwxll6prpxxw7uxnavsm4jt53agcld2a",
+   "runtime_sha256": "21f1259e0255fe972db477894d213bb7ef2ad4912c0c971f5a9b95893746c9bc",
+   "runtime_bytes": 117,
+   "proof": "bafkreiel2xdq3awktedsl6rfdg2wggh4lhzrpv62fez5xrnnvpqgddmriy",
+   "library": "bafyreifetnwjnzsecvl5jgrnejacpirbanijfpeurgalefzgrgx6r3yv5y",
+   "checker": "PASS"
   }
  },
- "index": "bafyreiggowx2ekv2pd4jeuebkgkuog4reqohenvh6jeaysjsbke7ham3vy"
+ "index": "bafyreidutdlvmtabki5ifpoftbwlhb2fdzyxxjpxqp77hhoilfla7js7ua"
 }
