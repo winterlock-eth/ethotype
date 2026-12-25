@@ -22,7 +22,9 @@ meant to say:
   (`entry_exists`);
 * that the rule fails for some code whatever the manager (`open_not_rule`), holds for other
   code whatever the manager (`shut_rule`), and for a third holds for one manager and fails
-  for every other (`guard_iff`).
+  for every other (`guard_iff`);
+* what two of the candidates lose, on that third contract (`guard_unnamed`,
+  `guard_not_marked`).
 -/
 
 open Jaune Blanc Blanc.Lift
@@ -307,6 +309,112 @@ not say that a callback can be called at all. -/
 theorem shut_rule (manager : Nat) : ManagerOnlyEntry shut manager :=
   fun _ _ run image _ _ _ => (shut_fails image run).elim
 
+/-! ## A contract that checks its caller
+
+`guard` compares the caller with one address and reverts for any other:
+
+    00  CALLER
+    01  PUSH20 1111111111111111111111111111111111111111
+    16  EQ
+    17  PUSH1 1b
+    19  JUMPI
+    1a  REVERT
+    1b  JUMPDEST
+    1c  STOP
+
+Both directions are proved in the way planned for a hook: a certificate that Lean's kernel
+checks, Blanc's `lift_sound` to read every successful execution off the lifted tree, and
+Blanc's `lift_exact` to build one successful execution from a run of the lifted tree with
+exact gas. -/
+
+/-- The 20 bytes of the address that `guard` accepts. -/
+def ownerBytes : Bytes :=
+  [0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11,
+   0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11]
+
+/-- The address that `guard` accepts, as a number. -/
+def owner : Nat := 0x1111111111111111111111111111111111111111
+
+/-- The same address as the model's type of addresses. -/
+def ownerAdr : Adr := (Bytes.toB256 ownerBytes).toAdr
+
+def guard : ByteArray :=
+  ⟨#[0x33,
+     0x73, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11,
+           0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11,
+     0x14, 0x60, 0x1b, 0x57, 0xfd, 0x5b, 0x00]⟩
+
+/-- `guard` as one tree, written by hand. -/
+def guardTree : SFunc :=
+  .next (.reg .caller) (.next (.push ownerBytes (by decide)) (.next (.reg .eq)
+    (.next (.push [0x1b] (by decide)) (.branch (.last .revert) (.dest (.last .stop))))))
+
+def guardCert : Cert := [(⟨0, [], 0⟩, guardTree)]
+
+/-- The tree fits the bytes. -/
+theorem guard_check : Cert.check guard guardCert = true := by decide +kernel
+
+/-- The jump of the tree goes to a JUMPDEST of the bytes. -/
+theorem guard_jumps : Cert.jumpsOk guard guardCert = true := by decide +kernel
+
+/-- The rule holds for `guard` and its address: a successful execution took the jump, so the
+comparison of the caller with the address was not zero. -/
+theorem guard_rule : ManagerOnlyEntry guard owner := by
+  intro msg post run image fork _ _
+  obtain ⟨f, entry, big⟩ := lift_sound guard_check image ((covered_iff _).mp fork) run
+  cases entry
+  have h : SFunc.RunCut guardCert.prog (initSevm msg) [] (St (initDevm msg) [] .empty msg.gas)
+      guardTree (.done (.halted post)) := SFunc.Run.cut big
+  obtain ⟨d, step, h⟩ := ric_next h
+  obtain ⟨_, rfl⟩ := ri_caller step
+  obtain ⟨d, step, h⟩ := ric_next h
+  obtain ⟨_, rfl⟩ := ri_push step
+  obtain ⟨d, step, h⟩ := ric_next h
+  obtain ⟨_, rfl⟩ := ri_eq step
+  obtain ⟨d, step, h⟩ := ric_next h
+  obtain ⟨_, rfl⟩ := ri_push step
+  rcases ric_branch h with ⟨-, _, h⟩ | ⟨nonzero, -⟩
+  · exact (ric_revert h).elim
+  · have caller : msg.caller = ownerAdr := by
+      rw [← toAdr_toB256 msg.caller]
+      exact congrArg B256.toAdr (B256.eq_of_eqCheck_ne_zero nonzero).symm
+    rw [caller]
+    decide
+
+/-- A call of `beforeSwap` to `guard` from its address succeeds: seven instructions and 22
+gas. -/
+theorem guard_live : Live guard := by
+  have exact : SProg.RunExact guardCert.prog (initSevm (someMessage guard ownerAdr))
+      (initDevm (someMessage guard ownerAdr))
+      (St (initDevm (someMessage guard ownerAdr)) [] .empty 99978) := by
+    refine ⟨guardTree, rfl, ?_⟩
+    show SFunc.RunExact _ _
+      (St (initDevm (someMessage guard ownerAdr)) [] .empty (99978 + 1 + 10 + 3 + 3 + 3 + 2)) _ _
+    refine rx_caller (by decide) ?_
+    refine rx_push rfl (by decide) ?_
+    refine rx_eq rfl (by decide) ?_
+    refine rx_push rfl (by decide) ?_
+    refine rx_branch_succ (by decide) ?_
+    refine rx_dest ?_
+    exact .last rfl
+  obtain ⟨run⟩ := lift_exact guard_check guard_jumps rfl (by decide) exact
+  exact ⟨_, _, ⟨run⟩, rfl, .inl rfl, show (4 : Nat) < 2 ^ 256 by decide, someMessage_selected _ _⟩
+
+/-- For `guard` the rule holds for its address and fails for every other number. This is the
+theorem a checker wants for a rule with the manager as input. -/
+theorem guard_iff (input : Nat) : ManagerOnlyEntry guard input ↔ input = owner :=
+  iff_of_live guard_live guard_rule input
+
+/-- What the candidate without a named manager loses: `guard` satisfies it, and its callbacks
+cannot be called by Uniswap's pool manager. -/
+theorem guard_unnamed : Unnamed guard ∧ ¬ ManagerOnlyEntryMainnet guard :=
+  ⟨⟨owner, guard_rule⟩, fun mainnet => absurd ((guard_iff _).mp mainnet) (by decide)⟩
+
+/-- What the candidate with the pattern in the bytes loses: `guard` satisfies the rule for
+its address and fails that candidate for every input, because it compares with EQ. -/
+theorem guard_not_marked (input : Nat) : ¬ Marked guard input :=
+  fun marked => marked.1.1 (by decide)
+
 #print axioms beforeSwap_eq
 #print axioms selected_padded
 #print axioms rejects_iff
@@ -317,5 +425,8 @@ theorem shut_rule (manager : Nat) : ManagerOnlyEntry shut manager :=
 #print axioms entry_exists
 #print axioms open_not_rule
 #print axioms shut_rule
+#print axioms guard_iff
+#print axioms guard_unnamed
+#print axioms guard_not_marked
 
 end ManagerOnlyEntry
