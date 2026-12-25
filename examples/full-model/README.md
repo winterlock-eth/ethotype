@@ -109,9 +109,9 @@ The lifter reports 33 entries, 1,736 nodes, 4 loops and one external call, in `w
   is reached by steps of the lifted program (`Blanc.Lift.reach_of_parentPrefix_noStateGas`).
 
 Measured on a shared machine with `LEAN_NUM_THREADS=4`, `lean -j1` and two modules at once: a
-build of the whole folder from nothing takes 55 to 70 seconds, and no process uses more than
-2.5 GB. The kernel check in `weth9/Check.lean` is the heaviest module: 25 to 55 seconds and
-2.3 GB. The replay of all modules takes 80 seconds.
+build of the whole folder from nothing takes one to two minutes, and no process uses more
+than 2.5 GB. The kernel check in `weth9/Check.lean` is the heaviest module: 25 to 60 seconds
+and 2.3 GB. The replay of all modules takes 80 seconds or more.
 
 The bytes in `weth9/weth9.hex` are the runtime code of WETH9 at
 `0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2` on Ethereum mainnet: 3,124 bytes with SHA-256
@@ -234,5 +234,8 @@ A second token reuses `lib/`, `build.py` and the audit as they are. It needs:
 - the kernel facts of step 5 for its own entries.
 
 `lib/Selector.lean` covers the two selector sequences of solc. A dispatcher that computes the
-selector in another way needs its own lemma there. A token whose `transfer` reaches a call
-instruction does not satisfy the rule, and this method then fails at the closed set of entries.
+selector in another way needs its own lemma there.
+
+When the entries reached from `transfer` hold a call instruction, this method stops at the
+closed set of entries. Whether the rule holds then depends on whether that instruction can
+start a message, and needs a proof of another kind.
