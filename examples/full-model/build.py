@@ -4,15 +4,20 @@
 No Lake: each module is compiled by `lean -o` in import order, with the model's
 build folders on LEAN_PATH. Output goes to a folder outside the git tree.
 
+The model build holds only part of Blanc. A Blanc module that a module here imports and
+that the model build lacks is compiled from the model's own source into the output folder.
+Nothing is written to the model folder.
+
   python3 build.py                 compile everything that changed
   python3 build.py weth9.Lifted    compile one module and what it imports
+  python3 build.py --replay        replay every compiled module through the kernel
   python3 build.py --lift          run the lifter again and compare with the committed files
   python3 build.py --lift --write  run the lifter again and replace the committed files
 
 Environment:
   ETHOTYPE_FULL_MODEL      the built model (default ~/.cache/ethotype-full-model/owner-evm)
   ETHOTYPE_FULL_MODEL_OUT  where .olean files go (default ~/.cache/ethotype-full-model/examples-build)
-  ETHOTYPE_JOBS            modules compiled at once (default 3)
+  ETHOTYPE_JOBS            modules compiled at once (default 2)
   LEAN_NUM_THREADS         threads of one Lean process (default 4)
 """
 from concurrent.futures import ThreadPoolExecutor, wait, FIRST_COMPLETED
@@ -31,7 +36,7 @@ HERE = Path(__file__).resolve().parent
 CACHE = Path.home() / ".cache/ethotype-full-model"
 MODEL = Path(os.environ.get("ETHOTYPE_FULL_MODEL", CACHE / "owner-evm"))
 OUT = Path(os.environ.get("ETHOTYPE_FULL_MODEL_OUT", CACHE / "examples-build"))
-JOBS = int(os.environ.get("ETHOTYPE_JOBS", "3"))
+JOBS = int(os.environ.get("ETHOTYPE_JOBS", "2"))
 ALLOWED_AXIOMS = {"propext", "Classical.choice", "Quot.sound"}
 
 # The lifter is untrusted. Lean accepts its output in weth9/Check.lean or the build fails.
@@ -106,21 +111,59 @@ def lift(write):
     return not failed
 
 
+BLANC = MODEL / ".lake/packages/blanc"
+BLANC_BUILT = BLANC / ".lake/build/lib/lean"
+# Lean takes all modules of a library from the first folder on LEAN_PATH that holds the
+# library. So the Blanc modules compiled here go to a folder of links to the model's own
+# compiled Blanc files, and that folder stands in for the model's on LEAN_PATH.
+# The two output folders are siblings: `leanchecker` names a module after the first folder
+# on LEAN_PATH that contains its file.
+OWN_OUT = OUT / "modules"
+BLANC_OUT = OUT / "blanc"
+
+
 def modules():
+    """Every module to consider: name -> (source, folder to compile in, compiled file)."""
     found = {}
     for path in sorted(HERE.rglob("*.lean")):
-        found[".".join(path.relative_to(HERE).with_suffix("").parts)] = path
+        name = ".".join(path.relative_to(HERE).with_suffix("").parts)
+        found[name] = (path, HERE, OWN_OUT / (name.replace(".", "/") + ".olean"))
+    pending = list(found)
+    while pending:
+        for name in imports(found[pending.pop()][0]):
+            relative = name.replace(".", "/")
+            source = BLANC / (relative + ".lean")
+            if name in found or not name.startswith("Blanc.") or not source.exists():
+                continue
+            if (BLANC_BUILT / (relative + ".olean")).exists():
+                continue
+            found[name] = (source, BLANC, BLANC_OUT / (relative + ".olean"))
+            pending.append(name)
     return found
 
 
-def imports(path, local):
-    names = re.findall(r"^import\s+(\S+)", path.read_text(), flags=re.M)
-    return [name for name in names if name in local]
+def imports(path):
+    return re.findall(r"^import\s+(\S+)", path.read_text(), flags=re.M)
+
+
+def link_blanc():
+    """Make the output's Blanc folder hold a link to every compiled file of the model's."""
+    for folder, _, files in os.walk(BLANC_BUILT):
+        target = BLANC_OUT / Path(folder).relative_to(BLANC_BUILT)
+        target.mkdir(parents=True, exist_ok=True)
+        for file in files:
+            link, original = target / file, Path(folder) / file
+            if link.is_symlink() and Path(os.readlink(link)) == original:
+                continue
+            link.unlink(missing_ok=True)
+            link.with_suffix(".stamp").unlink(missing_ok=True)
+            link.symlink_to(original)
 
 
 def lean_environment():
     toolchain = (MODEL / "lean-toolchain").read_text().strip()
-    libraries = [OUT, *sorted((MODEL / ".lake/packages").glob("*/.lake/build/lib/lean")),
+    packages = sorted((MODEL / ".lake/packages").glob("*/.lake/build/lib/lean"))
+    libraries = [OWN_OUT, BLANC_OUT, *[path for path in packages if path != BLANC_BUILT],
                  MODEL / ".lake/build/lib/lean"]
     environment = dict(os.environ, LEAN_PATH=os.pathsep.join(map(str, libraries)),
                        ELAN_TOOLCHAIN=toolchain)
@@ -131,16 +174,16 @@ def lean_environment():
     return environment
 
 
-def compile_module(module, path, stamp, environment):
-    olean = OUT / (module.replace(".", "/") + ".olean")
+def compile_module(module, path, folder, olean, stamp, environment):
     olean.parent.mkdir(parents=True, exist_ok=True)
     mark = olean.with_suffix(".stamp")
     if olean.exists() and mark.exists() and mark.read_text() == stamp:
         return f"{module}: up to date"
     mark.unlink(missing_ok=True)
+    olean.unlink(missing_ok=True)
     started = time.monotonic()
     process = subprocess.Popen(
-        ["lean", "-j1", "-o", str(olean), str(path.relative_to(HERE))], cwd=HERE,
+        ["lean", "-j1", "-o", str(olean), str(path.relative_to(folder))], cwd=folder,
         env=environment, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     output = process.stdout.read()
     _, status, usage = os.wait4(process.pid, 0)
@@ -165,48 +208,78 @@ def compile_module(module, path, stamp, environment):
     return report + ("\n" + output.strip() if output.strip() else "")
 
 
-def build(targets):
-    local = modules()
-    unknown = [name for name in targets if name not in local]
+def plan(targets):
+    """The wanted modules with what each needs, in an order that respects imports."""
+    known = modules()
+    unknown = [name for name in targets if name not in known]
     if unknown:
         raise SystemExit(f"no such module: {', '.join(unknown)}")
-    needs = {module: imports(path, local) for module, path in local.items()}
+    needs = {module: [name for name in imports(entry[0]) if name in known]
+             for module, entry in known.items()}
     wanted = set()
-    pending = list(targets or local)
+    pending = list(targets or known)
     while pending:
         module = pending.pop()
         if module not in wanted:
             wanted.add(module)
             pending.extend(needs[module])
+    return known, {module: needs[module] for module in wanted}
+
+
+def build(targets):
+    known, needs = plan(targets)
+    link_blanc()
     environment = lean_environment()
     model = (MODEL / "lake-manifest.json").read_bytes() + environment["ELAN_TOOLCHAIN"].encode()
     stamps = {}
 
     def stamp(module):
         if module not in stamps:
-            digest = sha256(model + local[module].read_bytes())
+            digest = sha256(model + known[module][0].read_bytes())
             for name in needs[module]:
                 digest.update(stamp(name).encode())
             stamps[module] = digest.hexdigest()
         return stamps[module]
 
-    graph = TopologicalSorter({module: [n for n in needs[module]] for module in wanted})
+    graph = TopologicalSorter(needs)
     graph.prepare()
     with ThreadPoolExecutor(max_workers=JOBS) as pool:
         running = {}
         while graph.is_active():
             for module in graph.get_ready():
-                running[pool.submit(compile_module, module, local[module], stamp(module),
+                running[pool.submit(compile_module, module, *known[module], stamp(module),
                                     environment)] = module
             for done in wait(running, return_when=FIRST_COMPLETED).done:
                 print(done.result(), flush=True)
                 graph.done(running.pop(done))
 
 
+def replay(targets):
+    """Check each compiled module again with `leanchecker`: the kernel alone, no elaborator.
+
+    One module per call. Several modules in one call crashed `leanchecker` 4.36.0."""
+    known, needs = plan(targets)
+    environment = lean_environment()
+    for module in TopologicalSorter(needs).static_order():
+        if not known[module][2].exists():
+            raise SystemExit(f"{module} is not compiled; run build.py first")
+        started = time.monotonic()
+        process = subprocess.Popen(["leanchecker", module], cwd=HERE, env=environment, text=True,
+                                   stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        output = process.stdout.read()
+        _, status, usage = os.wait4(process.pid, 0)
+        if os.waitstatus_to_exitcode(status):
+            raise SystemExit(f"{module}: the kernel replay failed\n{output[-4000:]}")
+        print(f"{module}: replayed in {time.monotonic() - started:.1f} s, "
+              f"peak memory {usage.ru_maxrss / 1024:.0f} MB", flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("modules", nargs="*", help="modules to compile, for example weth9.Lifted")
+    parser.add_argument("--replay", action="store_true",
+                        help="replay the compiled modules through the kernel with leanchecker")
     parser.add_argument("--lift", action="store_true", help="run the lifter and compare its files")
     parser.add_argument("--write", action="store_true", help="with --lift: replace the committed files")
     arguments = parser.parse_args()
@@ -214,7 +287,10 @@ def main():
         raise SystemExit(f"no built model at {MODEL}; see README.md")
     if arguments.lift:
         raise SystemExit(0 if lift(arguments.write) else 1)
-    build(arguments.modules)
+    if arguments.replay:
+        replay(arguments.modules)
+    else:
+        build(arguments.modules)
 
 
 if __name__ == "__main__":
