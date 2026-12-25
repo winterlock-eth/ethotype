@@ -36,7 +36,7 @@ pub fn root(model: &str, expression: &str) -> Vec<u8> {
 }
 
 pub fn predicate(rule: &Rule) -> Result<Vec<u8>> {
-    Ok(root(&model_cid(&models::select(rule)?), &cid(rule, Codec::Raw)))
+    Ok(root(&model_cid(models::select(rule)?), &cid(rule, Codec::Raw)))
 }
 
 pub fn property_id(rule: &Rule) -> Result<String> {

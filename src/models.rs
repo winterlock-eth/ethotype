@@ -1,14 +1,19 @@
 //! The Lean definitions behind a rule. The CID of a rule covers them, so they are part of its meaning.
 //!
-//! Two models are compiled with the installation. Rules can also pin any other one, which then travels
-//! with the rule as data. The checker treats both alike. The installed ones only save time.
+//! A rule links its model, and the blocks behind that link say which model it is. Two models are also compiled
+//! with the installation. The program brings their blocks along, and a rule that links the same blocks is
+//! checked with the compiled module. The checker treats all models alike. The installed ones only save time.
 use crate::{
     content::{Codec, cid},
     error::Result,
-    inputs, invalid, need,
+    inputs, invalid, lean_source, need,
 };
 use flate2::{Compress, Compression, Decompress, FlushCompress, FlushDecompress, Status};
-use std::{ops::Deref, path::Path, sync::Arc};
+use std::{
+    ops::Deref,
+    path::Path,
+    sync::{Arc, LazyLock},
+};
 
 pub const MAX_EXPR: usize = 1 << 18;
 pub const MAX_DEFINITIONS: usize = 1 << 24;
@@ -29,7 +34,7 @@ pub struct Model {
     pub module: &'static str,
     /// In decompression order.
     pub parts: Vec<Part>,
-    /// The compressed blocks themselves, unless the model is installed.
+    /// The compressed blocks themselves.
     pub blocks: Vec<Vec<u8>>,
 }
 
@@ -42,7 +47,7 @@ impl PartialEq for Model {
 impl Eq for Model {}
 
 impl Model {
-    /// The export of a model that is not installed.
+    /// The export of the model.
     pub fn definitions(&self) -> Result<Vec<u8>> {
         self.blocks
             .iter()
@@ -50,59 +55,71 @@ impl Model {
             .collect::<Result<Vec<_>>>()
             .map(|all| all.concat())
     }
-}
 
-pub fn bytecode() -> Model {
-    Model {
-        module: "Bytecode",
-        blocks: vec![],
-        parts: vec![Part {
-            name: "model",
-            cid: "bafkreigpnpt3rknao5nsh7obvhy6hsylzg7lhi76cabfg5jefgfq7e5shm".into(),
-            size: 371317,
-        }],
+    /// The model in these compressed blocks. Its CIDs and sizes follow from the bytes.
+    fn of(blocks: Vec<Vec<u8>>) -> Result<Self> {
+        let names = NAMES
+            .iter()
+            .find(|names| names.len() == blocks.len())
+            .ok_or_else(|| invalid!("Expected one or two blocks of Lean definitions"))?;
+        let parts = names
+            .iter()
+            .zip(&blocks)
+            .map(|(name, block)| {
+                Ok(Part { name, cid: cid(block, Codec::Raw), size: unpack(block, MAX_DEFINITIONS)?.len() })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        need!(parts.iter().map(|part| part.size).sum::<usize>() <= MAX_DEFINITIONS, "Oversized Lean definitions");
+        Ok(Self { module: "", parts, blocks })
     }
 }
 
-pub fn exit() -> Model {
-    Model {
-        module: "ExitModel",
-        blocks: vec![],
-        parts: vec![
-            Part {
-                name: "model",
-                cid: "bafkreiexek4nvu2bhmmtgejgp2pdnz27m45fdb4kyw3dn2v7synqamjmee".into(),
-                size: 1255301,
-            },
-            Part {
-                name: "tail",
-                cid: "bafkreiaoyqkyuc7udk4ud4qrsle4etnnigq73gnbd7yixwj6ibt3khgntm".into(),
-                size: 42807,
-            },
-        ],
-    }
+/// The two models that are compiled with the installation: the module and the blocks with the same definitions.
+/// The program has the blocks so that nobody needs to fetch them. They are found by the CIDs of their bytes, like
+/// the blocks of every other model, and never by a name.
+static INSTALLED: LazyLock<[Arc<Model>; 2]> = LazyLock::new(|| {
+    let bytecode: &[&[u8]] = &[lean_source!("bytecode/model.zlib")];
+    let exit: &[&[u8]] = &[lean_source!("exit/model.zlib"), lean_source!("exit/tail.zlib")];
+    [("Bytecode", bytecode), ("ExitModel", exit)].map(|(module, blocks)| {
+        let blocks = blocks.iter().map(|block| block.to_vec()).collect();
+        let model = Model::of(blocks).expect("the blocks of an installed model");
+        Arc::new(Model { module, ..model })
+    })
+});
+
+pub fn installed() -> &'static [Arc<Model>; 2] {
+    &INSTALLED
 }
 
-pub fn installed() -> [Model; 2] {
-    [bytecode(), exit()]
+pub fn bytecode() -> &'static Model {
+    &installed()[0]
 }
 
-/// A predicate table, together with its own model if it brings one.
+pub fn exit() -> &'static Model {
+    &installed()[1]
+}
+
+/// A predicate table, together with the model that it links.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Rule {
     data: Vec<u8>,
-    model: Option<Arc<Model>>,
+    model: Arc<Model>,
 }
 
 impl Rule {
-    /// A table for an installed model.
+    /// A table as its author wrote it, before it links anything. It gets one of the installed models: ExitModel
+    /// if it names a constant in Exit, otherwise Bytecode. The rules that exist were built like this, so build
+    /// keeps their CIDs with it. A rule that is read follows its link instead, see `pin`.
     pub fn plain(data: impl Into<Vec<u8>>) -> Self {
-        Self { data: data.into(), model: None }
+        let data = data.into();
+        // Only constant and projection rows can name declarations.
+        let exits = data.split(|&c| c == b'\n').any(|row| row.starts_with(b"c Exit.") || row.starts_with(b"j Exit."));
+        Self { model: installed()[usize::from(exits)].clone(), data }
     }
 
-    /// The rule's own model, if it brings one.
+    /// The rule's own model, if it is not an installed one.
     pub fn own(&self) -> Option<&Model> {
-        self.model.as_deref()
+        Some(&*self.model).filter(|model| model.module.is_empty())
     }
 }
 
@@ -155,22 +172,14 @@ pub fn unpack(block: &[u8], limit: usize) -> Result<Vec<u8>> {
 
 /// Bind a predicate table to the model in these compressed blocks. The CIDs follow from the blocks.
 pub fn pin(data: impl Into<Vec<u8>>, blocks: Vec<Vec<u8>>) -> Result<Rule> {
-    let names = NAMES
-        .iter()
-        .find(|names| names.len() == blocks.len())
-        .ok_or_else(|| invalid!("Expected one or two blocks of Lean definitions"))?;
-    let parts = names
-        .iter()
-        .zip(&blocks)
-        .map(|(name, block)| {
-            Ok(Part { name, cid: cid(block, Codec::Raw), size: unpack(block, MAX_DEFINITIONS)?.len() })
-        })
-        .collect::<Result<Vec<_>>>()?;
-    need!(parts.iter().map(|part| part.size).sum::<usize>() <= MAX_DEFINITIONS, "Oversized Lean definitions");
-    if installed().iter().any(|model| model.parts == parts) {
-        return Ok(Rule::plain(data));
-    }
-    Ok(Rule { data: data.into(), model: Some(Arc::new(Model { module: "", parts, blocks })) })
+    let keys: Vec<String> = blocks.iter().map(|block| cid(block, Codec::Raw)).collect();
+    // The blocks of an installed model. Its compiled module has the same definitions.
+    let known = installed().iter().find(|model| model.parts.iter().map(|part| &part.cid).eq(&keys));
+    let model = match known {
+        Some(model) => model.clone(),
+        None => Arc::new(Model::of(blocks)?),
+    };
+    Ok(Rule { data: data.into(), model })
 }
 
 /// Write the rule's own model for the checker. None for an installed one.
@@ -181,17 +190,12 @@ pub fn stage(rule: &Rule, work: &Path) -> Result<Option<std::path::PathBuf>> {
     Ok(Some(path))
 }
 
-/// The extension declares its constants in Exit. Lean enforces the selection.
-pub fn select(rule: &Rule) -> Result<Model> {
+/// The model that a valid rule links. Nothing in the table chooses it. A rule that needs a declaration which its
+/// model lacks fails kernel checking, with no retry in a larger environment.
+pub fn select(rule: &Rule) -> Result<&Model> {
     need!(rule.len() <= MAX_EXPR, "Invalid portable Lean predicate");
     inputs::names(rule)?;
-    if let Some(model) = rule.own() {
-        return Ok(model.clone());
-    }
-    // Only constant and projection rows can name declarations. A missing
-    // dependency fails kernel checking, with no retry in a larger environment.
-    let exits = rule.split(|&c| c == b'\n').any(|row| row.starts_with(b"c Exit.") || row.starts_with(b"j Exit."));
-    Ok(if exits { exit() } else { bytecode() })
+    Ok(&rule.model)
 }
 
 #[cfg(test)]

@@ -541,7 +541,7 @@ fn render(world: &dyn World, key: &str, rule: &Rule, definition: Option<&str>) -
     world.progress("Checking the rule with Lean…");
     // The author chooses the names in a rule, even PASS.
     let text = quoted(&world.inspect(rule, definition)?);
-    Ok(format!("{text}\n\nProperty     {key}\nDefinitions  {}", identity::model_cid(&models::select(rule)?)))
+    Ok(format!("{text}\n\nProperty     {key}\nDefinitions  {}", identity::model_cid(models::select(rule)?)))
 }
 
 fn show(world: &dyn World, reference: &str, definition: Option<&str>) -> Result {
@@ -1402,7 +1402,7 @@ mod tests {
         assert_eq!(calls[..first_put].iter().filter(|call| call.starts_with("inspect")).count(), 2);
         // The model and its list once, two blocks for each rule and the catalog.
         assert_eq!(calls.len() - first_put, 2 + 4 + 1);
-        for expected in [&a, &b, &cid(&term(), Codec::Raw), &identity::model_cid(&models::bytecode())] {
+        for expected in [&a, &b, &cid(&term(), Codec::Raw), &identity::model_cid(models::bytecode())] {
             assert!(calls.contains(&format!("put {expected}")), "{expected}");
         }
         let (status, _, err) = run(&world, &["publish", "--expect", &cid(b"x", Codec::Raw)]);

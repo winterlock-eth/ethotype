@@ -53,9 +53,7 @@ fn check_export(model: &Model, data: Vec<u8>) -> Result<Vec<u8>> {
 /// The decompressed export of the rule's model, without any network access.
 pub fn definitions(rule: &Rule) -> Result<Vec<u8>> {
     let model = models::select(rule)?;
-    let blocks = property_dag::blocks(&model);
-    let parts = blocks.into_iter().map(|block| models::unpack(block, models::MAX_DEFINITIONS));
-    check_export(&model, parts.collect::<Result<Vec<_>>>()?.concat())
+    check_export(model, model.definitions()?)
 }
 
 fn descriptor(key: &str, rule: &Rule) -> Result<Vec<u8>> {
@@ -76,22 +74,21 @@ pub fn read(path: &Path) -> Result<Option<BTreeMap<String, Rule>>> {
         return Err(invalid!("A saved copy needs one fixed property CID in ethotype.toml"));
     };
     let data = file(&path.join("predicate.expr"), models::MAX_EXPR)?;
-    // Decompression can't be undone reliably. So a copy also keeps the blocks that the CID covers.
+    let root = file(&path.join("property.cbor"), 128)?;
+    need!(cid(&root, Codec::Dag) == *key, "property.cbor does not match the property CID");
+    // Decompression can't be undone reliably. So a copy also keeps the blocks that the CID covers, unless they
+    // come with the program. Then the link in property.cbor says which model it is.
     let blocks = ["model.zlib", "tail.zlib"]
         .map(|part| path.join(part))
         .iter()
         .filter(|part| part.exists())
         .map(|part| file(part, ipfs::MAX_BLOCK))
         .collect::<Result<Vec<_>>>()?;
-    let rule = if blocks.is_empty() { Rule::plain(data) } else { models::pin(data, blocks)? };
-    let descriptor = descriptor(key, &rule)?;
-    need!(
-        file(&path.join("property.cbor"), descriptor.len())? == descriptor,
-        "property.cbor does not match the property CID"
-    );
+    let rule = if blocks.is_empty() { property_dag::seeded(data, &root)? } else { models::pin(data, blocks)? };
+    descriptor(key, &rule)?;
     let model = models::select(&rule)?;
     let size = model.parts.iter().map(|part| part.size).sum();
-    check_export(&model, file(&path.join("definitions.ndjson"), size)?)?;
+    check_export(model, file(&path.join("definitions.ndjson"), size)?)?;
     // statement.txt is a convenience rendering. Always inspect the checked term.
     Ok(Some(BTreeMap::from([(name.clone(), rule)])))
 }
@@ -100,9 +97,8 @@ pub fn read(path: &Path) -> Result<Option<BTreeMap<String, Rule>>> {
 pub fn save(path: &Path, name: &str, key: &str, rule: &Rule, statement: &str, export: Option<Vec<u8>>) -> Result {
     catalog::validate(&BTreeMap::from([(name.to_string(), key.to_string())]))?;
     let descriptor = descriptor(key, rule)?;
-    let model = models::select(rule)?;
     let export = match export {
-        Some(data) => check_export(&model, data)?,
+        Some(data) => check_export(models::select(rule)?, data)?,
         None => definitions(rule)?,
     };
     let statement = format!("{}\n", statement.trim_end());
@@ -114,7 +110,9 @@ pub fn save(path: &Path, name: &str, key: &str, rule: &Rule, statement: &str, ex
         ("statement.txt".into(), statement.as_bytes()),
         (catalog::FILE.into(), manifest.as_bytes()),
     ];
-    files.extend(model.parts.iter().zip(&model.blocks).map(|(part, data)| (format!("{}.zlib", part.name), &data[..])));
+    // The blocks of an installed model come with every installation.
+    let blocks = rule.own().into_iter().flat_map(|model| model.parts.iter().zip(&model.blocks));
+    files.extend(blocks.map(|(part, data)| (format!("{}.zlib", part.name), &data[..])));
     // The new name must be free. Not even an empty directory or a dangling link may exist there.
     // Renaming the finished copy over our own empty directory makes it appear all at once.
     let parent =
@@ -187,6 +185,27 @@ mod tests {
             assert_eq!(read(&moved).unwrap(), terms(name, &rule));
         }
         assert_eq!(fs::read_dir(home.path()).unwrap().count(), 3);
+    }
+
+    #[test]
+    fn the_link_in_a_copy_says_which_model_it_has() {
+        // The same table with a link to the other installed model is another rule. Its copy keeps no blocks either.
+        let home = sys::TempDir::new().unwrap();
+        let root = identity::root(&identity::model_cid(models::exit()), &cid(TERM, Codec::Raw));
+        let (key, rule) = (cid(&root, Codec::Dag), property_dag::seeded(TERM.to_vec(), &root).unwrap());
+        assert!(models::select(&rule).unwrap() == models::exit() && rule != Rule::plain(TERM));
+        let path = home.path().join("copy");
+        save(&path, "x", &key, &rule, "statement", None).unwrap();
+        assert_eq!(fs::read_dir(&path).unwrap().count(), 5);
+        assert_eq!(fs::read(path.join("definitions.ndjson")).unwrap().len(), 1298108);
+        assert_eq!(read(&path).unwrap(), terms("x", &rule));
+        // A rule with a model of its own needs the blocks in its copy.
+        let ((own, key), path) = (foreign(), home.path().join("own"));
+        save(&path, "x", &key, &own, "statement", None).unwrap();
+        fs::remove_file(path.join("model.zlib")).unwrap();
+        assert!(read(&path).is_err());
+        fs::remove_file(path.join("tail.zlib")).unwrap();
+        assert_eq!(read(&path).unwrap_err().text, "This copy lacks the Lean definitions that property.cbor links");
     }
 
     #[test]

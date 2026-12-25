@@ -3,7 +3,7 @@ use crate::{
     content::{Codec, cid, text, valid},
     error::Result,
     identity::{index, manifest, model_cid, predicate, root},
-    invalid, ipfs, lean_source,
+    invalid, ipfs,
     models::{self, MAX_EXPR, Model, Rule},
     need,
 };
@@ -12,17 +12,31 @@ use std::collections::BTreeSet;
 /// Reads one verified block of limited size.
 pub type Get<'a> = &'a dyn Fn(&str, usize) -> Result<Vec<u8>>;
 
-/// The compressed blocks of a model, in decompression order. Those of the installed ones are part of this program.
-pub fn blocks(model: &Model) -> Vec<&[u8]> {
-    match model.module {
-        "Bytecode" => vec![lean_source!("bytecode/model.zlib")],
-        "ExitModel" => vec![lean_source!("exit/model.zlib"), lean_source!("exit/tail.zlib")],
-        _ => model.blocks.iter().map(Vec::as_slice).collect(),
-    }
+/// A block that comes with the program, so that nobody needs to fetch it: definitions of an installed model, or
+/// the list of their links. The CIDs follow from the bytes, so this is the block with this CID or none, like a
+/// block from anywhere else.
+fn seed(key: &str, limit: usize) -> Option<Vec<u8>> {
+    let found = models::installed().iter().find_map(|model| {
+        let part = model.parts.iter().position(|part| part.cid == key);
+        part.map(|at| model.blocks[at].clone()).or_else(|| (model_cid(model) == key).then(|| manifest(model)))
+    });
+    found.filter(|block| block.len() <= limit)
 }
 
-/// Fetch the blocks of a model that is not installed. Accept only the canonical list of links.
-fn foreign(get: Get, key: &str) -> Result<Vec<Vec<u8>>> {
+/// The model and the predicate that the block behind a property CID links.
+fn links(raw: &[u8]) -> Result<(String, String)> {
+    let model = raw.get(12..48).map(text).unwrap_or_default();
+    let expression = raw.last_chunk::<36>().map(|link| text(link)).unwrap_or_default();
+    need!(
+        valid(&expression, Codec::Raw) && valid(&model, Codec::Dag) && raw == root(&model, &expression),
+        "Invalid property. Expected links to a predicate and its model"
+    );
+    Ok((model, expression))
+}
+
+/// The blocks of the model behind this link. Accept only the canonical list of links.
+fn blocks(get: Get, key: &str) -> Result<Vec<Vec<u8>>> {
+    let get = |key: &str, limit: usize| seed(key, limit).map_or_else(|| get(key, limit), Ok);
     let raw = get(key, 256)?;
     for names in models::NAMES {
         let mut start = 1;
@@ -40,51 +54,37 @@ fn foreign(get: Get, key: &str) -> Result<Vec<Vec<u8>>> {
     Err(invalid!("Unknown kind of Lean definitions"))
 }
 
-/// Fetch a rule and, if it brings one, its model. The CID covers both.
+/// Fetch a rule and its model. The CID covers both.
 pub fn fetch(key: &str) -> Result<Rule> {
     read(&ipfs::get, key)
 }
 
+/// The rule behind a property CID, in the model that its block links. Nothing in the predicate chooses the model.
 pub fn read(get: Get, key: &str) -> Result<Rule> {
     need!(valid(key, Codec::Dag), "Expected a DAG-CBOR property CID");
     let raw = get(key, 128)?;
-    let model = raw.get(12..48).map(text).unwrap_or_default();
-    let expression = raw.last_chunk::<36>().map(|link| text(link)).unwrap_or_default();
-    need!(
-        valid(&expression, Codec::Raw) && valid(&model, Codec::Dag) && raw == root(&model, &expression),
-        "Invalid property. Expected links to a predicate and its model"
-    );
+    let (model, expression) = links(&raw)?;
     let data = get(&expression, MAX_EXPR)?;
-    let rule = if models::installed().iter().any(|known| model_cid(known) == model) {
-        Rule::plain(data)
-    } else {
-        models::pin(data, foreign(get, &model)?)?
-    };
+    let rule = models::pin(data, blocks(get, &model)?)?;
     need!(predicate(&rule)? == raw, "Mismatched predicate or model");
     Ok(rule)
 }
 
+/// The rule of a saved copy without blocks. A copy keeps none of an installed model. raw is its property.cbor.
+pub fn seeded(data: Vec<u8>, raw: &[u8]) -> Result<Rule> {
+    let absent = |_: &str, _: usize| Err(invalid!("This copy lacks the Lean definitions that property.cbor links"));
+    models::pin(data, blocks(&absent, &links(raw)?.0)?)
+}
+
 /// The decompressed export of the rule's model.
 pub fn definitions(get: Get, key: &str) -> Result<Vec<u8>> {
-    let model = models::select(&read(get, key)?)?;
-    if !model.blocks.is_empty() {
-        return model.definitions();
-    }
-    let manifest = manifest(&model);
-    need!(get(&model_cid(&model), manifest.len())? == manifest, "Incorrect definitions manifest");
-    let mut export = vec![];
-    for part in &model.parts {
-        let data = models::unpack(&get(&part.cid, ipfs::MAX_BLOCK)?, part.size)?;
-        need!(data.len() == part.size, "Invalid Lean export chunk");
-        export.extend(data);
-    }
-    Ok(export)
+    models::select(&read(get, key)?)?.definitions()
 }
 
 /// Pin every block of these models once, and then their lists of links.
-pub fn publish_definitions(put: &dyn Fn(&[u8], Codec) -> Result<String>, required: &[Model]) -> Result {
+pub fn publish_definitions(put: &dyn Fn(&[u8], Codec) -> Result<String>, required: &[&Model]) -> Result {
     let mut done = BTreeSet::new();
-    for block in required.iter().flat_map(blocks) {
+    for block in required.iter().flat_map(|model| &model.blocks) {
         if done.insert(cid(block, Codec::Raw)) {
             put(block, Codec::Raw)?;
         }
@@ -119,12 +119,41 @@ mod tests {
 
     #[test]
     fn installed_blocks_are_the_pinned_ones() {
+        // Every published rule of these two models links these CIDs. The program works them out from the blocks,
+        // so only this test says what they have to be.
+        let parts = |model: &Model| -> Vec<_> {
+            model.parts.iter().map(|part| (part.name, part.cid.clone(), part.size)).collect()
+        };
+        let bytecode = ("model", "bafkreigpnpt3rknao5nsh7obvhy6hsylzg7lhi76cabfg5jefgfq7e5shm".to_string(), 371317);
+        assert_eq!((models::bytecode().module, parts(models::bytecode())), ("Bytecode", vec![bytecode]));
+        let exit = [
+            ("model", "bafkreiexek4nvu2bhmmtgejgp2pdnz27m45fdb4kyw3dn2v7synqamjmee".to_string(), 1255301),
+            ("tail", "bafkreiaoyqkyuc7udk4ud4qrsle4etnnigq73gnbd7yixwj6ibt3khgntm".to_string(), 42807),
+        ];
+        assert_eq!((models::exit().module, parts(models::exit())), ("ExitModel", exit.to_vec()));
+        assert_eq!(model_cid(models::bytecode()), "bafyreidatr7kwzwkvuopryeylioar2ww45g3tsb3f2optln2caix7fuuiu");
+        assert_eq!(model_cid(models::exit()), "bafyreihkv6igf7gicjma6duva3h7ycv3cwecmy7w726xpn7ih5mxcstere");
+    }
+
+    #[test]
+    fn the_program_brings_the_blocks_of_its_models() {
         for model in models::installed() {
-            let cids: Vec<_> = blocks(&model).iter().map(|block| cid(block, Codec::Raw)).collect();
-            assert_eq!(cids, model.parts.iter().map(|part| part.cid.clone()).collect::<Vec<_>>());
+            for (part, block) in model.parts.iter().zip(&model.blocks) {
+                assert_eq!(seed(&part.cid, ipfs::MAX_BLOCK).as_ref(), Some(block));
+                assert_eq!(cid(block, Codec::Raw), part.cid);
+                assert_eq!(seed(&part.cid, block.len() - 1), None);
+            }
+            assert_eq!(seed(&model_cid(model), 256), Some(manifest(model)));
         }
-        let exit = "bafyreihkv6igf7gicjma6duva3h7ycv3cwecmy7w726xpn7ih5mxcstere";
-        assert_eq!(model_cid(&models::exit()), exit);
+        assert_eq!(seed(&cid(b"other", Codec::Raw), ipfs::MAX_BLOCK), None);
+        // So a rule of such a model takes two blocks from the network, and one of another model takes all of them.
+        let world = Fake::new();
+        for (rule, fetched) in [(Rule::plain(TERM), 2), (Rule::plain(EXIT), 2), (own(), 5)] {
+            let key = publish(&world, &rule);
+            world.called("get");
+            assert_eq!(read(&get(&world), &key).unwrap(), rule);
+            assert_eq!(world.called("get"), fetched);
+        }
     }
 
     #[test]
@@ -166,12 +195,20 @@ mod tests {
     }
 
     #[test]
-    fn model_is_bound_to_the_expression() {
-        for (term, wrong) in [(TERM, models::exit()), (EXIT, models::bytecode())] {
+    fn the_link_chooses_the_model() {
+        // The same table with another link is another rule. No name in the table says which model it has. Lean
+        // refuses the last one later, because Bytecode has no Exit.NoOutsiderWrites.
+        for (term, linked) in
+            [(TERM, models::bytecode()), (EXIT, models::exit()), (TERM, models::exit()), (EXIT, models::bytecode())]
+        {
             let world = Fake::new();
             let expression = world.block(term, Codec::Raw);
-            let forged = world.block(&root(&model_cid(&wrong), &expression), Codec::Dag);
-            assert!(read(&get(&world), &forged).is_err());
+            let key = world.block(&root(&model_cid(linked), &expression), Codec::Dag);
+            let rule = read(&get(&world), &key).unwrap();
+            assert_eq!((models::select(&rule).unwrap(), &rule[..]), (linked, term));
+            assert_eq!(crate::identity::property_id(&rule).unwrap(), key);
+            // build gives a table the first two links.
+            assert_eq!(rule == Rule::plain(term), linked == models::select(&Rule::plain(term)).unwrap());
         }
         // Links to something that is no list of definitions.
         let world = Fake::new();
@@ -185,17 +222,24 @@ mod tests {
 
     #[test]
     fn corrupt_definitions() {
-        let model = models::bytecode();
-        let part = &model.parts[0].cid;
+        let model = own();
+        let model = model.own().unwrap();
         for bad in [models::deflate(b"z", 9), models::deflate(&vec![b'x'; 1_300_000], 9), b"no zlib".to_vec()] {
             let world = Fake::new();
-            let key = publish(&world, &Rule::plain(TERM));
+            let key = publish(&world, &own());
             assert!(definitions(&get(&world), &key).is_ok());
-            world.blocks.borrow_mut().insert(part.clone(), bad);
+            world.blocks.borrow_mut().insert(model.parts[0].cid.clone(), bad);
+            assert!(read(&get(&world), &key).is_err());
             assert!(definitions(&get(&world), &key).is_err());
-            world.blocks.borrow_mut().insert(model_cid(&model), b"wrong".to_vec());
-            assert_eq!(definitions(&get(&world), &key).unwrap_err().text, "Incorrect definitions manifest");
+            world.blocks.borrow_mut().insert(model_cid(model), b"wrong".to_vec());
+            assert_eq!(definitions(&get(&world), &key).unwrap_err().text, "Unknown kind of Lean definitions");
         }
+        // The blocks of an installed model come with the program. A wrong copy elsewhere changes nothing.
+        let world = Fake::new();
+        let key = publish(&world, &Rule::plain(TERM));
+        world.blocks.borrow_mut().insert(models::bytecode().parts[0].cid.clone(), b"no zlib".to_vec());
+        world.blocks.borrow_mut().insert(model_cid(models::bytecode()), b"wrong".to_vec());
+        assert_eq!(definitions(&get(&world), &key).unwrap().len(), 371317);
     }
 
     #[test]
