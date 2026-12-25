@@ -184,6 +184,33 @@ Such a model leaves out what the modules `Init` and `Std` of the named Lean decl
 
 Loading a large model takes longer. A check of a rule on a model of this kind can use 120 seconds of processor time and 4096 MB, and the kernel has four times its usual budget for the model alone. The rule and the proof then have the usual budget. `ethotype build` writes the first encoding only.
 
+### Libraries of theorems
+
+A proof about a real contract in a model of the whole EVM needs many theorems that no rule mentions. A proof table is too small for them, and the model is not their place: the model says what a rule means, so every line of it wants a reader. A library holds them. It is more text of the same kind, with theorems and the definitions that only proofs use, and a proof names it by its CID.
+
+```
+{"base": link, "parts": [link, link, …], "encoding": "pcc-ndjson-zlib-v1"}
+```
+
+In bytes that is `a3`, `64 "base"`, a link of 41 bytes, `65 "parts"`, `81` to `90` for one to sixteen links, `68 "encoding"` and `72 "pcc-ndjson-zlib-v1"`: 82 bytes and 41 for each part. Only this spelling is a library. `base` links what the library rests on, which is the index of a model in several parts or of another library. So a library belongs to one model. A proof can need up to four libraries, one on the other, and the lowest one rests on the model of the rule. The parts are cut, compressed and limited like those of such a model: sixteen blocks of at most 1 MiB, which unpack to at most 96 MiB.
+
+A proof with a library begins with `proof-v3`. Its first line has the CID of the uppermost library after the size and the SHA-256 of the contract, and everything else is as in a `proof-v2`: `PASS` or `FAIL` for a claim without inputs, `EVAL` and the row of the evaluator for one with inputs, and the same rows.
+
+```
+proof-v3 PASS 117 21f1…c9bc bafyrei…
+proof-v3 EVAL 117 21f1…c9bc bafyrei… 7
+```
+
+The wallet fetches the libraries like the blocks of a model, from the gateways, its block folder or Kubo. A [saved copy](saving.md) of a rule does not hold them. The wallet compares every block with its CID and every index with the one spelling, and it follows `base` down to the model. If that is not the model of the rule, the answer is UNKNOWN. Then Lean works in this order:
+
+1. It loads the model, reads the rule and checks that the rule uses only what the model and `Init` and `Std` declare. The kernel checks the statement about this contract. Now the question is fixed, and nothing of a library has been read.
+2. It loads each library from the lowest one upwards. The kernel checks every declaration. A library may use everything below it, and it declares only names that are new. So it cannot change a definition of the model, of Lean or of another library, and it cannot define a name of the rule. It cannot add an axiom, a constant without a visible definition or anything that Lean calls unsafe, and none of its names begins with `_pcc`.
+3. The kernel checks the proof, which may name what the libraries declare. The checker then reads everything that the proof uses, down through the theorems of the libraries, and allows the same three axioms as always. Lean has the axiom `sorryAx` for unfinished proofs, and a library can name it. A proof that rests on such a theorem gets UNKNOWN. A library with such a theorem is still good for the proofs that do not use it.
+
+A check with libraries can use 150 seconds of processor time and 8192 MB. Like every check, it ends after 240 seconds. The kernel has 120,000,000 steps for each library. The model, the rule and the proof have the budgets that they have without a library. These limits are about three times what the proof of a real wallet contract needed when they were chosen: one library of 92.8 MB in 15 parts, 38,621,304 steps of the kernel, 48 seconds and 2.7 GB.
+
+A `proof-v2` names no library and is checked without one, as before. A rule on Bytecode, on ExitModel or on a model in one or two blocks has no proofs with libraries. A proof with a library answers a rule about one contract, with or without scalar inputs. It cannot be a [linked proof](#discover-a-proof-graph) or a premise of one yet. Versions of Ethotype before this format answer UNKNOWN for a `proof-v3`.
+
 [Rebuild and check the exported definitions](../tools/exit-model/README.md) with the pinned QED reader. QED checks the reconstructed declaration hashes and axiom sets at build time. The CID identifies an exact encoding, so changing serialization or compression can change it. Wallets compare the property to the reviewed model locally and can check a runtime without downloading the exported definitions, Rust or QED.
 
 The compact `proof-v2` format requires rebuilding and reannouncing earlier proofs. This proof format change preserves property CIDs. The two rules in [wallet-rules](../examples/wallet-rules/) keep their existing CIDs. Bytecode-only predicates previously linked to ExitModel now have new CIDs. Rebuild and republish those properties, proof announcements and affected catalogs. Review the new CIDs before updating wallet pins.

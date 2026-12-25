@@ -22,6 +22,18 @@ pub fn header(code: &[u8], kind: &str) -> String {
     format!("proof-v2 {kind} {} {}", code.len(), hex(&sha256(code)))
 }
 
+/// The library that a proof names. A proof-v3 has its CID after the contract in the first line: `proof-v3 SIGN
+/// size sha256 LIBRARY`. A proof-v2 names none and cannot use what a library declares.
+pub fn library(raw: &[u8]) -> Result<Option<String>> {
+    if !raw.starts_with(b"proof-v3 ") {
+        return Ok(None);
+    }
+    let end = raw.iter().take(151).position(|&c| c == b'\n').unwrap_or(raw.len().min(151));
+    let named = raw[..end].split(|&c| c == b' ').nth(4).and_then(|key| std::str::from_utf8(key).ok());
+    let named = named.filter(|key| valid(key, Codec::Dag));
+    Ok(Some(named.ok_or_else(|| invalid!("A proof-v3 names a library by its CID after the contract"))?.to_string()))
+}
+
 /// Resolve the premise's relative paths within the parent's declared subjects.
 pub fn bind(paths: &[String], index: usize, term: &Rule) -> Result<Vec<usize>> {
     let (child, scalars) = inputs::split(&inputs::names(term)?);

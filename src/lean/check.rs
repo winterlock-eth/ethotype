@@ -5,12 +5,15 @@ use crate::{
     content::{hex, sha256},
     error::Result,
     invalid,
-    models::{self, Encoding, Export, Rule},
+    models::{self, Encoding, Export, Layer, Rule, Shelf},
     need,
     sys::{self, Limits, TempDir},
     toolchain,
 };
-use std::{ffi::OsString, path::Path};
+use std::{
+    ffi::OsString,
+    path::{Path, PathBuf},
+};
 
 /// macOS cannot limit address space. Lean's own -M limit applies everywhere.
 const LIMITS: Limits = Limits { cpu_seconds: Some(35), memory: Some(6 << 30) };
@@ -18,13 +21,24 @@ const MEMORY_MB: u64 = 3072;
 /// For a rule on a model in several parts. The address space is twice Lean's own limit, as above.
 const LARGE: Limits =
     Limits { cpu_seconds: Some(models::LARGE_CPU_SECONDS), memory: Some(models::LARGE_MEMORY_MB << 21) };
+/// For a proof that names a library, which is loaded on such a model.
+const SHELVED: Limits =
+    Limits { cpu_seconds: Some(models::LIBRARY_CPU_SECONDS), memory: Some(models::LIBRARY_MEMORY_MB << 21) };
 
 #[derive(Debug, Clone, Copy)]
 pub enum Question<'a> {
     /// Print the rule, or a definition of its model.
     Inspect { rule: &'a Rule, name: Option<&'a str> },
-    /// verify, validate or prepare an uncompressed proof.
-    Proof { action: &'a str, rule: &'a Rule, code: &'a [u8], proof: &'a [u8], values: &'a [String] },
+    /// verify, validate or prepare an uncompressed proof. libraries are those that a proof-v3 names, from the
+    /// model of the rule upwards, as `identity::chain` returns them.
+    Proof {
+        action: &'a str,
+        rule: &'a Rule,
+        code: &'a [u8],
+        proof: &'a [u8],
+        values: &'a [String],
+        libraries: &'a [Layer],
+    },
     /// link-check or link-validate a private folder, assembled from verified IPFS blocks and local observations.
     Link { action: &'a str, folder: &'a Path },
 }
@@ -64,6 +78,17 @@ pub fn ask(question: Question, definitions: Option<Export>, log: &mut Log, limit
     };
     // A model in several parts rests on Init and Std alone. Lean loads those for the kernel by itself.
     let large = matches!(own, Some((_, Encoding::V1)));
+    // The libraries of a proof follow such a model, each as a text of its own.
+    let libraries = match question {
+        Question::Proof { libraries, .. } => libraries,
+        _ => &[],
+    };
+    need!(libraries.is_empty() || large, "A library needs a rule on a model in several parts");
+    need!(libraries.len() <= models::MAX_LIBRARIES, "A proof names at most {} libraries", models::MAX_LIBRARIES);
+    let mut shelves = vec![];
+    for (at, layer) in libraries.iter().enumerate() {
+        shelves.push(PathBuf::from(file(&format!("library-{at}.ndjson"), &layer.library.text()?)?));
+    }
     modules::stage(work.path(), log, limit)?;
     // Importing takes longest, so Lean imports the model once, for the compiled verifier
     // and for the kernel. The model must come first. -t0 is the default of importModules.
@@ -71,10 +96,17 @@ pub fn ask(question: Question, definitions: Option<Export>, log: &mut Log, limit
     let mut command = toolchain::command("lean")?;
     super::imports(&mut command, work.path())?;
     command.current_dir(work.path());
-    let (memory, limits) = if large { (models::LARGE_MEMORY_MB, LARGE) } else { (MEMORY_MB, LIMITS) };
+    let (memory, limits) = match (libraries.is_empty(), large) {
+        (false, _) => (models::LIBRARY_MEMORY_MB, SHELVED),
+        (true, true) => (models::LARGE_MEMORY_MB, LARGE),
+        (true, false) => (MEMORY_MB, LIMITS),
+    };
     command.args(["-t0", "-M", &memory.to_string(), "-j1", "-s", "65536", "--run"]).arg(program);
     if let Some((path, encoding)) = &own {
         command.args(Export { path, encoding: *encoding }.args());
+    }
+    for (layer, path) in libraries.iter().zip(&shelves) {
+        command.args(Shelf { cid: &layer.cid, path }.args());
     }
     let (status, output) = log.run(command.arg(module).arg(action).args(args), limit, limits, true)?;
     need!(status.success(), "Lean did not accept this. It ended with {status}");

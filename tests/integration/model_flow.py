@@ -7,10 +7,28 @@ import zlib
 
 from chain import rpc
 from flow import PUBLISHER, cli, expect_proof, fetch, received, runtime_digest, scenario
-from formats import ROOT, cid, large_blocks, large_model_block, property_block, property_cid
+from formats import DAG, ROOT, cid, large_blocks, large_model_block, library_block, property_block, property_cid
 from local import put
 
 EXAMPLE = ROOT / "examples/own-model"
+# What a proof about any contract can use: the rule follows from two things that Lean computes.
+LEMMAS = """import Opcodes
+namespace Lemmas
+
+def clean (i : Opcodes.Instruction) : Bool := i.opcode != 0xf4 && i.opcode != 0xf2
+
+theorem own (code : Demo.Code) (first : code.read 0 1 ≠ 0xef) (rest : (Opcodes.instructions code).all clean = true) :
+    code.read 0 1 ≠ 0xef ∧ ∀ i ∈ Opcodes.instructions code, i.opcode ≠ 0xf4 ∧ i.opcode ≠ 0xf2 := by
+  refine ⟨first, fun i found => ?_⟩
+  have := List.all_eq_true.mp rest i found
+  simpa [clean] using this
+
+end Lemmas
+"""
+NAMED = """import Target
+import Lemmas
+theorem certificate : Target.property Target.runtime := Lemmas.own _ (by decide +kernel) (by decide +kernel)
+"""
 
 
 def runs_foreign_code(code):
@@ -116,6 +134,27 @@ def in_parts(lab, runtime):
     shown = lab.wallet("show", prop)
     assert "Opcodes." in shown and prop in shown, shown
     print(f"In {len(blocks)} part: {result}")
+
+    # A proof can name a library of theorems. The developer pins its blocks beside the proof, and the wallet
+    # fetches them because the proof names them.
+    (folder / "Lemmas.lean").write_text(LEMMAS)
+    (folder / "Named.lean").write_text(NAMED)
+    cli(author, PUBLISHER, *model, "--define-library", "Lemmas.lean", "lemmas.ndjson", "Lemmas.own", quiet=True)
+    cli(author, PUBLISHER, *model, "--library", "Lemmas.lean", "lemmas.ndjson", "rule.expr", runtime, "Named.lean",
+        "named.pcc", quiet=True)
+    parts = large_blocks((folder / "lemmas.ndjson").read_bytes())
+    library = library_block(cid(listed, DAG), parts)
+    named = (folder / "named.pcc").read_bytes()
+    assert named.split(b"\n")[0].split(b" ")[4].decode() == cid(library, DAG) and b"\nc Lemmas.own\n" in named
+    for block in parts:
+        put(lab.developer, block)
+    put(lab.developer, library, "dag-cbor")
+    key = put(lab.developer, zlib.compress(named, 9))
+    before = received(lab.client)
+    result = lab.wallet("check", prop, "--runtime", runtime, "--proof", key)
+    expect_proof(result, "PASS", None, key, runtime_digest(runtime))
+    assert received(lab.client) >= before + len(library) + sum(map(len, parts))
+    print(f"With a library in {len(parts)} part: {result}")
 
 
 if __name__ == "__main__":

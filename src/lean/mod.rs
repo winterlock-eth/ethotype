@@ -188,7 +188,7 @@ pub fn prove(rule: &Rule, code: &[u8], source: &Path, components: &[(usize, Rule
     };
     let own = match (&model, &definitions) {
         (Some(source), Some((path, encoding))) => {
-            Some(export::Own { source, definitions: models::Export { path, encoding: *encoding } })
+            Some(export::Own { source, definitions: models::Export { path, encoding: *encoding }, libraries: &[] })
         }
         (None, Some(_)) => {
             return Err(invalid!(

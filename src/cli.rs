@@ -232,8 +232,17 @@ impl<'a> Question<'a> {
     ) -> Result<Option<&'a str>> {
         if let ([code], None) = (codes, self.given.proof) {
             for (path, proof) in self.world.saved(self.given.reference.unwrap_or(self.prop), code) {
-                self.world.progress(&format!("Checking {} with Lean…", display::filename(&path)));
-                if !visit(vec![Claim { positions: vec![0], rule: self.rule.clone(), proof }])? {
+                let name = display::filename(&path);
+                // A proof here can name a library, which is fetched like the blocks of a model.
+                let claim = match resolver::claim(self.world, &self.rule, proof) {
+                    Ok(claim) => claim,
+                    Err(err) => {
+                        self.world.progress(&format!("Leaving out {name}. {err}"));
+                        continue;
+                    }
+                };
+                self.world.progress(&format!("Checking {name} with Lean…"));
+                if !visit(vec![claim])? {
                     return Ok(None);
                 }
             }
@@ -943,7 +952,7 @@ mod tests {
             } else {
                 assert_eq!(result["proof"], cid(b"example", Codec::Raw));
             }
-            let claim = Claim { positions: vec![0], rule: term(), proof: b"example".into() };
+            let claim = Claim::new(vec![0], term(), b"example".into());
             assert_eq!(world.verified.take(), [(key(&term()), vec![vec![0]], vec![vec![]], vec![claim])]);
         }
         assert!(world.calls.take().is_empty());
@@ -1035,6 +1044,16 @@ mod tests {
         let (status, out, _) = run(&world, &["check", "rule", &code]);
         assert_eq!(status, 2);
         assert!(out.contains("Lean refused"), "{out}");
+        // A proof that names a library is left out if the library is nowhere, with the reason. The next one is tried.
+        let first = b"proof-v3 PASS 1 - bafyreidatr7kwzwkvuopryeylioar2ww45g3tsb3f2optln2caix7fuuiu\n";
+        world.saved = vec![("a.rule.pcc".into(), deflate(first, 9)), ("b.rule.pcc".into(), b"saved".into())];
+        world.verdicts.borrow_mut().push_back(Pass);
+        world.verified.take();
+        let (status, out, err) = run(&world, &["check", "rule", &code]);
+        assert_eq!(status, 0);
+        assert!(out.contains(&format!("proof={}", cid(b"saved", Codec::Raw))), "{out}");
+        assert!(err.contains("Leaving out a.rule.pcc. This proof names a library. Only a rule on a model in"), "{err}");
+        assert_eq!(world.verified.take().len(), 1);
         (world.saved, world.proofs) = (vec![], BTreeMap::new());
         let (status, out, _) = run(&world, &["check", "rule", &code]);
         let hint = format!("To prove it yourself, run ethotype prove rule {}", display::shell(&code));

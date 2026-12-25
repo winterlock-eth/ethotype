@@ -116,6 +116,14 @@ def large_model_block(blocks, lean=LEAN):
     return dag_cbor({"lean": lean, "parts": [Link(cid(block)) for block in blocks], "encoding": "pcc-ndjson-zlib-v1"})
 
 
+def library_block(base, blocks, encoding="pcc-ndjson-zlib-v1"):
+    """The list of links of a library: what it rests on, a model in several parts or another library, and its parts.
+
+    A library is cut and compressed like such a model, see large_blocks. A proof-v3 names the CID of this block.
+    """
+    return dag_cbor({"base": Link(base), "parts": [Link(cid(block)) for block in blocks], "encoding": encoding})
+
+
 def property_block(table, model=None):
     """model is the block that lists the definitions of a rule with a model of its own."""
     model = cid(model, DAG) if model else model_cid(model_of(table))

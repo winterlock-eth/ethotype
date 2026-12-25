@@ -4,13 +4,20 @@ import Lean.Data.Json
 
 /- Offline producer. Write what a model file defines, and what that needs, as data for a model in several
    parts (pcc-ndjson-zlib-v1): the rows of lean4export 3.1 that PCC.Model.load reads. Everything that the
-   base declares is left out, because the checker has the same base. See PCC.Model.base. -/
+   base declares is left out, because the checker has the same base. See PCC.Model.base.
+
+   A library is written the same way, from the declarations that are named and with the proofs of its theorems.
+   It also leaves out what the model and the libraries below it declare. -/
 open Lean PCC.Producer
 namespace PCC.Export
 
 structure Context where
   env : Environment
   base : Environment
+  /-- The base, with the model and the libraries that a library rests on. -/
+  below : Kernel.Environment
+  /-- What is written, for messages: a model or a library. -/
+  kind : String
   out : IO.FS.Handle
   /-- The recursors of each inductive type. Lean derives them, and the rows of a type list them. -/
   recursors : NameMap NameSet
@@ -101,7 +108,10 @@ partial def constant (c : Name) : Export Unit := do
     unless origin ctx.base c == origin ctx.env c do
       throw <| IO.userError s!"{c} already exists in Lean. Rename your definition"
     return
-  if info.isUnsafe || info.isPartial then throw <| IO.userError s!"{c} is unsafe or partial. A model cannot use it"
+  -- The checker has this one from the model or from a library below, and it is the same there. See Source.stack.
+  if (ctx.below.find? c).isSome then return
+  if info.isUnsafe || info.isPartial then
+    throw <| IO.userError s!"{c} is unsafe or partial. A {ctx.kind} cannot use it"
   match info with
   | .ctorInfo v => constant v.induct
   | .recInfo v => v.all.forM constant
@@ -125,13 +135,13 @@ partial def constant (c : Name) : Export Unit := do
     emit <| Json.mkObj [("thm", Json.mkObj [("name", ← name c), ("levelParams", ← levelParams v.levelParams),
       ("type", ← expr type), ("value", ← expr value), ("all", ← names v.all)])]
   -- The checker refuses these, so say it here already.
-  | .axiomInfo _ => throw <| IO.userError s!"{c} is an axiom. A model cannot add one"
-  | .opaqueInfo _ => throw <| IO.userError s!"{c} is opaque. A model cannot add such a constant"
-  | .quotInfo _ => throw <| IO.userError s!"{c} is not in Lean. A model cannot add it"
+  | .axiomInfo _ => throw <| IO.userError s!"{c} is an axiom. A {ctx.kind} cannot add one"
+  | .opaqueInfo _ => throw <| IO.userError s!"{c} is opaque. A {ctx.kind} cannot add such a constant"
+  | .quotInfo _ => throw <| IO.userError s!"{c} is not in Lean. A {ctx.kind} cannot add it"
 
 /-- The types that are defined together, their constructors and their recursors, as one row. -/
 partial def family (first : InductiveVal) : Export Unit := do
-  let { env, recursors, .. } ← read
+  let { env, recursors, kind, .. } ← read
   let find := fun (n : Name) => match env.find? n with
     | some info => pure info
     | none => throw <| IO.userError s!"missing {n}"
@@ -147,7 +157,7 @@ partial def family (first : InductiveVal) : Export Unit := do
     return v
   for n in first.all ++ ctors.map (·.name) ++ recs.map (·.name) do
     let some info := env.find? n | continue
-    if info.isUnsafe then throw <| IO.userError s!"{n} is unsafe. A model cannot use it"
+    if info.isUnsafe then throw <| IO.userError s!"{n} is unsafe. A {kind} cannot use it"
     modify fun s => { s with done := s.done.insert n }
   let bare := PCC.Model.bare
   for type in types.map (·.type) ++ ctors.map (·.type) ++ recs.map (·.type) do needs (bare type)
@@ -173,12 +183,21 @@ end
 end PCC.Export
 
 open PCC.Export in
+/-- `Model path` writes the definitions of a model file. After the model and the libraries that it rests on, as
+    the checker gets them, `library Module path Root…` writes a library: what the named declarations of the
+    module need, with the proofs of theorems. -/
 def main (args : List String) : IO Unit := do
-  let [model, path] := args | throw <| IO.userError "expected a model and an output path"
   initSearchPath (← findSysroot)
-  let env ← importModules #[{module := model.toName}] {}
+  let (rests, args) ← PCC.Model.Source.take args
+  let (module, path, roots) ← match rests, args with
+    | none, [model, path] => pure (model, path, [])
+    | some _, "library" :: module :: path :: root :: roots => pure (module, path, (root :: roots).map (·.toName))
+    | _, _ => throw <| IO.userError "expected a model and an output path, or a library, an output path and names"
+  let env ← importModules #[{module := module.toName}] {}
   let base ← PCC.Model.base
-  let own ← defined env model.toName
+  let (below, kind, start) ← match rests with
+    | some source => pure (← source.stack env.toKernelEnv, "library", roots)
+    | none => pure (base.toKernelEnv, "model", (← defined env module.toName).map (·.name))
   let recursors := env.constants.fold (init := ({} : NameMap NameSet)) fun found n info => match info with
     | .recInfo v => v.all.foldl (fun found type => found.insert type ((found.find? type).getD {} |>.insert n)) found
     | _ => found
@@ -187,6 +206,8 @@ def main (args : List String) : IO Unit := do
       ("exporter", Json.mkObj [("name", "ethotype"), ("version", "1")]),
       ("format", Json.mkObj [("version", "3.1.0")]),
       ("lean", Json.mkObj [("githash", Lean.githash), ("version", Lean.versionString)])])]
-    let (_, state) ← ((own.forM fun info => constant info.name).run { env, base, out, recursors }).run {}
+    let (_, state) ← ((start.forM constant).run { env, base, below, kind, out, recursors }).run {}
     -- A file whose definitions are all Lean's own would give a model without a single row.
-    if state.done.isEmpty then throw <| IO.userError s!"{model}.lean defines nothing that Lean does not have"
+    if state.done.isEmpty then
+      throw <| IO.userError <| if rests.isSome then "These names need nothing that the layers below do not declare"
+        else s!"{module}.lean defines nothing that Lean does not have"

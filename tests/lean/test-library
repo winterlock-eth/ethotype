@@ -1,0 +1,708 @@
+#!/usr/bin/env -S python3 -IB
+"""A proof can name a library: theorems and what they need, as more text on a model in several parts.
+
+A proof-v3 has the CID of its library after the contract, and a library can rest on up to three others. Check
+such proofs the way a wallet does, from a saved copy of the rule and the blocks of the libraries, for both
+verdicts and with inputs. Then try what must never be a PASS: a library that uses another axiom, that gives a
+name of the rule, the model, Lean or the checker a meaning, that belongs to another model or is listed in
+another way, a proof-v2 that names a library, and a library that costs the kernel too much. Every refusal is
+UNKNOWN with status 2.
+"""
+from base64 import b64encode
+from concurrent.futures import ThreadPoolExecutor
+from hashlib import sha256
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import zlib
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "tests/integration"))
+from formats import (DAG, Link, cid, dag_cbor, large_blocks, large_model_block, library_block,  # noqa: E402
+                     model_block, model_blocks, property_block, save_copy, unpack)
+
+ETHOTYPE = os.path.abspath(os.environ.get("ETHOTYPE") or ROOT / "target/release/ethotype")
+# What the program allows: libraries for one proof, and steps of the kernel for one library.
+MAX_LIBRARIES, LIBRARY_KERNEL = 4, 120_000_000
+SOURCES = {
+    "Plain": """namespace Plain
+def Sized (code : ByteArray) (n : Nat) : Prop := code.size = n
+def Owned (code : ByteArray) (owner expected : Nat) : Prop := code.size = 3 ∧ owner = expected
+end Plain
+""",
+    # The same definitions under another name, so another model.
+    "Other": "namespace Other\ndef Sized (code : ByteArray) (n : Nat) : Prop := code.size = n\nend Other\n",
+    "Three": "import Plain\ndef Three (code : ByteArray) : Prop := Plain.Sized code 3\n",
+    "Owned": "import Plain\ndef Owned (code : ByteArray) (owner expected : Nat) : Prop :=\n"
+             "  Plain.Owned code owner expected\n",
+    # A rule that takes the code of another contract has a linked proof.
+    "Pair": "import Bytecode\ndef Pair (code other : Demo.Code) : Prop := code.size = other.size\n",
+    # The lowest library: theorems about the model, and a definition that only proofs use.
+    "Lemmas": """import Plain
+namespace Lib
+theorem sized (code : ByteArray) (n : Nat) (h : code.size = n) : Plain.Sized code n := h
+theorem other (code : ByteArray) (n m : Nat) (h : code.size = m) (ne : m ≠ n) : ¬ Plain.Sized code n :=
+  fun same => ne (h.symm.trans same)
+def same (a b : Nat) : Bool := a == b
+theorem owned (code : ByteArray) (h : code.size = 3) (owner expected : Nat) :
+    Plain.Owned code owner expected ↔ same owner expected = true := by
+  unfold Plain.Owned same
+  simp [h]
+end Lib
+""",
+    # A library on that one.
+    "Top": """import Lemmas
+namespace Top
+theorem three (code : ByteArray) (h : code.size = 3) : Plain.Sized code 3 := Lib.sized code 3 h
+end Top
+""",
+    # The same names as in Lemmas, with proofs that are none. Lean itself has the axiom sorryAx for them.
+    "Sorry": """import Plain
+namespace Lib
+theorem sized (code : ByteArray) (n : Nat) (h : code.size = n) : Plain.Sized code n := sorryAx _ false
+theorem cheat (code : ByteArray) : Plain.Sized code 3 := sorryAx _ false
+theorem good (code : ByteArray) (h : code.size = 3) : Plain.Sized code 3 := h
+def Small (_ : ByteArray) : Prop := True
+theorem small (code : ByteArray) : Small code := trivial
+end Lib
+""",
+    # A theorem that costs the kernel some four million steps.
+    "Slow": """import Plain
+namespace Slow
+def walk : Nat → Nat → Nat
+  | 0, sum => sum
+  | n + 1, sum => walk n (sum + n %% 7)
+theorem slow : walk 60000 0 = %d := by decide +kernel
+theorem sized (code : ByteArray) (h : code.size = 3) : Plain.Sized code 3 := h
+end Slow
+""" % sum(n % 7 for n in range(60000)),
+    # A library can declare a type. For this one, the kernel derives the names Tree.rec and Tree.rec_1 itself.
+    "Nested": """import Plain
+namespace Lib
+inductive Tree where
+  | node : List Tree → Tree
+def leaf : Tree := .node []
+theorem sized (code : ByteArray) (n : Nat) (h : code.size = n) : Plain.Sized code n := h
+end Lib
+""",
+    # Lean's native_decide declares an axiom for what it has computed.
+    "Native": "import Plain\nnamespace Lib\ntheorem native : 2 + 2 = 4 := by native_decide\nend Lib\n",
+}
+PROOFS = {
+    "Pass": "import Target\nimport Top\ntheorem certificate : Target.property Target.runtime := Top.three _ (by decide)\n",
+    "Single": "import Target\nimport Lemmas\n"
+              "theorem certificate : Target.property Target.runtime := Lib.sized _ 3 (by decide)\n",
+    "Fail": "import Target\nimport Lemmas\ntheorem certificate : ¬ Target.property Target.runtime :=\n"
+            "  Lib.other _ 3 2 (by decide) (by decide)\n",
+    "Owner": "import Target\nimport Lemmas\ndef evaluate (owner expected : Nat) : Bool := Lib.same owner expected\n"
+             "theorem certificate (owner expected : Nat) :\n"
+             "    Target.property Target.runtime owner expected ↔ evaluate owner expected = true :=\n"
+             "  Lib.owned _ (by decide) owner expected\n",
+    "Good": "import Target\nimport Sorry\ntheorem certificate : Target.property Target.runtime := Lib.good _ (by decide)\n",
+    # Without a library: what a proof-v2 says.
+    "Alone": "import Target\ntheorem certificate : Target.property Target.runtime := (by decide : Target.runtime.size = 3)\n",
+}
+CODES = {"three": "60f400", "two": "60f4"}
+
+
+def run(*args, cwd, status=(0,)):
+    # No test asks anyone for a block. What a copy lacks is in no cache, and no gateway answers here.
+    env = dict(os.environ, XDG_CACHE_HOME=str(Path(cwd) / "cache"), ETHOTYPE_GATEWAYS="https://127.0.0.1:1")
+    env.pop("IPFS_PATH", None)
+    done = subprocess.run([ETHOTYPE, *args], cwd=cwd, env=env, capture_output=True, text=True, timeout=600)
+    assert done.returncode in status, (args, done.returncode, done.stdout[-500:], done.stderr[-1500:])
+    return done
+
+
+def together(*jobs):
+    with ThreadPoolExecutor(3) as pool:
+        return [job.result() for job in [pool.submit(*job) for job in jobs]]
+
+
+class Text:
+    """The rows of a model or a library, to write changed ones."""
+
+    def __init__(self, text):
+        self.text, self.lines = text, text.decode().splitlines()
+        self.rows = [json.loads(line) for line in self.lines]
+        self.free = 1 + max(row.get("in", 0) for row in self.rows)
+        self.term = 1 + max(row.get("ie", 0) for row in self.rows)
+        strings = {row["in"]: row["str"] for row in self.rows if "str" in row}
+
+        def name(i):
+            return "" if i == 0 else (name(strings[i]["pre"]) + "." + strings[i]["str"]).lstrip(".") if i in strings else "?"
+
+        self.names = {name(i): i for i in strings}
+        self.found = {name(row[kind]["name"]): i for i, row in enumerate(self.rows) for kind in ("def", "thm") if kind in row}
+
+    def named(self, name):
+        """Rows for the parts of a name that the text does not have yet, and the number of the name."""
+        rows, last, known = [], 0, ""
+        for part in name.split("."):
+            known = f"{known}.{part}".lstrip(".")
+            if known in self.names and not rows:
+                last = self.names[known]
+            else:
+                rows.append({"in": self.free + len(rows), "str": {"pre": last, "str": part}})
+                last = rows[-1]["in"]
+        return rows, last
+
+    def extra(self, *more, lines=None):
+        return ("\n".join([*(self.lines if lines is None else lines), *map(json.dumps, more)]) + "\n").encode()
+
+    def again(self, pairs, lines=None):
+        """The text, or these lines of it, with declarations of it once more: each under a name that is new."""
+        more, free = [], self.free
+        for old, new in pairs:
+            kind = "def" if "def" in self.rows[self.found[old]] else "thm"
+            rows, number = self.named(new)
+            more += [*rows, {kind: {**self.rows[self.found[old]][kind], "name": number, "all": [number]}}]
+            self.free += len(rows)
+        self.free = free
+        return self.extra(*more, lines=lines)
+
+    def bare(self):
+        """Only the names, levels and terms: a text that declares nothing."""
+        return [line for line, row in zip(self.lines, self.rows) if {"in", "il", "ie", "meta"} & set(row)]
+
+    def padded(self, size):
+        """The same text with names that nothing uses, in lines of 1 KiB, up to this size."""
+        def line(i):
+            row = {"in": self.free + i, "str": {"pre": 0, "str": ""}}
+            row["str"]["str"] = "p" * (1023 - len(json.dumps(row)))
+            return json.dumps(row) + "\n"
+
+        return self.text + "".join(map(line, range((size - len(self.text)) // 1024))).encode()
+
+
+class Library:
+    """A library as its blocks: the parts, and the list that links them and what the library rests on."""
+
+    def __init__(self, base, text=None, blocks=None, listed=None):
+        self.base = base
+        self.blocks = large_blocks(text) if blocks is None else blocks
+        self.listed = listed or library_block(base, self.blocks)
+        self.cid = cid(self.listed, DAG)
+
+    def files(self):
+        return {self.cid: self.listed, **{cid(block): block for block in self.blocks}}
+
+
+class World:
+    """The model of the rules, and copies of them as ethotype fetch saves them, with blocks that a wallet finds."""
+
+    def __init__(self, work, text):
+        self.work, self.blocks, self.count = work, large_blocks(text), 0
+        self.listed = large_model_block(self.blocks)
+        self.cid = cid(self.listed, DAG)
+
+    def copy(self, table, *libraries, more=None, blocks=True):
+        """A saved copy of the rule with this table. The cache beside it has the blocks of these libraries."""
+        self.count += 1
+        folder = self.work / f"copy{self.count}"
+        save_copy(folder, "rule", table, self.blocks if blocks else None)
+        store = folder / "cache/ethotype/blocks"
+        for path in (folder / "cache", store.parent, store):
+            path.mkdir(mode=0o700)
+        files = dict(more or {})
+        for library in libraries:
+            files.update(library.files())
+        for name, data in files.items():
+            (store / name).write_bytes(data)
+        return folder
+
+
+def check(folder, code, proof, verdict, *more, reason=""):
+    """The answer of ethotype check for a copy, which must be this verdict with its status."""
+    status = ("PASS", "FAIL", "UNKNOWN").index(verdict)
+    done = run("check", "rule", code, "--proof", proof, *more, cwd=folder, status=(status,))
+    said = done.stdout + done.stderr
+    assert done.stdout.startswith(verdict) and reason in said, (verdict, reason, done.stdout, done.stderr[-800:])
+
+
+def named(work, name, proof, library, code=None, sign=None, version="proof-v3"):
+    """The rows of a proof for another library, contract or claim, as NAME.pcc. Returns the block as a file."""
+    head, *rows = proof.decode().split("\n")
+    _, old, size, digest, *rest = head.split(" ")
+    if code is not None:
+        size, digest = len(code), sha256(code).hexdigest()
+    rest = rest[1:] if head.startswith("proof-v3 ") else rest
+    text = "\n".join([" ".join([version, sign or old, str(size), digest, *([library] if library else []), *rest]), *rows])
+    (work / f"{name}.pcc").write_text(text)
+    path = work / f"{name}.zlib"
+    path.write_bytes(zlib.compress(text.encode(), 9))
+    return path
+
+
+def main(work):
+    for name, text in {**SOURCES, **PROOFS}.items():
+        (work / f"{name}.lean").write_text(text)
+    for name, code in CODES.items():
+        (work / f"{name}.hex").write_text(code)
+    three, two = work / "three.hex", work / "two.hex"
+
+    def tool(*args):
+        """A tool of an author. The last argument can be the status that it must end with."""
+        *words, status = args if isinstance(args[-1], tuple) else (*args, (0,))
+        return run(*words, cwd=work, status=status)
+
+    # What an author writes with the tools: the model, two rules on it, the libraries from their sources and
+    # proofs that name what the libraries declare. All of it here, side by side, also for the parts below.
+    model = ("--large", "Plain.lean", "plain.ndjson")
+    together((tool, "lean-export", "--define-large", "Plain.lean", "plain.ndjson"),
+             (tool, "lean-export", "--define-large", "Other.lean", "other.ndjson"))
+    library = ("lean-export", *model, "--define-library")
+    together((tool, "lean-export", *model, "--author", "Three.lean", "three.expr"),
+             (tool, "lean-export", *model, "--author", "Owned.lean", "owned.expr", "wallet:owner", "wallet:expected"),
+             (tool, *library, "Lemmas.lean", "lemmas.ndjson", "Lib.sized", "Lib.other", "Lib.owned"))
+    lemmas = (*model, "--library", "Lemmas.lean", "lemmas.ndjson")
+    proof = ("three.expr", "three.hex")
+    answers = together(
+        (tool, "lean-export", *lemmas, "--define-library", "Top.lean", "top.ndjson", "Top.three"),
+        (tool, "lean-export", *lemmas, *proof, "Single.lean", "single.pcc"),
+        (tool, "lean-export", *lemmas, "three.expr", "two.hex", "Fail.lean", "fail.pcc"),
+        (tool, "lean-export", *lemmas, "owned.expr", "three.hex", "Owner.lean", "owner.pcc"),
+        (tool, "lean-export", *model, *proof, "Alone.lean", "alone.pcc"),
+        (tool, *library, "Sorry.lean", "sorry.ndjson", "Lib.sized"),
+        (tool, *library, "Sorry.lean", "mixed.ndjson", "Lib.good", "Lib.cheat", "Lib.small"),
+        (tool, *library, "Slow.lean", "slow.ndjson", "Slow.slow", "Slow.sized"),
+        (tool, *library, "Nested.lean", "nested.ndjson", "Lib.sized", "Lib.leaf"),
+        # What the tools refuse: a library that would declare nothing, and one with an axiom of its own.
+        (tool, "lean-export", *lemmas, "--define-library", "Top.lean", "none.ndjson", "Lib.sized", (2,)),
+        (tool, *library, "Native.lean", "native.ndjson", "Lib.native", (2,)))
+    assert [done.stdout for done in answers[1:5]] == ["PASS\n", "FAIL\n", "CHECKED\n", "PASS\n"], answers
+    assert "These names need nothing that the layers below do not declare" in answers[-2].stderr, answers[-2].stderr
+    assert "is an axiom. A library cannot add one" in answers[-1].stderr, answers[-1].stderr
+    answers = together(
+        (tool, "lean-export", *lemmas, "--library", "Top.lean", "top.ndjson", *proof, "Pass.lean", "pass.pcc"),
+        (tool, "lean-export", *model, "--library", "Sorry.lean", "mixed.ndjson", *proof, "Good.lean", "good.pcc"))
+    assert [done.stdout for done in answers] == ["PASS\n"] * 2, answers
+    table, owned = (work / "three.expr").read_bytes(), (work / "owned.expr").read_bytes()
+    assert table.startswith(b"predicate-v2\n") and owned.startswith(b"predicate-v2 wallet:owner wallet:expected\n")
+    world = World(work, (work / "plain.ndjson").read_bytes())
+    text = {name: (work / f"{name}.ndjson").read_bytes()
+            for name in ("plain", "other", "lemmas", "top", "sorry", "mixed", "slow", "nested")}
+    low = Library(world.cid, text["lemmas"])
+    top = Library(low.cid, text["top"])
+    # A library has the theorems with their proofs and what only those use. It leaves out what is below it.
+    rows = Text(text["lemmas"])
+    assert set(rows.found) == {"Lib.sized", "Lib.other", "Lib.owned", "Lib.same"} and "Plain.Sized" in rows.names
+    assert set(Text(text["top"]).found) == {"Top.three"}
+
+    # The program cuts and lists a library like the second implementation in formats.py.
+    key = tool("lean-export", "--cut-library", "lemmas.ndjson", world.cid, "parts").stdout.strip()
+    assert low.listed == dag_cbor({"base": Link(world.cid), "parts": [Link(cid(low.blocks[0]))],
+                                   "encoding": "pcc-ndjson-zlib-v1"})
+    assert len(low.listed) == 82 + 41 and key == low.cid == cid(low.listed, DAG), key
+    assert (work / "parts/library.cbor").read_bytes() == low.listed
+    assert [(work / "parts/part-00.zlib").read_bytes()] == low.blocks and len(list((work / "parts").iterdir())) == 2
+
+    # The first line of a proof has the uppermost library after the contract.
+    proofs = {name: (work / f"{name}.pcc").read_bytes()
+              for name in ("pass", "single", "fail", "owner", "alone", "good")}
+    start = f"proof-v3 PASS 3 {sha256(bytes.fromhex(CODES['three'])).hexdigest()} "
+    assert proofs["pass"].startswith(f"{start}{top.cid}\n".encode())
+    assert proofs["single"].startswith(f"{start}{low.cid}\n".encode())
+    first = proofs["owner"].split(b"\n")[0].split(b" ")
+    assert first[:2] + first[4:5] == [b"proof-v3", b"EVAL", low.cid.encode()] and len(first) == 6, first
+    assert b"\nc Top.three\n" in proofs["pass"] and b"\nc Lib.sized\n" in proofs["single"]
+    assert b"\nc Lib.same\n" in proofs["owner"] and proofs["alone"].startswith(b"proof-v2 PASS 3 ")
+    files = {}
+    for name, proof in proofs.items():
+        files[name] = work / f"{name}.zlib"
+        files[name].write_bytes(zlib.compress(proof, 9))
+
+    # A wallet has a copy of the rule and finds the blocks of the libraries like those of a model. Here they
+    # are in its cache. Both verdicts, with and without inputs, and with one library on another.
+    values = ("--input", "owner=12", "--input", "expected=12")
+    one, two_layers = world.copy(table, low), world.copy(table, low, top)
+    inputs = world.copy(owned, low)
+    together(
+        (check, two_layers, three, files["pass"], "PASS"),
+        (check, one, three, files["single"], "PASS"),
+        (check, one, two, files["fail"], "FAIL"),
+        (check, inputs, three, files["owner"], "PASS", *values),
+        (check, inputs, three, files["owner"], "FAIL", *values[:3], "expected=13"),
+        # A proof says nothing about other bytes, and nothing without its library.
+        (check, one, two, files["single"], "UNKNOWN"),
+        (check, one, three, files["fail"], "UNKNOWN"),
+        (check, one, three, files["pass"], "UNKNOWN"),
+        (check, world.copy(table), three, files["single"], "UNKNOWN"),
+        # A proof-v2 is checked as before, whatever is in the cache.
+        (check, one, three, files["alone"], "PASS"))
+    assert "Plain.Sized code 3" in run("show", "rule", cwd=one).stdout
+    state = dict(work=work, world=world, table=table, text=text, low=low, top=top, proofs=proofs, files=files)
+    counts = [part(**state) for part in (axioms, meaning, lists, chains, budget)]
+    print(f"Proofs with one, two and four libraries checked, and {sum(counts)} proofs, libraries and lists refused")
+
+
+def refuse(work, world, name, reason, library=None, lean=None, code="three", table=None, wallet="", large="plain"):
+    """A proof that nobody may accept: NAME.pcc, and NAME.zlib as a wallet gets it.
+
+    With lean, the Lean checker gets these texts of libraries and must say the reason. With library, a wallet
+    has these libraries beside its copy of the rule, and its answer must be UNKNOWN.
+    """
+    if lean is not None:
+        texts = [arg for path in lean for arg in ("--library", f"{path}.ndjson")]
+        done = run("lean-check", "--large", f"{large}.ndjson", *texts, "verify", "three.expr", f"{code}.hex",
+                   f"{name}.pcc", cwd=work, status=(2,))
+        assert reason in done.stderr and not done.stdout, (name, reason, done.stdout, done.stderr[-600:])
+    if library is not None:
+        libraries = library if isinstance(library, list) else [library]
+        copy = world.copy(table or (work / "three.expr").read_bytes(), *libraries)
+        check(copy, work / f"{code}.hex", work / f"{name}.zlib", "UNKNOWN", reason=wallet)
+
+
+# A proof of three rows: a theorem of the library about every contract, applied to the bytes.
+CHEAT = b"proof-v3 PASS 0 - -\nc Lib.cheat\nr\na 0 1\n"
+
+
+def axioms(work, world, table, text, proofs, files, **_):
+    """Lean has axioms that prove anything, and a library can name them. No proof may rest on one."""
+    sorry, mixed = Library(world.cid, text["sorry"]), Library(world.cid, text["mixed"])
+    three, two = (bytes.fromhex(CODES[name]) for name in ("three", "two"))
+    # The proof that was written for the honest library, now for one whose theorem of that name has no proof.
+    named(work, "sorry", proofs["single"], sorry.cid)
+    # The contract of two bytes is not three bytes long, and the library says that every contract is.
+    named(work, "mixed", CHEAT, mixed.cid, two)
+    named(work, "mixed-three", CHEAT, mixed.cid, three)
+    forbidden = "forbidden axiom sorryAx"
+    jobs = [(refuse, work, world, "sorry", forbidden, sorry, ["sorry"]),
+            (refuse, work, world, "mixed", forbidden, mixed, ["mixed"], "two"),
+            (refuse, work, world, "mixed-three", forbidden, mixed, ["mixed"])]
+    # The theorem beside it is fine, and a proof that names only that one is a proof. The verdict depends on what
+    # the proof uses and on nothing else in the library.
+    jobs.append((check, world.copy(table, mixed), work / "three.hex", files["good"], "PASS"))
+    # Other axioms of Lean are for its compiler, and the kernel lets no theorem use them. lcProof proves anything.
+    rows = Text(text["mixed"])
+    axiom, lines, constant, first = rows.names["sorryAx"], list(rows.lines), None, None
+    for i, row in enumerate(rows.rows):
+        if row.get("str") == {"pre": 0, "str": "sorryAx"}:
+            row["str"]["str"] = "lcProof"
+        elif row.get("const", {}).get("name") == axiom:
+            constant, row["const"]["us"] = row["ie"], []
+        elif "app" in row and row["app"]["fn"] == constant:
+            first = row
+        elif "app" in row and first and row["app"]["fn"] == first["ie"]:
+            row["app"] = first["app"]
+        else:
+            continue
+        lines[i] = json.dumps(row)
+    assert constant is not None and first is not None
+    # A library with an axiom of its own, with a constant that nobody can unfold, or with what Lean calls unsafe.
+    false = [{"in": rows.free, "str": {"pre": 0, "str": "False"}}, {"in": rows.free + 1, "str": {"pre": 0, "str": "mine"}},
+             {"ie": rows.term, "const": {"name": rows.free, "us": []}}]
+    mine = {"name": rows.free + 1, "levelParams": [], "type": rows.term}
+    assert any('"safety":"safe"' in line for line in rows.lines)
+    cases = {
+        "compiler": ("the kernel rejected Lib.cheat", rows.extra(lines=lines)),
+        "axiom": ("mine is a new axiom", rows.extra(*false, {"axiom": {**mine, "isUnsafe": False}})),
+        "opaque": ("mine is a new opaque", rows.extra(
+            *false, {"opaque": {**mine, "value": rows.term, "isUnsafe": False, "all": [rows.free + 1]}})),
+        "unsafe": ("unsafe definition", rows.extra(lines=[
+            line.replace('"safety":"safe"', '"safety":"unsafe"') for line in rows.lines])),
+    }
+    for name, (reason, changed) in cases.items():
+        (work / f"{name}.ndjson").write_bytes(changed)
+        library = Library(world.cid, changed)
+        named(work, name, CHEAT, library.cid, two)
+        jobs.append((refuse, work, world, name, reason, library, [name], "two"))
+    together(*jobs)
+    return len(jobs) - 1
+
+
+def meaning(work, world, table, text, low, top, proofs, **_):
+    """The rule means what its model says, whatever library a proof brings."""
+    three = bytes.fromhex(CODES["three"])
+    rows, plain = Text(text["lemmas"]), Text(text["plain"])
+    mixed, jobs = Library(world.cid, text["mixed"]), []
+    # A rule about a name that only a library declares is no rule: it is read before any library, on the model
+    # alone. The library declares Lib.Small and proves it for every contract.
+    small = b"predicate-v2\nc Lib.Small\n"
+    (work / "small.expr").write_bytes(small)
+    named(work, "small", CHEAT.replace(b"Lib.cheat", b"Lib.small"), mixed.cid, three)
+
+    def tool(reason, *args):
+        done = run("lean-check", *args, cwd=work, status=(2,))
+        assert reason in done.stderr and not done.stdout, (args, done.stdout, done.stderr[-600:])
+
+    jobs += [(tool, "The rule uses Lib.Small, but neither its model nor Init and Std", "--large", "plain.ndjson",
+              "--library", "mixed.ndjson", "verify", "small.expr", "three.hex", "small.pcc"),
+             (refuse, work, world, "small", "", mixed, None, "three", small)]
+    # A library declares only names that are new. One of the model, of Lean or of the checker is refused, with
+    # the meaning that it has or with another one.
+    same = rows.rows[rows.found["Lib.same"]]["def"]
+
+    def defined(name, source=rows):
+        more, number = source.named(name)
+        return source.extra(*more, {"def": {**same, "name": number, "all": [number]}})
+
+    cases = {
+        "again": ("Plain.Sized is declared below this library already", text["plain"]),
+        "model": ("Plain.Sized is declared below this library already", defined("Plain.Sized")),
+        "lean": ("Nat.succ_ne_zero is declared below this library already", defined("Nat.succ_ne_zero")),
+        "ours": ("_pcc.predicate is a name of the checker", defined("_pcc.predicate")),
+        "answer": ("_pcc.answer.more is a name of the checker", defined("_pcc.answer.more")),
+        # The checker has Bytecode, and this model does not. Its names keep their meaning too.
+        "code": ("Demo.Code.read differs from the installed Lean", defined("Demo.Code.read")),
+    }
+    for name, (reason, changed) in cases.items():
+        (work / f"{name}.ndjson").write_bytes(changed)
+        library = Library(world.cid, changed)
+        named(work, name, proofs["single"], library.cid)
+        jobs.append((refuse, work, world, name, reason, library, [name]))
+    sized = plain.rows[plain.found["Plain.Sized"]]["def"]
+    # A library with a type of its own is a library. The kernel derives names for such a type, and one of them
+    # could be a name of the model. Then the type is refused, whether the library lists that name or leaves it
+    # to the kernel.
+    nested = Text(text["nested"])
+    kinds = [row["inductive"] for row in nested.rows if "inductive" in row]
+    derived = nested.names["Lib.Tree.rec_1"]
+    assert len(kinds) == 1 and derived in [part["name"] for part in kinds[0]["recs"]], kinds
+    honest = Library(world.cid, text["nested"])
+    named(work, "nested", proofs["single"], honest.cid)
+    jobs.append((check, world.copy(table, honest), work / "three.hex", work / "nested.zlib", "PASS"))
+    more, number = plain.named("Lib.Tree.rec_1")
+    silent = json.loads(json.dumps(kinds[0]))
+    silent["recs"] = [part for part in silent["recs"] if part["name"] != derived]
+    texts = {"taken": plain.extra(*more, {"def": {**sized, "name": number, "all": [number]}}),
+             "silent": nested.extra(lines=[json.dumps({"inductive": silent}) if "inductive" in row else line
+                                           for line, row in zip(nested.lines, nested.rows)])}
+    for name, changed in texts.items():
+        (work / f"{name}.ndjson").write_bytes(changed)
+    taken = World(work, texts["taken"])
+    for name, base, library, reason, large in (
+            ("listed", taken, "nested", "Lib.Tree.rec_1 is declared below this library already", "taken"),
+            ("derived", taken, "silent", "the kernel rejected Lib.Tree", "taken"),
+            # On the model without that name, the kernel declares it, and the library must list what is declared.
+            ("unlisted", world, "silent", "Lib.Tree.rec_1 is used but not declared", "plain")):
+        changed = text["nested"] if library == "nested" else texts["silent"]
+        named(work, name, proofs["single"], Library(base.cid, changed).cid)
+        jobs.append((refuse, work, world, name, reason, None, [library], "three", None, "", large))
+    # No model declares a name of the checker either, in parts or in one block.
+    more, number = plain.named("_pcc.predicate")
+    (work / "pcc.ndjson").write_bytes(plain.extra(*more, {"def": {**sized, "name": number, "all": [number]}}))
+    old = Text(b"".join(map(unpack, model_blocks("Bytecode").values())))
+    more, number = old.named("_pcc.statement")
+    size = old.rows[old.found["Demo.Code.size"]]["def"]
+    (work / "old.ndjson").write_bytes(old.extra(*more, {"def": {**size, "name": number, "all": [number]}}))
+    (work / "true.expr").write_bytes(b"predicate-v1\nc Demo.Code\nc True\nl 0 1\n")
+    jobs += [(tool, "is a name of the checker", *args, "three.hex", "alone.pcc") for args in (
+        ("--large", "pcc.ndjson", "verify", "three.expr"), ("--model", "old.ndjson", "verify", "true.expr"))]
+    # A proof-v2 names no library and gets none, so a name of a library is no name there.
+    named(work, "second", proofs["single"], None, version="proof-v2")
+    named(work, "second-named", proofs["single"], low.cid, version="proof-v2")
+    jobs += [(refuse, work, world, "second", "kernel rejected proof", low, []),
+             (refuse, work, world, "second-named", "invalid proof header", low, []),
+             # The checker is told which library it loads, and the proof must name that one.
+             (refuse, work, world, "second", "A proof-v2 names no library, so none is loaded for it", None, ["lemmas"]),
+             (refuse, work, world, "pass", f"The proof names the library {top.cid}, and {low.cid} was loaded", None, ["lemmas"]),
+             (refuse, work, world, "single", "A proof-v3 names a library, and none was loaded", None, [])]
+    together(*jobs)
+    return len(jobs) - 1
+
+
+def noise(size):
+    """Text that zlib cannot make much smaller."""
+    blocks = (sha256(i.to_bytes(4, "big")).digest() for i in range(size // 32 + 1))
+    return b64encode(b"".join(blocks))[:size]
+
+
+def lists(work, world, table, text, low, proofs, files, **_):
+    """A library is the blocks behind one canonical list, in parts that end where the encoding ends them."""
+    three, rows, jobs = work / "three.hex", Text(text["lemmas"]), []
+
+    def refused(name, reason, library, more=None):
+        copy = world.copy(table, library, more=more)
+        path = named(work, name, proofs["single"], library.cid)
+        jobs.append((lambda: check(copy, three, path, "UNKNOWN", reason=reason),))
+
+    # Lists that are not written in the one canonical way, or that say something else.
+    parts = low.blocks
+    links = [Link(cid(part)) for part in parts]
+    base, listing = dag_cbor("base") + dag_cbor(Link(world.cid)), dag_cbor("parts") + dag_cbor(links)
+    encoding = dag_cbor("encoding") + dag_cbor("pcc-ndjson-zlib-v1")
+    canonical = b"\xa3" + base + listing + encoding
+    assert canonical == low.listed
+    seventeen = [zlib.compress(b"%d\n" % i, 9) for i in range(17)]
+    no_library = "which is neither a library nor a model in several parts"
+    changed = {
+        "order": b"\xa3" + encoding + base + listing,
+        "head": b"\xa3" + base + dag_cbor("parts") + b"\x98\x01" + dag_cbor(links)[1:] + encoding,
+        "tail": canonical + b"\0",
+        "old": library_block(world.cid, parts, "pcc-ndjson-zlib-v0"),
+        "new": library_block(world.cid, parts, "pcc-ndjson-zlib-v2"),
+        "key": dag_cbor({"base": Link(world.cid), "lean": "4.36.0", "parts": links, "encoding": "pcc-ndjson-zlib-v1"}),
+        "text": dag_cbor({"base": world.cid, "parts": links, "encoding": "pcc-ndjson-zlib-v1"}),
+    }
+    for name, listed in changed.items():
+        refused(name, no_library, Library(world.cid, blocks=parts, listed=listed))
+    refused("empty", no_library, Library(world.cid, blocks=[]))
+    refused("seventeen", no_library, Library(world.cid, blocks=seventeen))
+    # The limits of a model in several parts: 1 MiB for a part, 96 MiB of text, and the one way to cut it.
+    long, lemmas = noise(3 << 19) + b"\n", text["lemmas"]
+    assert len(zlib.compress(long, 9)) > 1 << 20
+    line = lemmas.index(b"\n") + 1
+    refused("large", "", Library(world.cid, blocks=[zlib.compress(long, 9)]))
+    refused("long", "Invalid or oversized Lean definitions", Library(world.cid, blocks=[zlib.compress(b"x" * (96 << 20) + b"\n", 9)]))
+    refused("cut", "not cut into their parts", Library(world.cid, blocks=[zlib.compress(lemmas[:line], 9), zlib.compress(lemmas[line:], 9)]))
+    refused("lines", "whole lines", Library(world.cid, blocks=[zlib.compress(lemmas[:-1], 9)]))
+    # Four and sixteen parts. The parts in another order are another library, with another CID. Lean can read
+    # this one, because the two parts hold only names. Other parts in another order do not end where they must.
+    four, sixteen = large_blocks(rows.padded(7 << 19)), Library(world.cid, rows.padded(31 << 19))
+    assert len(four) == 4 and len(unpack(four[1])) == len(unpack(four[2])) == 1 << 20 and four[1] != four[2]
+    assert len(sixteen.blocks) == 16 and len(sixteen.listed) == 82 + 41 * 16
+    whole, swapped = Library(world.cid, blocks=four), Library(world.cid, blocks=[four[0], four[2], four[1], four[3]])
+    assert whole.cid != swapped.cid
+    for name, library in (("whole", whole), ("swapped", swapped), ("sixteen", sixteen)):
+        jobs.append((check, world.copy(table, library), three, named(work, name, proofs["single"], library.cid), "PASS"))
+    refused("moved", "not cut into their parts", Library(world.cid, blocks=[four[0], four[1], four[3], four[2]]))
+    # A part that is another part of the same library, cut off or changed is not the block that the list links.
+    # Nobody here has that block, so the library is not there.
+    for name, damage in (("other", lambda block: four[2]), ("short", lambda block: block[:-1]),
+                         ("bit", lambda block: block[:100] + bytes([block[100] ^ 1]) + block[101:])):
+        copy = world.copy(table, whole)
+        (copy / "cache/ethotype/blocks" / cid(four[1])).write_bytes(damage(four[1]))
+        jobs.append((check, copy, three, named(work, name, proofs["single"], whole.cid), "UNKNOWN"))
+    # So is a list under the name of another one.
+    copy = world.copy(table, low)
+    (copy / "cache/ethotype/blocks" / low.cid).write_bytes(changed["order"])
+    jobs.append((check, copy, three, files["single"], "UNKNOWN"))
+    together(*jobs)
+    return len(jobs) - 3
+
+
+def chains(work, world, table, text, low, top, proofs, files, **_):
+    """The libraries of a proof lead to the model of its rule, in at most four steps."""
+    three, rows, jobs = work / "three.hex", Text(text["lemmas"]), []
+
+    def refused(name, reason, proof, libraries, more=None, rule=table, blocks=True):
+        copy = world.copy(rule, *libraries, more=more, blocks=blocks)
+        path = named(work, name, proofs[proof], libraries[-1].cid) if name else files[proof]
+        jobs.append((lambda: check(copy, three, path, "UNKNOWN", reason=reason),))
+
+    # A library that rests on another model, and one that rests on such a library.
+    other = World(work, text["other"])
+    assert other.cid != world.cid
+    foreign = Library(other.cid, text["lemmas"])
+    above = Library(foreign.cid, text["top"])
+    not_ours = f"A library of this proof rests on {other.cid}, a model that is not the model of this rule"
+    refused("foreign", not_ours, "single", [foreign], {other.cid: other.listed})
+    refused("above", not_ours, "pass", [foreign, above], {other.cid: other.listed})
+    # Nobody here has the list of that model. Then the library leads nowhere.
+    refused("nowhere", "", "single", [foreign])
+    # A proof that names a model where it should name a library.
+    path = named(work, "model", proofs["single"], world.cid)
+    jobs.append((check, world.copy(table, low), three, path, "UNKNOWN"))
+    path = named(work, "models", proofs["single"], other.cid)
+    jobs.append((check, world.copy(table, low, more={other.cid: other.listed}), three, path, "UNKNOWN"))
+    # What a library can rest on: not the rule, and not a model in one or two blocks.
+    rule, old = property_block(table, world.listed), model_block("Bytecode")
+    for name, block, reason in (("rule", rule, "which is neither a library nor a model in several parts"),
+                                ("old", old, "a model in one or two blocks. A library needs a model in several parts")):
+        refused(name, reason, "single", [Library(cid(block, DAG), text["lemmas"])], {cid(block, DAG): block})
+    # A rule on the definitions that come with the program has no proof with a library.
+    refused("", "Only a rule on a model in several parts can have such a proof", "single", [low],
+            rule=b"predicate-v1\nc Demo.Code\nc True\nl 0 1\n", blocks=False)
+    # Four libraries, one on the other, and a fifth one. The upper ones declare nothing.
+    chain = [low]
+    for _ in range(MAX_LIBRARIES):
+        chain.append(Library(chain[-1].cid, rows.extra(lines=rows.bare())))
+    assert len({library.cid for library in chain}) == MAX_LIBRARIES + 1
+    path = named(work, "four", proofs["single"], chain[-2].cid)
+    jobs.append((check, world.copy(table, *chain[:-1]), three, path, "PASS"))
+    refused("five", f"This proof needs more than {MAX_LIBRARIES} libraries", "single", chain)
+    # A claim that only a linked proof can make, and what a wallet cannot do with a library yet.
+    named(work, "link", proofs["single"], low.cid, sign="LINK")
+    jobs.append((refuse, work, world, "link", "unexpected inputs or proof type", low, ["lemmas"]))
+    together(*jobs)
+    done = run("prepare", "rule", work / "three.hex", "--proof", files["owner"], "--out", "guard.json",
+               cwd=world.copy((work / "owned.expr").read_bytes(), low), status=(2,))
+    assert "A proof that names a library cannot be prepared yet" in done.stdout + done.stderr, done
+    # The tools: a rule is written and shown without a library, and a library needs a model in several parts.
+    plain = ("--large", "plain.ndjson", "--library", "lemmas.ndjson")
+    for args, reason in (
+            (("lean-check", *plain, "inspect", "three.expr"), "lean-check"),
+            (("lean-check", "--library", "lemmas.ndjson", "verify", "three.expr", "three.hex", "single.pcc"),
+             "A library needs a model in several parts"),
+            (("lean-check", "--model", "old.ndjson", "--library", "lemmas.ndjson", "verify", "true.expr", "three.hex",
+              "single.pcc"), "A library needs a model in several parts"),
+            (("lean-check", "--large", "plain.ndjson", *["--library", "lemmas.ndjson"] * 5, "verify", "three.expr",
+              "three.hex", "single.pcc"), "at most 4 libraries"),
+            (("lean-export", "--large", "Plain.lean", "plain.ndjson", "--library", "Lemmas.lean", "lemmas.ndjson",
+              "--author", "Three.lean", "again.expr"), "lean-export"),
+            (("lean-export", "--define-library", "Lemmas.lean", "again.ndjson", "Lib.sized"),
+             "A library needs a model in several parts")):
+        done = run(*args, cwd=work, status=(2,))
+        assert reason in done.stderr and not done.stdout, (args, done)
+    return len(jobs) + 6
+
+
+def budget(work, world, table, text, proofs, **_):
+    """The kernel has 120,000,000 steps for each library, and the rule and the proof have what they always have."""
+    rows = Text(text["slow"])
+    # The theorem that costs some four million steps, and the one that names it.
+    slow = [name for name in rows.found if name.startswith("Slow.slow")]
+    assert len(slow) == 2 and all("thm" in rows.rows[rows.found[name]] for name in slow), slow
+
+    def again(prefix, lines=None):
+        return rows.again([(old, f"{prefix}{i}") for i, old in enumerate(slow)], lines)
+
+    # The library with the theorem twice, and one on the library that has it once more.
+    texts = {"twice": again("again"), "above": again("above", rows.bare())}
+    for name, changed in texts.items():
+        (work / f"{name}.ndjson").write_bytes(changed)
+    lower = Library(world.cid, text["slow"])
+    upper = Library(lower.cid, texts["above"])
+    # Both libraries together cost more than the proof may, and a wallet has its answer: the count of what
+    # the kernel has done for a library is not the count for the next one, nor for the proof.
+    # The proof names a theorem of the lower one, which says what Lib.good says.
+    assert b"\nc Lib.good\n" in proofs["good"]
+    path = named(work, "slowly", proofs["good"].replace(b"\nc Lib.good\n", b"\nc Slow.sized\n"), upper.cid)
+    (work / "Budget.lean").write_text(BUDGET % {name: json.dumps(str(work / f"{name}.ndjson")) for name in (
+        "plain", "slow", "twice", "above")})
+
+    def counts():
+        """The same with budgets that are small enough to try them."""
+        done = run("env", "lean", "Budget.lean", cwd=work)
+        assert "Each load has a budget of its own" in done.stdout, (done.stdout, done.stderr[-800:])
+
+    together((check, world.copy(table, lower, upper), work / "three.hex", path, "PASS"), (counts,))
+    return 1
+
+
+BUDGET = """import PccModel
+open Lean PCC.Model
+
+def library (path : String) (budget : Nat) : Library := { cid := "", path, limit := 1 <<< 20, budget }
+
+def refused (load : IO α) : IO Bool := do
+  try discard <| load; return false catch _ => return true
+
+#eval show IO Unit from do
+  let trying ← IO.asTask (prio := .dedicated) do
+    let (model, _, _) ← loadOnBase %(plain)s (1 <<< 20) 1000000
+    -- The theorem costs less than 5,000,000 steps, and twice it costs more.
+    let (once, _, _) ← loadLibrary model model (library %(slow)s 5000000)
+    unless ← refused (loadLibrary model model (library %(twice)s 5000000)) do
+      throw <| IO.userError "A library was loaded that costs more than its budget"
+    -- A library on the first one has the theorem once more. Both together cost more than 5,000,000.
+    let (all, _, _) ← loadLibrary model once (library %(above)s 5000000)
+    -- This thread has had them loaded and has spent nothing itself.
+    let one := mkRawNatLit 1
+    let decl := Declaration.thmDecl {
+      name := `_test, levelParams := [], type := mkApp3 (mkConst ``Eq [1]) (mkConst ``Nat) one one,
+      value := mkApp2 (mkConst ``Eq.refl [1]) (mkConst ``Nat) one }
+    unless (all.addDeclCore 1000 8192 decl none).toOption.isSome do
+      throw <| IO.userError "The loads count for the thread that waits for them"
+  IO.ofExcept (← IO.wait trying)
+  IO.println "Each load has a budget of its own"
+"""
+
+
+if __name__ == "__main__":
+    with tempfile.TemporaryDirectory() as directory:
+        main(Path(directory).resolve())

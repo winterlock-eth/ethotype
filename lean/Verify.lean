@@ -21,14 +21,26 @@ private structure Evidence where
   proof : Expr
 
 -- `subject` is what the row `r` of the table stands for, if it is not the bytes as one number.
+-- `library` is the CID of the uppermost library that was loaded for this proof. A proof-v3 names it after the
+-- contract, and only such a proof is checked with a library.
 private def readEvidence (path : String) (code : Runtime) (digest : String)
-    (linked := false) (subject : Option Expr := none) : IO Evidence := do
+    (linked := false) (subject : Option Expr := none) (library : Option String := none) : IO Evidence := do
   let (header, rows) ← readTable path proofBytes
-  -- Each of up to eight references adds a selector and a predicate CID.
-  unless header.utf8ByteSize ≤ (if linked then 714 else 90) do
+  -- Each of up to eight references adds a selector and a predicate CID. The CID of a library has 59 characters.
+  unless header.utf8ByteSize ≤ (if linked then 714 else if header.startsWith "proof-v3 " then 150 else 90) do
     throw <| IO.userError "invalid proof header"
-  let "proof-v2" :: sign :: size :: hash :: extra := header.splitOn " "
+  let version :: sign :: size :: hash :: rest := header.splitOn " "
     | throw <| IO.userError "invalid proof header"
+  let extra ← match version, rest, library with
+    | "proof-v2", extra, none => pure extra
+    | "proof-v2", _, some _ => throw <| IO.userError "A proof-v2 names no library, so none is loaded for it"
+    | "proof-v3", named :: extra, some loaded =>
+      unless named == loaded do throw <| IO.userError s!"The proof names the library {named}, and {loaded} was loaded"
+      pure extra
+    | "proof-v3", _, _ =>
+      throw <| IO.userError <| if linked then "A proof-v3 cannot be a linked proof or a part of one yet"
+        else "A proof-v3 names a library, and none was loaded"
+    | _, _, _ => throw <| IO.userError "invalid proof header"
   unless size == toString code.size && hash == digest do
     throw <| IO.userError "invalid proof header"
   let some terms := decode rows (some (subject.getD (mkRawNatLit code.bytes))) proofRows
@@ -68,7 +80,35 @@ private def evaluateInputs (base : Kernel.Environment) (evaluator : Expr) (count
       return label
   throw <| IO.userError "evaluator did not reduce to a Boolean"
 
-private def verify (base : Kernel.Environment) (args : List String) : IO Unit := do
+/- What a proof has to prove about this contract, apart from an evaluator that it brings along: the rule, applied
+   to the contract. The kernel checks it on the model alone, before any library is read. A library declares only
+   names that are new, so it gives no name in the statement a meaning. The few names that the checker writes
+   around the statement are in the model or its base as well. -/
+private def fixStatement (model : Kernel.Environment) (policy : Expr) (count : Nat) : IO Unit := do
+  let decl := Declaration.defnDecl {
+    name := `_pcc.statement, levelParams := [], type := bindInputs count (mkSort .zero),
+    value := policy, hints := .abbrev, safety := .safe }
+  -- On a thread of its own, so that the proof has the budget that it has without a library.
+  let checking ← IO.asTask (prio := .dedicated) do
+    return (model.addDeclCore 5000000 8192 decl none).toOption.isSome
+  unless (← IO.ofExcept (← IO.wait checking)) do
+    throw <| IO.userError "kernel rejected the statement about this contract"
+  for n in [`Not, `Iff, `Eq, `Eq.refl, `Bool, `Bool.true, `Bool.false, `Nat] do
+    unless (model.find? n).isSome do throw <| IO.userError s!"The model and its base lack {n}"
+
+/-- The libraries of a proof-v3, from the lowest one upwards, and the checker's own environment. -/
+private structure Shelf where
+  libraries : List Model.Library := []
+  ours : Kernel.Environment
+
+/-- The model with the libraries on it, each loaded on a thread of its own. -/
+private def Shelf.load (shelf : Shelf) (model : Kernel.Environment) : IO Kernel.Environment :=
+  shelf.libraries.foldlM (init := model) fun below library => do
+    let (env, _, other) ← Model.loadLibrary shelf.ours below library
+    if let some n := other then throw <| IO.userError s!"invalid definitions: {n} differs from the installed Lean"
+    return env
+
+private def verify (base : Kernel.Environment) (shelf : Shelf) (args : List String) : IO Unit := do
   let action :: predicate :: runtime :: digest :: path :: values := args
     | throw <| IO.userError "expected predicate, runtime, digest, proof and inputs"
   unless action == "verify" || action == "validate" || action == "prepare" do throw <| IO.userError "invalid operation"
@@ -77,8 +117,15 @@ private def verify (base : Kernel.Environment) (args : List String) : IO Unit :=
   let code ← readRuntime runtime (empty := inputs.bytes)
   -- A rule about plain bytes gets them as one closed term, and its proof names that term with `r`.
   let subject := if inputs.bytes then some (bytesTerm code) else none
-  let data ← readEvidence path code digest (subject := subject)
+  let data ← readEvidence path code digest (subject := subject) (library := shelf.libraries.getLast?.map (·.cid))
   let policy := mkApp rule (subject.getD (codeTerm code))
+  -- The rule and the statement are fixed on the model. Only now the libraries are read, and the proof is
+  -- checked with them. A proof-v2 has none and is checked on the model, as before.
+  let model := base
+  let base ← if shelf.libraries.isEmpty then pure model else do
+    if action == "prepare" then throw <| IO.userError "A proof-v3 cannot be prepared yet"
+    fixStatement model policy inputs.count
+    shelf.load model
   if inputs.count == 0 then
     unless action != "prepare" && data.extra.isEmpty && values.isEmpty && (data.sign == "PASS" || data.sign == "FAIL") do
       throw <| IO.userError "unexpected inputs or proof type"
@@ -329,8 +376,9 @@ def main (args : List String) : IO Unit := do
   -- `audit` relies on this. Only the verifier itself may add anything to the model.
   unless env.header.moduleNames.toList.dropWhile (· != model) == model :: verifierModules do
     throw <| IO.userError "unexpected modules beside the model"
+  let ours := env.toKernelEnv
   let env ← match definitions with
-    | some { path, large } =>
+    | some { path, large, .. } =>
       let some predicate := rest[1]? | throw <| IO.userError "missing predicate"
       match large with
       | some (limit, budget) =>
@@ -351,10 +399,14 @@ def main (args : List String) : IO Unit := do
         pure <| Environment.ofKernelEnv loaded
     | none => pure env
   let base := env.toKernelEnv
+  -- A library belongs to a proof. A rule is read, checked and shown without one.
+  let shelf : Shelf := { libraries := (definitions.map (·.libraries)).getD [], ours }
+  if !shelf.libraries.isEmpty && rest.head? == some "inspect" then
+    throw <| IO.userError "A rule is shown without a library"
   match rest with
   | ["inspect", path] => inspectPredicate env model path none
   | ["inspect", path, name] => inspectPredicate env model path (some name.toName)
   | ["link-validate", dir] | ["link-check", dir] =>
     unless model == `Bytecode && definitions.isNone do throw <| IO.userError "link requires Bytecode model"
     verifyLink base dir (rest.head? == some "link-validate")
-  | _ => verify base rest
+  | _ => verify base shelf rest

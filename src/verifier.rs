@@ -10,12 +10,12 @@ use crate::{
         modules,
         runtime::MAX_RUNTIME,
     },
-    models::{self, Rule},
+    models::{self, Layer, Library, Rule},
     need, predicate,
     sys::{self, TempDir},
     uint::U256,
 };
-use std::{collections::BTreeMap, fmt::Write};
+use std::{collections::BTreeMap, fmt::Write, sync::Arc};
 
 pub const MAX_BATCH: usize = 100;
 const SECONDS: u64 = 240;
@@ -26,6 +26,27 @@ pub struct Claim {
     pub positions: Vec<usize>,
     pub rule: Rule,
     pub proof: Vec<u8>,
+    /// The libraries that a proof-v3 names, from the model of the rule upwards. No other proof has any.
+    pub libraries: Vec<Arc<Library>>,
+}
+
+impl Claim {
+    /// A claim whose proof names no library.
+    pub fn new(positions: Vec<usize>, rule: Rule, proof: Vec<u8>) -> Self {
+        Self { positions, rule, proof, libraries: vec![] }
+    }
+}
+
+/// The libraries that the checker loads for a claim, with their CIDs. Only a proof-v3 has any. It names the
+/// uppermost one, and they must lead from there to the model of the rule.
+fn layers(claim: &Claim, proof: &[u8]) -> Result<Vec<Layer>> {
+    match composition::library(proof)? {
+        Some(named) => identity::chain(&claim.rule, &claim.libraries, &named),
+        None => {
+            need!(claim.libraries.is_empty(), "Only a proof-v3 names a library");
+            Ok(vec![])
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -48,7 +69,12 @@ fn verdict(line: &str) -> Verdict {
 type Ask<'a> = &'a mut dyn FnMut(Question) -> Result<String>;
 
 fn lean(question: Question) -> Result<String> {
-    check::ask(question, None, &mut Log::quiet(), Limit::seconds(SECONDS))
+    // Loading the libraries of a proof takes longer than everything else.
+    let seconds = match question {
+        Question::Proof { libraries: [_, ..], .. } => models::LIBRARY_SECONDS,
+        _ => SECONDS,
+    };
+    check::ask(question, None, &mut Log::quiet(), Limit::seconds(seconds))
 }
 
 /// One verdict per observation row. The expected property CID is independent of the untrusted claims,
@@ -78,8 +104,10 @@ fn replay(prop: &str, codes: &[Vec<u8>], rows: &[Vec<U256>], claims: &[Claim], a
     }
     if let ([claim], [code], [row]) = (claims, codes, rows) {
         let proof = composition::unpack(&claim.proof)?;
+        let libraries = layers(claim, &proof)?;
         let values: Vec<String> = row.iter().map(U256::to_string).collect();
-        let question = Question::Proof { action: "verify", rule: &claim.rule, code, proof: &proof, values: &values };
+        let (rule, libraries) = (&claim.rule, &libraries[..]);
+        let question = Question::Proof { action: "verify", rule, code, proof: &proof, values: &values, libraries };
         return Ok(vec![verdict(&ask(question)?)]);
     }
     need!(claims.len() > 1, "A single claim answers one question");
@@ -98,10 +126,12 @@ fn graph(codes: &[Vec<u8>], rows: &[Vec<U256>], claims: &[Claim], ask: Ask) -> R
     let lines = rows.iter().map(|row| row.iter().map(U256::to_string).collect::<Vec<_>>().join(" ") + "\n");
     write("values".into(), lines.collect::<String>().as_bytes())?;
     let (mut rules, mut known, mut graph) = (BTreeMap::new(), BTreeMap::new(), String::new());
-    for (i, Claim { positions, rule, proof }) in claims.iter().enumerate() {
+    for (i, Claim { positions, rule, proof, libraries }) in claims.iter().enumerate() {
         let (paths, scalars) = inputs::split(&inputs::names(rule)?);
-        // A linked proof hands contracts on as Demo.Code, so no rule about plain bytes is part of one.
+        // A linked proof hands contracts on as Demo.Code, so no rule about plain bytes is part of one. Nor is a
+        // proof that names a library, which exists only on a model in several parts.
         if models::select(rule)? != models::bytecode()
+            || !libraries.is_empty()
             || inputs::plain_bytes(rule)
             || positions.len() != 1 + paths.len()
             || positions.iter().enumerate().any(|(at, j)| *j >= codes.len() || positions[..at].contains(j))
@@ -112,6 +142,10 @@ fn graph(codes: &[Vec<u8>], rows: &[Vec<U256>], claims: &[Claim], ask: Ask) -> R
         let prop = identity::property_id(rule)?;
         need!(!known.contains_key(&(prop.clone(), positions.clone())), "Duplicate claim");
         let raw = composition::unpack(proof)?;
+        need!(
+            composition::library(&raw)?.is_none(),
+            "A proof that names a library cannot be part of a linked proof yet"
+        );
         let mut children: Vec<usize> = vec![];
         if raw.starts_with(b"proof-v2 LINK ") {
             for (local, child) in composition::premises(&raw, &codes[positions[0]])? {
@@ -152,7 +186,12 @@ fn extract(prop: &str, code: &[u8], claim: &Claim, ask: Ask) -> Result<(Vec<Stri
     let (paths, names) = inputs::split(&inputs::names(&claim.rule)?);
     need!(paths.is_empty() && !names.is_empty(), "Preparation requires a single runtime and scalar inputs");
     let proof = composition::unpack(&claim.proof)?;
-    let question = Question::Proof { action: "prepare", rule: &claim.rule, code, proof: &proof, values: &[] };
+    need!(
+        claim.libraries.is_empty() && composition::library(&proof)?.is_none(),
+        "A proof that names a library cannot be prepared yet. Use ethotype check instead"
+    );
+    let (rule, libraries) = (&claim.rule, &[][..]);
+    let question = Question::Proof { action: "prepare", rule, code, proof: &proof, values: &[], libraries };
     let answer = ask(question).or_else(|err| match err.kind {
         crate::error::Kind::Invalid => Ok(String::new()),
         _ => Err(err),
@@ -183,7 +222,7 @@ mod tests {
     }
 
     fn claim(positions: &[usize], rule: &str, proof: &str) -> Claim {
-        Claim { positions: positions.into(), rule: Rule::plain(rule), proof: deflate(proof.as_bytes(), 6) }
+        Claim::new(positions.into(), Rule::plain(rule), deflate(proof.as_bytes(), 6))
     }
 
     fn fact() -> Claim {
@@ -328,7 +367,14 @@ mod tests {
         let codes = [CODE.to_vec()];
         for (text, want) in [("PASS", Verdict::Pass), ("FAIL", Verdict::Fail), ("CHECKED", Verdict::Unknown)] {
             let mut ask = |question: Question| {
-                let Question::Proof { action: "verify", rule: given, code: CODE, proof: b"proof", values } = question
+                let Question::Proof {
+                    action: "verify",
+                    rule: given,
+                    code: CODE,
+                    proof: b"proof",
+                    values,
+                    libraries: [],
+                } = question
                 else {
                     panic!("{question:?}")
                 };
@@ -359,5 +405,83 @@ mod tests {
         }
         let err = extract(&id(rule), CODE, &single, &mut |_| Err(invalid!("x"))).unwrap_err();
         assert!(err.text.starts_with("Lean could not prepare this proof."));
+    }
+
+    #[test]
+    fn a_proof_with_libraries() {
+        // A rule on a model in several parts, and two libraries on it.
+        let table = "predicate-v2 wallet:owner\n";
+        let rule = models::pin_large(table, models::cut(b"model\n").unwrap()).unwrap();
+        let (prop, base) = (identity::property_id(&rule).unwrap(), identity::model_cid(rule.own().unwrap()));
+        let shelve = |base: &str, text: &[u8]| {
+            let library = Arc::new(Library::new(base, models::cut(text).unwrap()).unwrap());
+            (identity::library_cid(&library), library)
+        };
+        let (low, lower) = shelve(&base, b"lower\n");
+        let (high, upper) = shelve(&low, b"upper\n");
+        let named =
+            |version: &str, sign: &str, key: &str| format!("{version} {sign} 2 {} {key} 0\n", hex(&sha256(CODE)));
+        let with = |proof: &str, libraries: &[&Arc<Library>]| Claim {
+            positions: vec![0],
+            rule: rule.clone(),
+            proof: deflate(proof.as_bytes(), 6),
+            libraries: libraries.iter().map(|&library| library.clone()).collect(),
+        };
+        let (codes, rows) = ([CODE.to_vec()], [row(&[7])]);
+        // The checker gets the libraries that the proof names, with their CIDs, from the model upwards.
+        let good = with(&named("proof-v3", "EVAL", &high), &[&lower, &upper]);
+        let mut ask = |question: Question| {
+            let Question::Proof { action: "verify", libraries: [first, second], values: [_], .. } = question else {
+                panic!("{question:?}")
+            };
+            assert_eq!((&first.cid, &first.library, &second.cid, &second.library), (&low, &lower, &high, &upper));
+            Ok("PASS".into())
+        };
+        assert_eq!(replay(&prop, &codes, &rows, std::slice::from_ref(&good), &mut ask), Ok(vec![Verdict::Pass]));
+        assert_eq!(composition::library(named("proof-v3", "EVAL", &high).as_bytes()).unwrap(), Some(high.clone()));
+        // Lean is not asked about a proof that names something else than it comes with.
+        let dag = identity::property_id(&Rule::plain(LEAF)).unwrap();
+        for (proof, libraries) in [
+            (named("proof-v3", "EVAL", &high), &[&lower][..]),
+            (named("proof-v3", "EVAL", &high), &[&upper]),
+            (named("proof-v3", "EVAL", &high), &[&upper, &lower]),
+            (named("proof-v3", "EVAL", &high), &[]),
+            (named("proof-v3", "EVAL", &low), &[&lower, &upper]),
+            (named("proof-v3", "EVAL", &base), &[&lower]),
+            (named("proof-v3", "EVAL", &dag), &[&lower, &upper]),
+            // A proof-v2 has no library, and a proof-v3 has the CID of one where it belongs.
+            (named("proof-v2", "EVAL", &high), &[&lower, &upper]),
+            (format!("{}\n", header(CODE, "PASS")), &[&lower]),
+            (named("proof-v3", "EVAL", "none"), &[&lower, &upper]),
+            (named("proof-v3", "EVAL", &high[..58]), &[&lower, &upper]),
+            (format!("proof-v3 EVAL 2 {}\n", hex(&sha256(CODE))), &[&lower, &upper]),
+            (format!("proof-v3  EVAL 2 {} {high} 0\n", hex(&sha256(CODE))), &[&lower, &upper]),
+        ] {
+            let claim = with(&proof, libraries);
+            assert!(replay(&prop, &codes, &rows, &[claim], &mut never).is_err(), "{proof}");
+        }
+        // More than four libraries, or a rule on the definitions that come with the program.
+        let mut many = vec![lower.clone()];
+        for _ in 0..models::MAX_LIBRARIES {
+            many.push(shelve(&identity::library_cid(many.last().unwrap()), b"more\n").1);
+        }
+        let all: Vec<_> = many.iter().collect();
+        let top = identity::library_cid(many.last().unwrap());
+        assert!(replay(&prop, &codes, &rows, &[with(&named("proof-v3", "EVAL", &top), &all)], &mut never).is_err());
+        let old = "predicate-v1 wallet:owner\n";
+        let (_, on_old) = shelve(&identity::model_cid(models::bytecode()), b"lower\n");
+        let mut claim = with(&named("proof-v3", "EVAL", &identity::library_cid(&on_old)), &[&on_old]);
+        claim.rule = Rule::plain(old);
+        assert!(replay(&id(old), &codes, &rows, &[claim], &mut never).is_err());
+        // Such a proof is neither prepared nor a part of a linked proof.
+        let error = extract(&prop, CODE, &good, &mut never).unwrap_err().text;
+        assert_eq!(error, "A proof that names a library cannot be prepared yet. Use ethotype check instead");
+        assert!(extract(&prop, CODE, &with(&named("proof-v3", "EVAL", &high), &[]), &mut never).is_err());
+        let mut leaf = fact();
+        leaf.proof = deflate(format!("proof-v3 PASS 2 {} {high}\n", hex(&sha256(CHILD))).as_bytes(), 6);
+        assert!(replay(&id(RULE), &self::codes(), &[row(&[42, 42])], &[leaf, link()], &mut never).is_err());
+        let mut leaf = fact();
+        leaf.libraries = vec![lower.clone()];
+        assert!(replay(&id(RULE), &self::codes(), &[row(&[42, 42])], &[leaf, link()], &mut never).is_err());
     }
 }

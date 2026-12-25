@@ -8,7 +8,7 @@ use crate::{
     content::{hex, sha256},
     error::{Error, Kind, Result},
     identity, inputs, invalid, lean_source,
-    models::{self, Export, Rule},
+    models::{self, Export, Layer, Rule, Shelf},
     need,
     sys::{self, Limits, TempDir},
     toolchain,
@@ -19,11 +19,20 @@ use std::{
     path::{Path, PathBuf},
 };
 
-/// The author's model: a trusted source file and the export that rules pin.
+/// The author's model: a trusted source file and the export that rules pin. On a model in several parts there
+/// can be libraries, from the lowest one upwards: each a trusted source file and the library that a proof names.
 #[derive(Debug, Clone, Copy)]
 pub struct Own<'a> {
     pub source: &'a Path,
     pub definitions: Export<'a>,
+    pub libraries: &'a [(PathBuf, Layer)],
+}
+
+impl Own<'_> {
+    /// The libraries without their sources, as the verifier gets them.
+    fn layers(&self) -> Vec<Layer> {
+        self.libraries.iter().map(|(_, layer)| layer.clone()).collect()
+    }
 }
 
 /// An error without a text, because Lean has already printed the reason.
@@ -89,6 +98,18 @@ impl<'a> Workshop<'a> {
         if status.success() { Ok(output) } else { Err(printed()) }
     }
 
+    /// The sources of the author's model and libraries as modules, and what tells the Lean programs to load the
+    /// texts that the checker has in their place.
+    fn own(&self, own: Own) -> Result<(Vec<PathBuf>, Vec<OsString>)> {
+        let (mut sources, mut args) = (vec![model(self, own.source)?.1], own.definitions.args());
+        for (at, (source, layer)) in own.libraries.iter().enumerate() {
+            sources.push(model(self, source)?.1);
+            let path = self.write(&format!("library-{at}.ndjson"), &layer.library.text()?)?;
+            args.extend(Shelf { cid: &layer.cid, path: &path }.args());
+        }
+        Ok((sources, args))
+    }
+
     /// Ask the verifier about the table that Prove.lean wrote.
     fn check(&mut self, question: check::Question, definitions: Option<Export>) -> Result<String> {
         check::ask(question, definitions, self.log, self.limit)
@@ -138,6 +159,22 @@ pub fn define_large(source: &Path, log: &mut Log, limit: Limit) -> Result<Vec<u8
     let result = shop.path("definitions.ndjson");
     shop.run(&program, &[name.into(), result.clone().into()])?;
     sys::read_limited(&result, models::MAX_LARGE)?.ok_or_else(|| invalid!("The definitions in {name} exceed 96 MiB"))
+}
+
+/// The text of a library: what these declarations of an author's file need, with the proofs of theorems. It leaves
+/// out what Init and Std, the model and the libraries below declare. `models::cut` makes the parts.
+pub fn define_library(own: Own, source: &Path, roots: &[&str], log: &mut Log, limit: Limit) -> Result<Vec<u8>> {
+    let mut shop = Workshop::new(log, limit)?;
+    let (mut sources, mut args) = shop.own(own)?;
+    let (name, file) = model(&shop, source)?;
+    sources.push(file);
+    shop.compile(source, &sources)?;
+    let program = shop.write("PccExport.lean", lean_source!("PccExport.lean"))?;
+    let result = shop.path("library.ndjson");
+    args.extend(["library".into(), name.into(), result.clone().into()]);
+    args.extend(roots.iter().map(OsString::from));
+    shop.run(&program, &args)?;
+    sys::read_limited(&result, models::MAX_LARGE)?.ok_or_else(|| invalid!("The library from {name} exceeds 96 MiB"))
 }
 
 /// A rule as its author wrote it.
@@ -228,11 +265,11 @@ pub fn proof(
     let mut shop = Workshop::new(log, limit)?;
     let (mut args, mut sources): (Vec<OsString>, _) = (vec![], vec![]);
     let mut name = "";
+    // With libraries, the proof can name what they declare, and it is a proof-v3.
+    let layers = own.map(|own| own.layers()).unwrap_or_default();
     if let Some(own) = own {
-        let (module, file) = model(&shop, own.source)?;
-        name = module;
-        sources.push(file);
-        args.extend(own.definitions.args());
+        name = module(own.source).unwrap_or_default();
+        (sources, args) = shop.own(own)?;
     }
     let digest = hex(&sha256(code));
     shop.write("predicate.expr", rule)?;
@@ -242,6 +279,7 @@ pub fn proof(
     let linked = !components.is_empty();
     let bytes = inputs::plain_bytes(rule);
     need!(!(bytes && linked), "A rule about plain bytes cannot use premises yet");
+    need!(layers.is_empty() || !linked, "A proof that names a library cannot use premises yet");
     let (refs, declarations) = if linked { premises(&shop, rule, components)? } else { Default::default() };
     let arguments = 2 * paths.len() + scalars.len();
     sources.push(shop.write("Target.lean", target(name, &declarations, arguments, bytes).as_bytes())?);
@@ -260,7 +298,8 @@ pub fn proof(
         let folder = shop.work.path().to_path_buf();
         shop.check(check::Question::Link { action: "link-validate", folder: &folder }, None)?
     } else {
-        let question = check::Question::Proof { action: "validate", rule, code, proof: &table, values: &[] };
+        let (action, libraries) = ("validate", &layers[..]);
+        let question = check::Question::Proof { action, rule, code, proof: &table, values: &[], libraries };
         shop.check(question, own.map(|own| own.definitions))?
     };
     need!((answer == "CHECKED") == (arguments > 0 || linked), "Unexpected verifier response");

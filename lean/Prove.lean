@@ -70,14 +70,13 @@ private def definitions (model : Name) : IO Unit := do
 
 -- The environment that checks this rule or proof. The packer spells out everything else.
 -- `definitions` is the export of the author's own model.
+-- With libraries, a proof can also name what those declare.
 private def installed (definitions : Option PCC.Model.Source) (producer : Environment) : IO Environment := do
-  let some { path, large } := definitions | importModules #[{module := `ExitModel}] {}
+  let some source := definitions | importModules #[{module := `ExitModel}] {}
+  let path := source.path
   let differs := fun (reason : String) =>
     IO.userError s!"The Lean source of the model differs from the definitions that the rule pins. {reason}"
-  if let some (limit, budget) := large then
-    let (loaded, declared, _) ← PCC.Model.loadOnBase path limit budget
-    if let some n := PCC.Model.differs producer.toKernelEnv loaded declared then throw <| differs s!"See {n}"
-    return Environment.ofKernelEnv loaded
+  if source.large.isSome then return Environment.ofKernelEnv (← source.stack producer.toKernelEnv)
   try discard <| PCC.Model.load producer.toKernelEnv path
   catch e => throw <| differs (toString e)
   let base ← importModules #[{module := `Bytecode}] {}
@@ -89,6 +88,8 @@ private def produce (own : Option PCC.Model.Source) (args : List String) : IO Un
     let shape ← PCC.inputShape header
     let count := shape.arity
     let env ← importModules #[{module := `Question}] {}
+    -- A library belongs to a proof. A rule uses its model and nothing else.
+    if own.any (!·.libraries.isEmpty) then throw <| IO.userError "A rule is written without a library"
     let base ← installed own env
     let some (.defnInfo info) := env.find? name.toName
       | throw <| IO.userError s!"expected def {name}"
@@ -125,10 +126,15 @@ private def produce (own : Option PCC.Model.Source) (args : List String) : IO Un
   let code ← PCC.readRuntime runtime (empty := inputs.bytes)
   let subject := if inputs.bytes then PCC.bytesTerm code else mkRawNatLit code.bytes
   let env ← importModules #[{module := `Proof}] {}
+  -- A proof that names a library is a proof-v3. Its header has the CID of the uppermost one after the contract.
+  let library := (own.bind (·.libraries.getLast?)).map (·.cid)
+  if library.isSome && !refs.isEmpty then throw <| IO.userError "A linked proof cannot name a library yet"
   let base ← if refs.isEmpty then installed own env else importModules #[{module := `Bytecode}] {}
   let (sign, proof) ← certificate env inputs refs
-  discard <| write base env s!"proof-v2 {sign} {code.size} {digest}" proof path (some subject)
-    (inputs.count > 0) refs
+  let header := match library with
+    | some cid => s!"proof-v3 {sign} {code.size} {digest} {cid}"
+    | none => s!"proof-v2 {sign} {code.size} {digest}"
+  discard <| write base env header proof path (some subject) (inputs.count > 0) refs
 
 def main (args : List String) : IO Unit := do
   initSearchPath (← findSysroot)

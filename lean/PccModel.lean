@@ -178,6 +178,8 @@ private structure State where
   env : Kernel.Environment
   declared : NameSet := {}
   used : NameSet := {}
+  /-- For a library: what it rests on. A library adds names and declares none of these again. -/
+  below : Option Kernel.Environment := none
 
 private def State.declare (state : State) (row : Json) : Parse State := do
   let t := state.tables
@@ -187,7 +189,10 @@ private def State.declare (state : State) (row : Json) : Parse State := do
     | _ => pure <| ["def", "thm", "axiom", "quot", "opaque"].filterMap fun key => (row.getObjVal? key).toOption
   for part in parts do
     let name := (← t.constant part).name
+    -- The checker names its own declarations like this, such as _pcc.predicate and _pcc.answer.
+    if name.getRoot == `_pcc then throw s!"{name} is a name of the checker"
     if declared.contains name then throw s!"{name} is declared twice"
+    if state.below.any (·.find? name |>.isSome) then throw s!"{name} is declared below this library already"
     declared := declared.insert name
   return { state with declared, env := ← t.declare state.env row }
 
@@ -203,9 +208,10 @@ private def step (state : State) (line : String) : Parse State := do
   state.declare row
 
 /-- Add the pinned definitions to an installed environment. Returns the names that the file declares.
-    With `rests`, the file may use what the environment declares without declaring it again. -/
+    With `rests`, the file may use what the environment declares without declaring it again.
+    With `added`, it must not declare any of that again either. That is a library. -/
 def load (base : Kernel.Environment) (path : String) (limit : Nat := 1 <<< 24) (budget : Nat := 5000000)
-    (rests := false) : IO (Kernel.Environment × NameSet) := do
+    (rests := false) (added := false) : IO (Kernel.Environment × NameSet) := do
   let data ← IO.FS.withFile path .read fun handle => handle.read (limit + 1).toUSize
   let some text := String.fromUTF8? data | throw <| IO.userError "invalid UTF-8 definitions"
   unless data.size ≤ limit && text.endsWith "\n" do throw <| IO.userError "invalid size or end of definitions"
@@ -214,7 +220,7 @@ def load (base : Kernel.Environment) (path : String) (limit : Nat := 1 <<< 24) (
     let info ← (← Json.parse first).getObjVal? "meta"
     (← (← info.getObjVal? "format").getObjVal? "version").getStr?
   unless version matches .ok "3.1.0" do throw <| IO.userError "unknown format of definitions"
-  let mut state : State := { env := base, tables.budget := budget.toUSize }
+  let mut state : State := { env := base, tables.budget := budget.toUSize, below := if added then some base else none }
   for row in rows do
     match step state row with
     | .ok next => state := next
@@ -249,17 +255,39 @@ def differs (ours loaded : Kernel.Environment) (declared : NameSet) : Option Nam
     | some a, some b => !agree a b
     | _, _ => false
 
+/- A library holds what proofs need and rules do not: theorems, and the definitions that only those use. It is
+   more text of the same kind, loaded on a model in several parts or on the library below it. A proof-v3 names
+   the uppermost library by its CID. The program checks that CID and hands it on with the text. -/
+structure Library where
+  cid : String
+  path : String
+  limit : Nat
+  budget : Nat
+
+/-- A proof names one library, which rests on at most three others. -/
+def maxLibraries := 4
+
 /-- Where the definitions of a rule come from as data, as the program says it on the command line: `--model FILE`,
-    or `--large FILE BYTES BUDGET` for a model that rests on the base. -/
+    or `--large FILE BYTES BUDGET` for a model that rests on the base. After such a model, the libraries of a
+    proof follow from the lowest one upwards, each as `--library CID FILE BYTES BUDGET`. -/
 structure Source where
   path : String
   large : Option (Nat × Nat) := none
+  libraries : List Library := []
+
+private partial def takeLibraries (args : List String) : IO (List Library × List String) := do
+  let "--library" :: cid :: path :: limit :: budget :: rest := args | return ([], args)
+  let (some limit, some budget) := (limit.toNat?, budget.toNat?) | throw <| IO.userError "invalid limits of the library"
+  let (more, rest) ← takeLibraries rest
+  return ({ cid, path, limit, budget } :: more, rest)
 
 def Source.take : List String → IO (Option Source × List String)
   | "--model" :: path :: rest => return (some { path }, rest)
   | "--large" :: path :: limit :: budget :: rest => do
     let (some limit, some budget) := (limit.toNat?, budget.toNat?) | throw <| IO.userError "invalid limits of the model"
-    return (some { path, large := some (limit, budget) }, rest)
+    let (libraries, rest) ← takeLibraries rest
+    unless libraries.length ≤ maxLibraries do throw <| IO.userError s!"more than {maxLibraries} libraries"
+    return (some { path, large := some (limit, budget), libraries }, rest)
   | args => return (none, args)
 
 /-- Load a model on the base. Returns the base too. The kernel counts its steps for each thread, from the start
@@ -270,6 +298,34 @@ def loadOnBase (path : String) (limit budget : Nat) : IO (Kernel.Environment × 
   let loading ← IO.asTask (prio := .dedicated) (load base path limit budget (rests := true))
   let (env, declared) ← IO.ofExcept (← IO.wait loading)
   return (env, declared, base)
+
+/-- Load a library on what it rests on: the base, the model and the libraries below. It may use all of that and
+    declares only names that are new. So no library changes what a name of the rule means. Nothing is an axiom
+    here either, and the checker still reads every proof down to the axioms that it uses, see `PCC.audit`.
+    Like the model, a library is loaded on a thread of its own, with a budget for this load alone.
+
+    Returns the first name that the library declares otherwise than `ours` does, as `differs` finds it. The
+    checker writes some terms by name, so no library may give a name that the checker has another meaning. -/
+def loadLibrary (ours below : Kernel.Environment) (library : Library) :
+    IO (Kernel.Environment × NameSet × Option Name) := do
+  let loading ← IO.asTask (prio := .dedicated) do
+    let (env, declared) ← load below library.path library.limit library.budget (rests := true) (added := true)
+    return (env, declared, differs ours env declared)
+  IO.ofExcept (← IO.wait loading)
+
+/-- A model in several parts with the libraries on it, as the tools of an author load them to see what a proof
+    or a further library can name. `producer` has the author's compiled sources. Each layer must agree with them,
+    or the author would prove something about other definitions than the checker has. -/
+def Source.stack (source : Source) (producer : Kernel.Environment) : IO Kernel.Environment := do
+  let some (limit, budget) := source.large | throw <| IO.userError "expected a model in several parts"
+  let other := fun (what pinned : String) (n : Name) =>
+    IO.userError s!"The Lean source of the {what} differs from {pinned}. See {n}"
+  let (model, declared, _) ← loadOnBase source.path limit budget
+  if let some n := differs producer model declared then throw <| other "model" "the definitions that the rule pins" n
+  source.libraries.foldlM (init := model) fun below library => do
+    let (env, _, changed) ← loadLibrary producer below library
+    if let some n := changed then throw <| other "library" s!"the text of the library {library.cid}" n
+    return env
 
 /-- A rule may use only what its pinned definitions declare. Otherwise its CID would not fix its meaning.
     The base of a model in several parts belongs to them, because its manifest pins the Lean. -/

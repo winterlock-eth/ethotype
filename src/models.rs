@@ -4,7 +4,7 @@
 //! with the installation. The program brings their blocks along, and a rule that links the same blocks is
 //! checked with the compiled module. The checker treats all models alike. The installed ones only save time.
 use crate::{
-    content::{Codec, cid},
+    content::{Codec, cid, valid},
     error::Result,
     inputs, invalid, ipfs, lean_source, need, toolchain,
 };
@@ -41,6 +41,20 @@ pub const PARTS: [&str; MAX_PARTS] = [
     "part-10", "part-11", "part-12", "part-13", "part-14", "part-15",
 ];
 
+/// A proof-v3 names a library, which can rest on further ones. So many at most are loaded on the model of a rule.
+/// Each one has the limits of a model in several parts for its parts and its text, MAX_PARTS and MAX_LARGE.
+pub const MAX_LIBRARIES: usize = 4;
+/// What the kernel may spend on loading one library. The rule and the proof get what they get on every model.
+/// The limits of such a check are about three times what the first real library needs, the proofs about a wallet
+/// contract on a model of the EVM: 38,621,304 steps of the kernel, 48 seconds and 2.7 GB.
+pub const LIBRARY_KERNEL: u64 = 120_000_000;
+/// What a check of a proof-v3 may use in all: the model, its libraries, the rule and the proof.
+pub const LIBRARY_CPU_SECONDS: u64 = 150;
+pub const LIBRARY_MEMORY_MB: u64 = 8192;
+/// The time that such a check may take, which is what every other check may take. Three times what the first
+/// library needs would be the seconds of processor time above, and a busy machine would turn a proof into UNKNOWN.
+pub const LIBRARY_SECONDS: u64 = 240;
+
 /// How the blocks of a model are listed and what they leave out.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Encoding {
@@ -55,6 +69,21 @@ pub enum Encoding {
 pub struct Export<'a> {
     pub path: &'a Path,
     pub encoding: Encoding,
+}
+
+/// The text of a library as a file for Lean, with the CID that a proof names it by.
+#[derive(Debug, Clone, Copy)]
+pub struct Shelf<'a> {
+    pub cid: &'a str,
+    pub path: &'a Path,
+}
+
+impl Shelf<'_> {
+    /// What tells the Lean programs to load it on the model or the library before it.
+    pub fn args(&self) -> Vec<OsString> {
+        let (size, kernel) = (MAX_LARGE.to_string(), LIBRARY_KERNEL.to_string());
+        vec!["--library".into(), self.cid.into(), self.path.into(), size.into(), kernel.into()]
+    }
 }
 
 impl Export<'_> {
@@ -124,21 +153,80 @@ impl Model {
         Ok(Self { module: "", encoding: Encoding::V0, parts, blocks })
     }
 
-    /// The model in these parts of the second encoding. They must end where `layout` ends them, so that nobody
-    /// can list the same text in other pieces.
+    /// The model in these parts of the second encoding.
     fn large(blocks: Vec<Vec<u8>>) -> Result<Self> {
-        need!((1..=MAX_PARTS).contains(&blocks.len()), "Expected 1 to {MAX_PARTS} parts of Lean definitions");
-        let (mut text, mut parts) = (vec![], vec![]);
-        for (name, block) in PARTS.iter().zip(&blocks) {
-            need!(block.len() <= ipfs::MAX_BLOCK, "Invalid or oversized Lean definitions");
-            let part = unpack(block, MAX_LARGE - text.len())?;
-            parts.push(Part { name, cid: cid(block, Codec::Raw), size: part.len() });
-            text.extend(part);
-        }
-        let ruled = layout(&text)?.iter().map(|part| part.len()).eq(parts.iter().map(|part| part.size));
-        need!(ruled, "These Lean definitions are not cut into their parts where the encoding cuts them");
-        Ok(Self { module: "", encoding: Encoding::V1, parts, blocks })
+        Ok(Self { module: "", encoding: Encoding::V1, parts: listed(&blocks)?, blocks })
     }
+}
+
+/// The parts in these blocks of the second encoding, for a model or a library. They must end where `layout` ends
+/// them, so that nobody can list the same text in other pieces.
+fn listed(blocks: &[Vec<u8>]) -> Result<Vec<Part>> {
+    need!((1..=MAX_PARTS).contains(&blocks.len()), "Expected 1 to {MAX_PARTS} parts of Lean definitions");
+    let (mut text, mut parts) = (vec![], vec![]);
+    for (name, block) in PARTS.iter().zip(blocks) {
+        need!(block.len() <= ipfs::MAX_BLOCK, "Invalid or oversized Lean definitions");
+        let part = unpack(block, MAX_LARGE - text.len())?;
+        parts.push(Part { name, cid: cid(block, Codec::Raw), size: part.len() });
+        text.extend(part);
+    }
+    let ruled = layout(&text)?.iter().map(|part| part.len()).eq(parts.iter().map(|part| part.size));
+    need!(ruled, "These Lean definitions are not cut into their parts where the encoding cuts them");
+    Ok(parts)
+}
+
+/// A library: what proofs need and rules do not, such as theorems. It is more text of the kind that a model in
+/// several parts has, in parts that are cut and limited in the same way, and it rests on such a model or on
+/// another library. A proof-v3 names a library by the CID of its list of links. A rule never does, so no
+/// library is part of what a rule means.
+#[derive(Debug, Clone)]
+pub struct Library {
+    /// The CID of what it rests on: a model in several parts, or the library below.
+    base: String,
+    parts: Vec<Part>,
+    blocks: Vec<Vec<u8>>,
+}
+
+impl PartialEq for Library {
+    fn eq(&self, other: &Self) -> bool {
+        self.base == other.base && self.parts == other.parts
+    }
+}
+
+impl Eq for Library {}
+
+impl Library {
+    /// The library in these parts, on the model or library with this CID. The CIDs and sizes follow from the bytes.
+    pub fn new(base: &str, blocks: Vec<Vec<u8>>) -> Result<Self> {
+        need!(valid(base, Codec::Dag), "A library rests on a model or a library, which a DAG-CBOR CID names");
+        Ok(Self { base: base.into(), parts: listed(&blocks)?, blocks })
+    }
+
+    pub fn base(&self) -> &str {
+        &self.base
+    }
+
+    /// In decompression order.
+    pub fn parts(&self) -> &[Part] {
+        &self.parts
+    }
+
+    /// The compressed blocks themselves.
+    pub fn blocks(&self) -> &[Vec<u8>] {
+        &self.blocks
+    }
+
+    /// The text that Lean loads.
+    pub fn text(&self) -> Result<Vec<u8>> {
+        self.blocks.iter().map(|block| unpack(block, MAX_LARGE)).collect::<Result<Vec<_>>>().map(|all| all.concat())
+    }
+}
+
+/// A library of a proof as the checker gets it: under the CID of its list of links.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Layer {
+    pub cid: String,
+    pub library: Arc<Library>,
 }
 
 /// Whole lines of at most step bytes in each part. A longer line is a part of its own.
@@ -404,6 +492,46 @@ mod tests {
         let half = deflate(&line[MAX_LARGE / 2..], 9);
         assert!(large(std::slice::from_ref(&half)).is_ok());
         assert_eq!(large(&[half.clone(), half]).unwrap_err().text, "Invalid or oversized Lean definitions");
+    }
+
+    #[test]
+    fn a_library_has_the_parts_and_limits_of_a_model() {
+        let base = crate::identity::model_cid(large(&cut(b"model\n").unwrap()).unwrap().own().unwrap());
+        let text = noise(2500);
+        let blocks = cut(&text).unwrap();
+        let library = Library::new(&base, blocks.clone()).unwrap();
+        assert_eq!((library.base(), library.parts().len(), library.blocks()), (&base[..], 3, &blocks[..]));
+        assert_eq!(library.text().unwrap(), text);
+        let same: Vec<_> = large(&blocks).unwrap().own().unwrap().parts.clone();
+        assert_eq!(library.parts(), same);
+        let error = |blocks: &[Vec<u8>]| Library::new(&base, blocks.to_vec()).unwrap_err().text;
+        // At most sixteen parts of at most 1 MiB, and 96 MiB of text.
+        let many: Vec<_> = noise((16 << 10) + 1).chunks(1 << 20).map(|part| deflate(part, 9)).collect();
+        assert_eq!(error(&many), "Expected 1 to 16 parts of Lean definitions");
+        assert_eq!(error(&[]), "Expected 1 to 16 parts of Lean definitions");
+        assert!(Library::new(&base, many[..16].to_vec()).is_ok());
+        assert_eq!(error(&[deflate(&noise(2048), 9)]), "Invalid or oversized Lean definitions");
+        let mut line = vec![b'x'; MAX_LARGE + 1];
+        *line.last_mut().unwrap() = b'\n';
+        assert_eq!(error(&[deflate(&line, 9)]), "Invalid or oversized Lean definitions");
+        // The one way to cut the text, in whole lines.
+        let moved = [blocks[0].clone(), blocks[2].clone(), blocks[1].clone()];
+        assert!(error(&moved).contains("not cut into their parts"));
+        assert!(error(&[deflate(b"a\nb", 9)]).contains("whole lines"));
+        // Other parts or another base are another library.
+        let swapped = Library::new(&base, vec![blocks[1].clone(), blocks[0].clone(), blocks[2].clone()]).unwrap();
+        let other = Library::new(&crate::identity::library_cid(&library), blocks.clone()).unwrap();
+        assert!(library != swapped && library != other);
+        let keys = [&library, &swapped, &other].map(crate::identity::library_cid);
+        assert!(keys[0] != keys[1] && keys[0] != keys[2] && keys[1] != keys[2]);
+        // It rests on a list of links, which a DAG-CBOR CID names.
+        for bad in ["", "other", &library.parts()[0].cid] {
+            assert!(Library::new(bad, blocks.clone()).is_err(), "{bad}");
+        }
+        assert_eq!(
+            Shelf { cid: "CID", path: Path::new("text") }.args(),
+            ["--library", "CID", "text", "100663296", "120000000"].map(OsString::from)
+        );
     }
 
     #[test]

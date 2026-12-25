@@ -6,8 +6,8 @@ use crate::{
     ethereum::Snapshot,
     inputs::{self, Wallet},
     invalid, ipfs,
-    models::Rule,
-    need,
+    models::{Library, Rule},
+    need, property_dag,
     uint::U256,
     verifier::{Claim, MAX_BATCH},
     world::World,
@@ -15,6 +15,7 @@ use crate::{
 use std::{
     collections::{BTreeMap, HashMap},
     rc::Rc,
+    sync::Arc,
 };
 
 const MAX_OFFERS: usize = 4;
@@ -45,6 +46,27 @@ fn offers(world: &dyn World, prop: &str, code: &[u8], chosen: Option<&str>, visi
     })
 }
 
+/// The libraries that the proof in this block names, from the model of the rule upwards. Their blocks are fetched
+/// like those of a model. A proof-v2 names none. Only the proof that answers the question can name one: a premise
+/// cannot, and a rule with code:SLOT inputs has a linked proof.
+fn libraries(world: &dyn World, rule: &Rule, block: &[u8], premise: bool) -> Result<Vec<Arc<Library>>> {
+    // The verifier refuses a block that is no proof.
+    let Ok(raw) = composition::unpack(block) else { return Ok(vec![]) };
+    let Some(named) = composition::library(&raw)? else { return Ok(vec![]) };
+    let (paths, _) = inputs::split(&inputs::names(rule)?);
+    need!(
+        !premise && paths.is_empty(),
+        "A proof that names a library cannot be a premise or answer a rule with code:SLOT inputs yet"
+    );
+    property_dag::libraries(&|key, limit| world.get(key, limit), &named, rule)
+}
+
+/// The claim that this block proves the rule for one contract, with the libraries that the proof names.
+pub fn claim(world: &dyn World, rule: &Rule, block: Vec<u8>) -> Result<Claim> {
+    let libraries = libraries(world, rule, &block, false)?;
+    Ok(Claim { positions: vec![0], rule: rule.clone(), proof: block, libraries })
+}
+
 /// Compressed proofs that many facts can share.
 type Blocks = Rc<Vec<Vec<u8>>>;
 /// A fact is identified by its property and ordered positions in the wallet's observations.
@@ -61,6 +83,8 @@ struct Search<'a> {
     /// Published proofs by property and code.
     cache: HashMap<(String, Vec<u8>), Blocks>,
     steps: usize,
+    /// Whether the user has chosen the proof that answers the question. Then they learn why its library fails.
+    chosen: bool,
 }
 
 impl Search<'_> {
@@ -125,10 +149,17 @@ impl Search<'_> {
             return Ok(true);
         }
         self.steps += 1;
+        let top = *fact == self.target;
+        let libraries = match libraries(self.world, &self.rules[&fact.0], block, !top) {
+            Ok(libraries) => libraries,
+            Err(err) if self.chosen && top => return Err(err),
+            Err(_) => return Ok(true),
+        };
         let Ok(needed) = self.dependencies(fact, block) else { return Ok(true) };
         let active = [active, std::slice::from_ref(fact)].concat();
         self.extend(&needed, &active, plan.clone(), &mut |search, mut extended| {
-            let claim = Claim { positions: fact.1.clone(), rule: search.rules[&fact.0].clone(), proof: block.to_vec() };
+            let (positions, rule) = (fact.1.clone(), search.rules[&fact.0].clone());
+            let claim = Claim { positions, rule, proof: block.to_vec(), libraries: libraries.clone() };
             extended.push((fact.clone(), claim));
             visit(search, extended)
         })
@@ -153,11 +184,8 @@ pub fn resolve(
     visit: Visit<Vec<Claim>>,
 ) -> Result {
     let chosen = match proof {
-        // A local proof is self-contained. No dependency lookup is permitted.
-        Some(Proof::Block(block)) => {
-            let claim = Claim { positions: vec![0], rule: rule.clone(), proof: block.clone() };
-            return visit(vec![claim]).map(|_| ());
-        }
+        // A local proof has no premises, so none is looked up. A library that it names is fetched like a model.
+        Some(Proof::Block(block)) => return visit(vec![claim(world, rule, block.clone())?]).map(|_| ()),
         Some(Proof::Cid(key)) => Some(key.as_str()),
         None => None,
     };
@@ -170,6 +198,7 @@ pub fn resolve(
         rules: BTreeMap::from([(prop.to_string(), rule.clone())]),
         cache: HashMap::new(),
         steps: 0,
+        chosen: chosen.is_some(),
     };
     let (mut tried, mut replays, mut stopped) = (0, 0, None);
     let result = offers(world, prop, &codes[0], chosen, &mut |block| {
@@ -424,12 +453,95 @@ mod tests {
             result.map(|()| found)
         };
         let claims = ask(&Proof::Block(b"any".to_vec())).unwrap();
-        assert_eq!(claims, [Claim { positions: vec![0], rule: rule.clone(), proof: b"any".to_vec() }]);
+        assert_eq!(claims, [Claim::new(vec![0], rule.clone(), b"any".to_vec())]);
         assert!(world.calls.take().is_empty());
         let absent = cid(b"absent", Codec::Raw);
         let err = ask(&Proof::Cid(absent.clone())).unwrap_err();
         assert_eq!(err.text, format!("Fetching proof {absent} failed. No block {absent}"));
         assert_eq!(world.calls.take(), [format!("get {absent}")]);
+    }
+
+    /// A rule on a model in several parts with these inputs, a library on the model, and a proof that names it.
+    fn shelved(world: &mut Fake, table: &str) -> (String, Rule, Arc<Library>, Vec<u8>) {
+        let rule = crate::models::pin_large(table, crate::models::cut(b"model\n").unwrap()).unwrap();
+        let model = crate::identity::model_cid(rule.own().unwrap());
+        let library = Arc::new(Library::new(&model, crate::models::cut(b"library\n").unwrap()).unwrap());
+        world.block(&library.blocks()[0], Codec::Raw);
+        let named = world.block(&crate::identity::library_manifest(&library), Codec::Dag);
+        let first = composition::header(PROXY, "PASS").replace("proof-v2", "proof-v3");
+        let proof = deflate(format!("{first} {named}\n").as_bytes(), 9);
+        (world.publish(&rule), rule, library, proof)
+    }
+
+    #[test]
+    fn the_libraries_of_a_proof_are_fetched_with_it() {
+        let mut world = Fake::new();
+        let (prop, rule, library, proof) = shelved(&mut world, "predicate-v2\n");
+        let codes = [PROXY.to_vec()];
+        let ask = |world: &Fake, proof: Option<&Proof>| {
+            let mut found = vec![];
+            resolve(world, &prop, &rule, &codes, proof, &mut |claims| {
+                found.push(claims);
+                Ok(true)
+            })
+            .map(|()| found)
+        };
+        // A proof in a file, a proof that the user names, and one that an index lists.
+        let expected =
+            Claim { positions: vec![0], rule: rule.clone(), proof: proof.clone(), libraries: vec![library.clone()] };
+        assert_eq!(ask(&world, Some(&Proof::Block(proof.clone()))).unwrap(), [[expected.clone()]]);
+        let key = world.offer(&prop, PROXY, &proof);
+        world.calls.take();
+        assert_eq!(ask(&world, Some(&Proof::Cid(key.clone()))).unwrap(), [[expected.clone()]]);
+        let named = crate::identity::library_cid(&library);
+        let fetched = [format!("get {key}"), format!("get {named}"), format!("get {}", library.parts()[0].cid)];
+        assert_eq!(world.calls.take(), fetched);
+        assert_eq!(ask(&world, None).unwrap(), [[expected.clone()]]);
+        assert_eq!(claim(&world, &rule, proof.clone()).unwrap(), expected);
+        // A proof-v2 names no library, and nothing is fetched for it.
+        let plain = deflate(format!("{}\n", composition::header(PROXY, "PASS")).as_bytes(), 9);
+        world.calls.take();
+        assert_eq!(claim(&world, &rule, plain.clone()).unwrap(), Claim::new(vec![0], rule.clone(), plain));
+        assert!(world.calls.take().is_empty());
+        // Without a block of the library there is no claim. The user learns why if the proof is theirs, and a proof
+        // of an index is left out like any other bad one.
+        world.blocks.borrow_mut().remove(&library.parts()[0].cid);
+        let missing = format!("No block {}", library.parts()[0].cid);
+        assert_eq!(ask(&world, Some(&Proof::Block(proof.clone()))).unwrap_err().text, missing);
+        assert_eq!(ask(&world, Some(&Proof::Cid(key))).unwrap_err().text, missing);
+        assert_eq!(claim(&world, &rule, proof.clone()).unwrap_err().text, missing);
+        assert!(ask(&world, None).unwrap().is_empty());
+        // The same proof for a rule on the definitions of the program.
+        let old = Rule::plain("predicate-v1\n");
+        let error = claim(&world, &old, proof).unwrap_err().text;
+        assert_eq!(error, "This proof names a library. Only a rule on a model in several parts can have such a proof");
+    }
+
+    #[test]
+    fn a_proof_with_a_library_is_no_part_of_a_linked_proof() {
+        let refused = "A proof that names a library cannot be a premise or answer a rule with code:SLOT inputs yet";
+        // A rule with another contract among its inputs has a linked proof, and that names no library.
+        let mut other = Fake::new();
+        let (prop, rule, _, proof) = shelved(&mut other, "predicate-v1 code:1\n");
+        assert_eq!(claim(&other, &rule, proof.clone()).unwrap_err().text, refused);
+        let codes = [PROXY.to_vec(), IMPL.to_vec()];
+        let chosen = Proof::Cid(other.offer(&prop, PROXY, &proof));
+        let mut never = |claims: Vec<Claim>| panic!("{claims:?}");
+        assert_eq!(resolve(&other, &prop, &rule, &codes, Some(&chosen), &mut never).unwrap_err().text, refused);
+        other.calls.take();
+        assert!(resolve(&other, &prop, &rule, &codes, None, &mut never).is_ok());
+        assert!(!other.calls.take().iter().any(|call| call.starts_with("rule ")));
+        // Nor is such a proof a premise of one.
+        let mut world = world();
+        let (leaf, _, _, proof) = shelved(&mut world, "predicate-v2\n");
+        let first = format!("{} - 0:{leaf}\n", composition::header(PROXY, "LINK"));
+        let top = world.offer(&key("target"), PROXY, &deflate(first.as_bytes(), 9));
+        world.offer(&leaf, PROXY, &proof);
+        let target = key("target");
+        for chosen in [None, Some(Proof::Cid(top))] {
+            let found = resolve(&world, &target, &world.rules[&target], &[PROXY.to_vec()], chosen.as_ref(), &mut never);
+            assert!(found.is_ok(), "{found:?}");
+        }
     }
 
     #[test]

@@ -135,6 +135,28 @@ The list is built from `List.cons` and `List.nil`, and `n` is the byte as a lite
 
 A rule about plain bytes takes scalar inputs like any other rule. It takes no `code:SLOT` input yet and cannot use or be a premise of a [linked proof](#compose-proofs). If your project has a model of its own, use `ByteArray` in a definition of the model file, so that the model declares what the bytes are written with.
 
+## Proofs with a library
+
+A proof table holds 1 MiB. A proof about a real contract in a large model needs more: lemmas about the model, and definitions that only proofs use. They go into a [library](ipfs.md#libraries-of-theorems), which the proof names by its CID. A library is for a rule on a [model in several parts](ipfs.md#models-in-several-parts), and neither `ethotype.toml` nor `ethotype publish proof` writes one yet. The lower-level tools do, from trusted local sources:
+
+```sh
+# The model as text, and the lemmas that a proof needs. Name the theorems. What they use comes along.
+ethotype lean-export --define-large Model.lean model.ndjson
+ethotype lean-export --large Model.lean model.ndjson --define-library Lemmas.lean lemmas.ndjson Lemmas.sized Lemmas.other
+
+# The blocks to pin: parts/part-00.zlib, … and parts/library.cbor. Prints the CID of the library.
+model=$(ethotype lean-export --cut model.ndjson model-parts)
+ethotype lean-export --cut-library lemmas.ndjson "$model" parts
+
+# A proof that imports Lemmas.lean, and the check that a wallet's Lean runs.
+ethotype lean-export --large Model.lean model.ndjson --library Lemmas.lean lemmas.ndjson rule.expr runtime.hex Proof.lean proof.pcc
+ethotype lean-check --large model.ndjson --library lemmas.ndjson verify rule.expr runtime.hex proof.pcc
+```
+
+`Lemmas.lean` imports the model file, and `Proof.lean` imports `Target` and `Lemmas`. The library gets the named declarations and everything that they use, with the proofs of the theorems, and leaves out what the model and `Init` and `Std` declare. For a second library on the first, repeat `--library SOURCE TEXT` in order, and give `--cut-library` the CID of the library below. Four are the most.
+
+A library declares only names that are new, so keep its names apart from those of the model. It has no axiom and nothing that Lean compiles without the kernel: `sorry`, `native_decide`, `partial` and `unsafe` definitions and `opaque` constants stay out. The tools refuse most of this when they write the library, and the wallet refuses a proof that uses the rest. The proof is a `proof-v3`, and `proof.pcc` is its text. A wallet takes it compressed with zlib, as a file or as a raw block: pin that block and the blocks of the library on your node and give the wallet the CID with `--proof`. No command adds such a proof to a [proof index](ipfs.md#proof-indexes) yet, and it has no `--using` premises.
+
 ## Add deployment or wallet inputs
 
 Declare up to eight distinct sources. For each scalar source, append a `Nat` argument to the Lean definition after the contract, in the same order. Scalar values are unsigned 256-bit integers. The [owner example](../examples/owner-check/) includes the full project and a reusable developer proof.
