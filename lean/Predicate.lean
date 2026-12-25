@@ -1,5 +1,4 @@
 import PccCodec
-import Bytecode
 
 /- The only untrusted inputs are runtime bytes and a backwards-referencing
    expression table. No source, declaration, tactic, or module comes from it. -/
@@ -10,7 +9,13 @@ namespace PCC
 -- separately so that leading zero bytes are part of the checked target.
 def maxRuntimeBytes := 24576
 
-def readRuntime (path : String) : IO Demo.Code := do
+-- The two fields of Demo.Code. The checker builds every term of the model by name and uses none of its
+-- types, so it compiles without a model.
+structure Runtime where
+  size : Nat
+  bytes : Nat
+
+def readRuntime (path : String) : IO Runtime := do
   let limit := 2 * maxRuntimeBytes + 4  -- optional 0x and CRLF
   let data ← IO.FS.withFile path .read fun handle => handle.read (limit + 1).toUSize
   if data.size > limit then throw <| IO.userError "runtime file too large"

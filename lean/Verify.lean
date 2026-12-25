@@ -11,7 +11,7 @@ elab "keepImports%" : term => do
   imported.set (← getEnv).importEnv?
   return mkConst ``Unit.unit
 
-private def codeTerm (code : Demo.Code) :=
+private def codeTerm (code : Runtime) :=
   mkApp2 (mkConst `Demo.Code.mk) (mkRawNatLit code.size) (mkRawNatLit code.bytes)
 
 private structure Evidence where
@@ -20,7 +20,7 @@ private structure Evidence where
   terms : Array Expr
   proof : Expr
 
-private def readEvidence (path : String) (code : Demo.Code) (digest : String)
+private def readEvidence (path : String) (code : Runtime) (digest : String)
     (linked := false) : IO Evidence := do
   let (header, rows) ← readTable path proofBytes
   -- Each of up to eight references adds a selector and a predicate CID.
@@ -144,7 +144,7 @@ private def readGraph (path : String) : IO (List Node) := do
   return nodes
 
 private structure Subject where
-  code : Demo.Code
+  code : Runtime
   digest : String
   term : Expr
 

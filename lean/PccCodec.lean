@@ -1,8 +1,13 @@
+import Std
+import Lean.Elab.BuiltinTerm
 import Lean.Environment
 import Lean.Util.FoldConsts
 
 /- Shared expression tables and guard instructions. The verifier chooses
-   the model, goal and size bounds. No producer modules are imported. -/
+   the model, goal and size bounds. No producer modules are imported.
+
+   The first two imports are those of Bytecode.lean. A model that the checker loads is compared with
+   the constants that the checker has itself. These stay the same with and without a compiled model. -/
 open Lean
 namespace PCC
 
