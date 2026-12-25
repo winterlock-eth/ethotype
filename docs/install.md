@@ -55,6 +55,12 @@ Ethotype uses the proxy in `HTTPS_PROXY`, `HTTP_PROXY` or `ALL_PROXY`, in capita
 
 Ethotype trusts the certificate authorities that Mozilla trusts, not those of your system. If your network has its own authority, set `SSL_CERT_FILE` to a PEM file with its certificate.
 
+## Checked models and libraries
+
+Ethotype [keeps each model in several parts and each library that the kernel has checked](ipfs.md#checked-once-then-kept) in `~/.cache/ethotype-lean`, beside the compiled Lean files of the checker, which take 6 MB. Later checks then take seconds and not a minute. A kept model or library takes about two thirds of the size of its text. For the proof of a real wallet contract that is 5 MB for the model and 62 MB for the library.
+
+Nothing removes these files. Every model and library that you check adds its own, and a version of Ethotype with other Lean files starts a new folder there and leaves the old one. Delete `~/.cache/ethotype-lean` when you want the space back. That is safe at any time: the next check compiles and checks again what it needs. To keep nothing there at all, set `ETHOTYPE_NO_CACHE=1`.
+
 ## Temporary files
 
 Lean gets the files for each check in a private folder below `TMPDIR`, normally `/tmp`. Ethotype refuses a place where other users could replace them, such as a folder with mode 777. Empty volumes in Kubernetes are mounted like that. Then set `TMPDIR` to a folder of your own.

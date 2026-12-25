@@ -90,12 +90,6 @@ fn text(path: &Path) -> Result<Vec<u8>> {
     sys::read_limited(path, models::MAX_LARGE)?.ok_or_else(|| invalid!("{} exceeds 96 MiB", path.display()))
 }
 
-/// The CID of the model in several parts with this text.
-fn model_cid(definitions: &Path) -> Result<String> {
-    let rule = models::pin_large("predicate-v1\n", models::cut(&text(definitions)?)?)?;
-    Ok(identity::model_cid(models::select(&rule)?))
-}
-
 /// The libraries in these texts, one on the other, on the model in several parts with that text. They are cut
 /// and named as a wallet finds them in their blocks.
 fn layers(definitions: Option<&Paths<1>>, texts: &[&Path]) -> Result<Vec<Layer>> {
@@ -106,7 +100,7 @@ fn layers(definitions: Option<&Paths<1>>, texts: &[&Path]) -> Result<Vec<Layer>>
         return Err(invalid!("A library needs a model in several parts. Name it with --large before --library"));
     };
     need!(texts.len() <= models::MAX_LIBRARIES, "A proof names at most {} libraries", models::MAX_LIBRARIES);
-    let (mut below, mut layers) = (model_cid(model)?, vec![]);
+    let (mut below, mut layers) = (identity::large_cid(&text(model)?)?, vec![]);
     for path in texts {
         let library = Arc::new(Library::new(&below, models::cut(&text(path)?)?)?);
         below = identity::library_cid(&library);

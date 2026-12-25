@@ -1,10 +1,14 @@
 //! Ask the unmodified verifier in a fresh private folder. A compiler error, crash or timeout must never be confused
 //! with a checked negative result.
-use super::{Limit, Log, modules};
+use super::{
+    Limit, Log,
+    layers::{self, Source},
+    modules,
+};
 use crate::{
     content::{hex, sha256},
     error::Result,
-    invalid,
+    identity, invalid,
     models::{self, Encoding, Export, Layer, Rule, Shelf},
     need,
     sys::{self, Limits, TempDir},
@@ -18,10 +22,11 @@ use std::{
 /// macOS cannot limit address space. Lean's own -M limit applies everywhere.
 const LIMITS: Limits = Limits { cpu_seconds: Some(35), memory: Some(6 << 30) };
 const MEMORY_MB: u64 = 3072;
-/// For a rule on a model in several parts. The address space is twice Lean's own limit, as above.
+/// For a rule on a model in several parts, if the kernel replays the text of the model. The address space is twice
+/// Lean's own limit, as above.
 const LARGE: Limits =
     Limits { cpu_seconds: Some(models::LARGE_CPU_SECONDS), memory: Some(models::LARGE_MEMORY_MB << 21) };
-/// For a proof that names a library, which is loaded on such a model.
+/// For a proof that names a library, which is loaded on such a model, if the kernel replays the text of a library.
 const SHELVED: Limits =
     Limits { cpu_seconds: Some(models::LIBRARY_CPU_SECONDS), memory: Some(models::LIBRARY_MEMORY_MB << 21) };
 
@@ -53,7 +58,6 @@ pub fn ask(question: Question, definitions: Option<Export>, log: &mut Log, limit
         sys::create_new(&path, data)?;
         Ok(path.into())
     };
-    let mut own = definitions.map(|export| (export.path.to_path_buf(), export.encoding));
     let (action, mut args) = match question {
         Question::Inspect { name, .. } => ("inspect", name.map(OsString::from).into_iter().collect()),
         Question::Proof { action, code, proof, values, .. } => {
@@ -67,17 +71,22 @@ pub fn ask(question: Question, definitions: Option<Export>, log: &mut Log, limit
         }
         Question::Link { action, folder } => (action, vec![folder.into()]),
     };
+    // The definitions of the rule, if they are no installed model: those that the caller names by a file, or
+    // else the rule's own, whose text is written once Lean is known to need it.
+    let mut own = definitions.map(|export| (export.path.to_path_buf(), export.encoding));
+    let mut linked = None;
     let module = match question {
         Question::Inspect { rule, .. } | Question::Proof { rule, .. } => {
             args.insert(0, file("predicate.expr", rule)?);
-            own = own.or(models::stage(rule, work.path())?);
+            linked = rule.own().filter(|_| own.is_none()).map(|model| (rule, model));
             let model = models::select(rule)?;
-            if own.is_some() { "Bytecode" } else { model.module }
+            if own.is_some() || linked.is_some() { "Bytecode" } else { model.module }
         }
         Question::Link { .. } => "Bytecode",
     };
     // A model in several parts rests on Init and Std alone. Lean loads those for the kernel by itself.
-    let large = matches!(own, Some((_, Encoding::V1)));
+    let encoding = own.as_ref().map(|(_, encoding)| *encoding).or(linked.map(|(_, model)| model.encoding));
+    let large = encoding == Some(Encoding::V1);
     // The libraries of a proof follow such a model, each as a text of its own.
     let libraries = match question {
         Question::Proof { libraries, .. } => libraries,
@@ -85,32 +94,81 @@ pub fn ask(question: Question, definitions: Option<Export>, log: &mut Log, limit
     };
     need!(libraries.is_empty() || large, "A library needs a rule on a model in several parts");
     need!(libraries.len() <= models::MAX_LIBRARIES, "A proof names at most {} libraries", models::MAX_LIBRARIES);
-    let mut shelves = vec![];
-    for (at, layer) in libraries.iter().enumerate() {
-        shelves.push(PathBuf::from(file(&format!("library-{at}.ndjson"), &layer.library.text()?)?));
+    let checker = modules::stage(work.path(), log, limit)?;
+    // Such a model and its libraries are layers. A check keeps those that it replays as modules, and the next
+    // check gets the modules in place of the texts. A layer is known by the CID of its list of links.
+    let mut model = None;
+    if let (true, Some(_), Some((_, linked))) = (large, &checker, linked) {
+        model = Some(identity::model_cid(linked));
+    } else if let (true, Some(_), Some((path, _))) = (large, &checker, &own) {
+        // Lean gets a copy of the file of a caller, so that it reads the text that this CID is of. A text that
+        // has no parts, and so no CID, is left to Lean as it is.
+        let text = sys::read_limited(path, models::MAX_LARGE).ok().flatten();
+        if let Some((cid, text)) = text.and_then(|text| Some((identity::large_cid(&text).ok()?, text))) {
+            own = Some((file("model.ndjson", &text)?.into(), Encoding::V1));
+            model = Some(cid);
+        }
     }
-    modules::stage(work.path(), log, limit)?;
+    let staged = layers::stage(checker.as_deref(), &chain(model, libraries), work.path(), log, limit)?;
+    let source = |at: usize| staged.sources.get(at).unwrap_or(&Source::Replay(None));
+    let replayed = |at: usize| !matches!(source(at), Source::Kept(_));
+    if let Some((rule, _)) = linked.filter(|_| replayed(0)) {
+        own = models::stage(rule, work.path())?;
+    }
     // Importing takes longest, so Lean imports the model once, for the compiled verifier
     // and for the kernel. The model must come first. -t0 is the default of importModules.
     let program = file("Check.lean", format!("import {module}\nimport Verify\nexample := keepImports%\n").as_bytes())?;
     let mut command = toolchain::command("lean")?;
     super::imports(&mut command, work.path())?;
     command.current_dir(work.path());
-    let (memory, limits) = match (libraries.is_empty(), large) {
-        (false, _) => (models::LIBRARY_MEMORY_MB, SHELVED),
-        (true, true) => (models::LARGE_MEMORY_MB, LARGE),
-        (true, false) => (MEMORY_MB, LIMITS),
+    // The large limits are for the kernel that replays a text. A check that imports every layer has the usual
+    // ones, and room for the modules, which Lean maps into its memory.
+    let (memory, limits) = match ((1..=libraries.len()).any(replayed), large && replayed(0)) {
+        (true, _) => (models::LIBRARY_MEMORY_MB, SHELVED),
+        (false, true) => (models::LARGE_MEMORY_MB, LARGE),
+        (false, false) => {
+            let memory = MEMORY_MB + staged.kept.div_ceil(1 << 20);
+            (memory, Limits { memory: Some(memory << 21), ..LIMITS })
+        }
     };
     command.args(["-t0", "-M", &memory.to_string(), "-j1", "-s", "65536", "--run"]).arg(program);
-    if let Some((path, encoding)) = &own {
-        command.args(Export { path, encoding: *encoding }.args());
+    match (source(0), &own) {
+        (Source::Kept(name), _) if large => drop(command.args(["--kept", name])),
+        (source, Some((path, encoding))) => {
+            command.args(Export { path, encoding: *encoding }.args()).args(source.keep());
+        }
+        (_, None) => {}
     }
-    for (layer, path) in libraries.iter().zip(&shelves) {
-        command.args(Shelf { cid: &layer.cid, path }.args());
+    for (at, layer) in libraries.iter().enumerate() {
+        match source(at + 1) {
+            Source::Kept(name) => drop(command.args(["--kept-library", &layer.cid, name])),
+            source => {
+                let path = PathBuf::from(file(&format!("library-{at}.ndjson"), &layer.library.text()?)?);
+                command.args(Shelf { cid: &layer.cid, path: &path }.args()).args(source.keep());
+            }
+        }
     }
     let (status, output) = log.run(command.arg(module).arg(action).args(args), limit, limits, true)?;
     need!(status.success(), "Lean did not accept this. It ended with {status}");
-    answer(action, &output).ok_or_else(|| invalid!("Lean gave an unexpected answer"))
+    let answer = answer(action, &output).ok_or_else(|| invalid!("Lean gave an unexpected answer"))?;
+    // Only now: every layer that Lean replayed has passed, within the limits of one check.
+    staged.keep();
+    Ok(answer)
+}
+
+/// The CIDs that the layers of a check are kept under: the model in several parts, and each library on it as long
+/// as it rests on the layer before. They follow from the blocks, like the texts that Lean gets. So a kept module
+/// is of exactly the text that Lean would replay in its place, on exactly these layers below.
+fn chain(model: Option<String>, libraries: &[Layer]) -> Vec<String> {
+    let mut cids: Vec<String> = model.into_iter().collect();
+    for layer in libraries {
+        let cid = identity::library_cid(&layer.library);
+        if cids.last().is_none_or(|below| layer.library.base() != below) || cid != layer.cid {
+            break;
+        }
+        cids.push(cid);
+    }
+    cids
 }
 
 /// The only outputs that count, after a clean end of Lean.
@@ -131,6 +189,37 @@ fn answer(action: &str, output: &[u8]) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::models::Library;
+    use std::sync::Arc;
+
+    #[test]
+    fn a_layer_is_kept_under_the_cid_of_its_own_chain() {
+        let model = identity::large_cid(b"model\n").unwrap();
+        let on = |base: &str, text: &[u8]| {
+            let library = Arc::new(Library::new(base, models::cut(text).unwrap()).unwrap());
+            Layer { cid: identity::library_cid(&library), library }
+        };
+        let low = on(&model, b"low\n");
+        let top = on(&low.cid, b"top\n");
+        let cids = |model: Option<&String>, libraries: &[&Layer]| {
+            chain(model.cloned(), &libraries.iter().map(|&layer| layer.clone()).collect::<Vec<_>>())
+        };
+        let only = std::slice::from_ref::<String>;
+        assert_eq!(cids(Some(&model), &[&low, &top]), [model.clone(), low.cid.clone(), top.cid.clone()]);
+        assert_eq!(cids(Some(&model), &[]), only(&model));
+        // The same texts on something else are other layers, with other CIDs.
+        let other = identity::large_cid(b"other\n").unwrap();
+        assert!(on(&other, b"low\n").cid != low.cid && on(&on(&other, b"low\n").cid, b"top\n").cid != top.cid);
+        // No module stands for a library that does not rest on the layer before it, or for one above it. The
+        // kernel replays those, and Lean has their CIDs as the program found them.
+        assert_eq!(cids(Some(&other), &[&low, &top]), only(&other));
+        assert_eq!(cids(Some(&model), &[&top, &low]), only(&model));
+        assert_eq!(cids(Some(&model), &[&low, &low, &top]), [model.clone(), low.cid.clone()]);
+        // Nor for a library under another CID than its own, or on a model without one.
+        let named = Layer { cid: top.cid.clone(), library: low.library.clone() };
+        assert_eq!(cids(Some(&model), &[&named]), only(&model));
+        assert!(cids(None, &[&low, &top]).is_empty());
+    }
 
     #[test]
     fn only_exact_answers_count() {

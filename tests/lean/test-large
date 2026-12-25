@@ -314,6 +314,9 @@ def budget(work, three):
             (check, model.copy(table, twice), three, work / "slower.zlib", "PASS"),
             (check, model.copy(table, eight), three, work / "slower.zlib", "UNKNOWN"),
             (refuse, None)]))
+    # A check keeps a model that the kernel has replayed for the next check, see test-cache. Not this one.
+    refused = cid(large_model_block(large_blocks(eight)), DAG)
+    assert not list((Path.home() / ".cache/ethotype-lean").glob(f"*/layers-*/{refused}*/*.olean")), refused
 
 
 if __name__ == "__main__":

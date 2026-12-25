@@ -97,6 +97,12 @@ pub fn model_cid(model: &Model) -> String {
     cid(&manifest(model), Codec::Dag)
 }
 
+/// The CID of the model in several parts with this text, which says where its parts end.
+pub fn large_cid(text: &[u8]) -> Result<String> {
+    let rule = models::pin_large("predicate-v1\n", models::cut(text)?)?;
+    Ok(model_cid(models::select(&rule)?))
+}
+
 /// The block behind a property CID links exactly two things.
 pub fn root(model: &str, expression: &str) -> Vec<u8> {
     [&b"\xa2\x65model"[..], &link(model), b"\x69predicate", &link(expression)].concat()

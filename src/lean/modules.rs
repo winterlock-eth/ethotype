@@ -2,6 +2,7 @@
 //!
 //! Compiling them takes seconds, so they are cached. The key covers the sources and the pinned toolchain, and every
 //! version of Ethotype with the same files shares the result. No user sources, statements or verdicts enter the cache.
+//! The folder of a key also holds the layers that this checker has replayed, see `layers`.
 use super::{Limit, Log, compiler};
 use crate::{
     content::{hex, sha256},
@@ -62,7 +63,7 @@ fn compile_into(out: &Path, log: &mut Log, limit: Limit) -> Result {
 }
 
 /// Say it once, however many proofs a command checks.
-fn refuse(reason: &str, log: &mut Log) {
+pub(super) fn refuse(reason: &str, log: &mut Log) {
     static SAID: Mutex<Vec<String>> = Mutex::new(vec![]);
     if matches!(log, Log::Live) {
         let mut said = SAID.lock().unwrap_or_else(|broken| broken.into_inner());
@@ -106,20 +107,30 @@ pub fn private_cache() {
 
 /// A concurrent first run waits for the same compilation.
 fn lock(cache: &Path, limit: Limit) -> Result<File> {
-    let path = cache.join(".lock");
-    let file = File::options().append(true).create(true).open(&path).map_err(|err| Error::file(&path, err))?;
+    lock_file(&cache.join(".lock"), limit)
+}
+
+/// Wait for a lock on this file, which lasts until the result is dropped or the process ends.
+pub(super) fn lock_file(path: &Path, limit: Limit) -> Result<File> {
+    let file = File::options().append(true).create(true).open(path).map_err(|err| Error::file(path, err))?;
     loop {
         match file.try_lock() {
             Ok(()) => return Ok(file),
-            Err(fs::TryLockError::Error(err)) => return Err(Error::file(&path, err)),
+            Err(fs::TryLockError::Error(err)) => return Err(Error::file(path, err)),
             Err(fs::TryLockError::WouldBlock) if limit.left().is_zero() => return Err(limit.passed()),
             Err(fs::TryLockError::WouldBlock) => thread::sleep(Duration::from_millis(20)),
         }
     }
 }
 
+/// Whether this is a plain directory of this user that nobody else can read or change.
+pub(super) fn private(folder: &Path) -> bool {
+    fs::symlink_metadata(folder).is_ok_and(|info| info.is_dir() && info.uid() == sys::uid() && info.mode() & 0o077 == 0)
+}
+
 /// Read the modules from the cache. build fills a new folder. An error of kind Os means that the cache is unusable.
-fn load(cache: &Path, limit: Limit, build: impl FnOnce(&Path) -> Result) -> Result<Vec<Vec<u8>>> {
+/// Returns the folder of this checker too.
+fn load(cache: &Path, limit: Limit, build: impl FnOnce(&Path) -> Result) -> Result<(PathBuf, Vec<Vec<u8>>)> {
     let wrong = |text: &str| Error::new(Kind::Os, text);
     let _lock = lock(cache, limit)?;
     let folder = cache.join(key());
@@ -134,8 +145,9 @@ fn load(cache: &Path, limit: Limit, build: impl FnOnce(&Path) -> Result) -> Resu
         sys::create_new(&built.path().join("digests"), sums.join("\n").as_bytes())?;
         fs::rename(built.path(), &folder)?;
     }
-    let info = fs::symlink_metadata(&folder)?;
-    if !info.is_dir() || info.uid() != sys::uid() || info.mode() & 0o077 != 0 {
+    // A folder that is not there is an error of its own.
+    fs::symlink_metadata(&folder)?;
+    if !private(&folder) {
         return Err(wrong("Untrusted cache directory"));
     }
     let sums = folder.join("digests");
@@ -144,35 +156,34 @@ fn load(cache: &Path, limit: Limit, build: impl FnOnce(&Path) -> Result) -> Resu
     if sums.len() != SOURCES.len() {
         return Err(wrong("Incomplete Lean module cache"));
     }
-    SOURCES
-        .iter()
-        .zip(sums)
-        .map(|((name, _), sum)| {
-            let path = olean(&folder, name);
-            if !sys::regular(&path) {
-                return Err(wrong("Invalid module file"));
-            }
-            let data = fs::read(&path).map_err(|err| Error::file(&path, err))?;
-            if hex(&sha256(&data)) == sum { Ok(data) } else { Err(wrong("Damaged module file")) }
-        })
-        .collect()
+    let modules = SOURCES.iter().zip(sums).map(|((name, _), sum)| {
+        let path = olean(&folder, name);
+        if !sys::regular(&path) {
+            return Err(wrong("Invalid module file"));
+        }
+        let data = fs::read(&path).map_err(|err| Error::file(&path, err))?;
+        if hex(&sha256(&data)) == sum { Ok(data) } else { Err(wrong("Damaged module file")) }
+    });
+    Ok((folder.clone(), modules.collect::<Result<_>>()?))
 }
 
-/// Put the compiled modules into work.
-pub fn stage(work: &Path, log: &mut Log, limit: Limit) -> Result {
-    let Some(cache) = cache(log) else { return compile_into(work, log, limit) };
+/// Put the compiled modules into work. Returns the folder of this checker in the cache, if the modules came from
+/// there: a private folder with nothing in it that another Lean or another source of the checker has written.
+pub fn stage(work: &Path, log: &mut Log, limit: Limit) -> Result<Option<PathBuf>> {
+    let Some(cache) = cache(log) else { return compile_into(work, log, limit).map(|()| None) };
     let loaded = load(&cache, limit, |built| {
         log.say("Preparing the installed Lean models for first use…");
         compile_into(built, log, limit)
     });
     match loaded {
-        Ok(modules) => {
-            SOURCES.iter().zip(modules).try_for_each(|((name, _), data)| sys::create_new(&olean(work, name), &data))
+        Ok((folder, modules)) => {
+            let copy = |((name, _), data): (&(&str, &[u8]), Vec<u8>)| sys::create_new(&olean(work, name), &data);
+            SOURCES.iter().zip(modules).try_for_each(copy).map(|()| Some(folder))
         }
         // A missing or unreadable cache must never prevent offline use.
         Err(err) if err.kind == Kind::Os => {
             refuse(&err.text, log);
-            compile_into(work, log, limit)
+            compile_into(work, log, limit).map(|()| None)
         }
         Err(err) => Err(err),
     }
@@ -195,7 +206,7 @@ mod tests {
     fn one_key_for_these_sources() {
         // Worked out apart from this program, the way the first version did in modules.py. It changes with
         // every change to a Lean source, so that a cache from another version is never used.
-        assert_eq!(key(), "b9dd3c79e4b324ae626674f882cc9a35daf9c798d54008df0a596991fb74be3a");
+        assert_eq!(key(), "74ecb0a88dd18165ecd589379fca41f2bebdeb07ed5ab3340a0855ead5915089");
     }
 
     #[test]
@@ -228,9 +239,9 @@ mod tests {
         let never = |_: &Path| -> Result { panic!("built twice") };
         assert!(read(|_| Err(invalid!("does not compile"))).is_err());
         assert_eq!(fs::read_dir(cache).unwrap().count(), 1, "only the lock");
-        assert_eq!(read(build).unwrap()[5], b"Verify");
-        assert_eq!(read(never).unwrap().len(), 6);
+        assert_eq!(read(build).unwrap().1[5], b"Verify");
         let folder = cache.join(key());
+        assert_eq!(read(never).unwrap(), (folder.clone(), SOURCES.map(|(name, _)| name.as_bytes().to_vec()).to_vec()));
         assert_eq!(fs::read_to_string(folder.join("digests")).unwrap().len(), 6 * 65 - 1);
         let module = folder.join("Verify.olean");
         let expect = |text: &str| {

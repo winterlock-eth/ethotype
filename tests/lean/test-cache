@@ -1,0 +1,518 @@
+#!/usr/bin/env -S python3 -IB
+"""The kernel replays a model in several parts or a library once. Later checks import it as a compiled module.
+
+Lean trusts a module that it imports, so a kept module must be the one that a check wrote for exactly this
+layer, in a folder that only the user can change. Check proofs with a new cache, with the cache that those
+checks left, and without a cache: every answer must be the same. Then try what must never change an answer: a
+module that is damaged, cut, empty, moved to another layer or left by a check that was killed, a library whose
+model is gone, a folder that others can write to, and a check that failed, which must leave nothing behind.
+
+One test says where the limit is. Whoever can write into the folder of the cache can write a module there and
+the record that belongs to it, and the program believes both. No comparison can find that. So the program
+uses the folder only if nobody else can change it, and the same forged module shows here that it does not use
+any other folder.
+"""
+from concurrent.futures import ThreadPoolExecutor
+from hashlib import sha256
+import json
+import os
+from pathlib import Path
+import shutil
+import signal
+import stat
+import subprocess
+import sys
+import tempfile
+from threading import Lock
+import time
+import zlib
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "tests/integration"))
+from formats import DAG, cid, large_blocks, large_model_block, library_block, save_copy  # noqa: E402
+
+ETHOTYPE = os.path.abspath(os.environ.get("ETHOTYPE") or ROOT / "target/release/ethotype")
+# Everybody uses the Lean of this machine.
+LEAN = {"ELAN_HOME": os.environ.get("ELAN_HOME", str(Path.home() / ".elan")),
+        "XDG_DATA_HOME": os.environ.get("XDG_DATA_HOME", str(Path.home() / ".local/share"))}
+SOURCES = {
+    "Plain": "namespace Plain\ndef Sized (code : ByteArray) (n : Nat) : Prop := code.size = n\nend Plain\n",
+    # The same definition under another name, so another model. For its type, the kernel derives the names
+    # Other.Tree.rec and Other.Tree.rec_1 itself.
+    "Other": """namespace Other
+inductive Tree where
+  | node : List Tree → Tree
+def Sized (code : ByteArray) (n : Nat) : Prop := code.size = n
+end Other
+""",
+    "Three": "import Plain\ndef Three (code : ByteArray) : Prop := Plain.Sized code 3\n",
+    "Else": "import Other\ndef Else (code : ByteArray) : Prop := Other.Sized code 3\n",
+    "Lemmas": """import Plain
+namespace Lib
+theorem sized (code : ByteArray) (n : Nat) (h : code.size = n) : Plain.Sized code n := h
+theorem other (code : ByteArray) (n m : Nat) (h : code.size = m) (ne : m ≠ n) : ¬ Plain.Sized code n :=
+  fun same => ne (h.symm.trans same)
+end Lib
+""",
+    "Top": """import Lemmas
+namespace Top
+theorem three (code : ByteArray) (h : code.size = 3) : Plain.Sized code 3 := Lib.sized code 3 h
+end Top
+""",
+    # The same names as in Lemmas, with proofs that are none. Lean itself has the axiom sorryAx for them.
+    "Sorry": """import Plain
+namespace Lib
+theorem sized (code : ByteArray) (n : Nat) (h : code.size = n) : Plain.Sized code n := sorryAx _ false
+theorem cheat (code : ByteArray) : Plain.Sized code 3 := sorryAx _ false
+theorem good (code : ByteArray) (h : code.size = 3) : Plain.Sized code 3 := h
+end Lib
+""",
+    "Pass": "import Target\nimport Top\ntheorem certificate : Target.property Target.runtime := Top.three _ (by decide)\n",
+    "Single": "import Target\nimport Lemmas\n"
+              "theorem certificate : Target.property Target.runtime := Lib.sized _ 3 (by decide)\n",
+    "Fail": "import Target\nimport Lemmas\ntheorem certificate : ¬ Target.property Target.runtime :=\n"
+            "  Lib.other _ 3 2 (by decide) (by decide)\n",
+    "Good": "import Target\nimport Sorry\ntheorem certificate : Target.property Target.runtime := Lib.good _ (by decide)\n",
+    # Without a library: what a proof-v2 says.
+    "Alone": "import Target\ntheorem certificate : Target.property Target.runtime := (by decide : Target.runtime.size = 3)\n",
+}
+CODES = {"three": "60f400", "two": "60f4"}
+# A proof of three rows: a theorem of the library about every contract, applied to the bytes.
+CHEAT = b"proof-v3 PASS 0 - -\nc Lib.cheat\nr\na 0 1\n"
+MODULE, RECORD = "module.olean", "record"
+
+
+def settings(home, cwd, off=False):
+    """What the program reads for the user with this home. No test asks anyone for a block: no gateway answers."""
+    env = dict(os.environ, **LEAN, HOME=str(home), TMPDIR=str(home.parent / "tmp"),
+               XDG_CACHE_HOME=str(Path(cwd) / "cache"), ETHOTYPE_GATEWAYS="https://127.0.0.1:1")
+    for name in ("IPFS_PATH", "ETHOTYPE_NO_CACHE", "PCC_NO_CACHE"):
+        env.pop(name, None)
+    return dict(env, ETHOTYPE_NO_CACHE="1") if off else env
+
+
+def run(home, *args, cwd, status=(0,), off=False):
+    done = subprocess.run([ETHOTYPE, *args], cwd=cwd, env=settings(home, cwd, off), capture_output=True, text=True,
+                          timeout=600)
+    assert done.returncode in status, (args, done.returncode, done.stdout[-500:], done.stderr[-1500:])
+    return done
+
+
+def together(*jobs):
+    with ThreadPoolExecutor(3) as pool:
+        return [job.result() for job in [pool.submit(*job) for job in jobs]]
+
+
+def check(home, folder, code, proof, verdict, said=None):
+    """The answer of ethotype check for a copy, which must be this verdict with its status."""
+    status = ("PASS", "FAIL", "UNKNOWN").index(verdict)
+    done = run(home, "check", "rule", code, "--proof", proof, cwd=folder, status=(status,))
+    assert done.stdout.startswith(verdict), (verdict, done.stdout, done.stderr[-800:])
+    # The user reads why every check is slow, if a folder of the cache is the reason, and only then.
+    if said is not None:
+        assert ("Lean models are not cached" in done.stderr) == said, (said, done.stderr[-800:])
+    return done.stdout
+
+
+class Layer:
+    """A model in several parts, or a library on a layer, as its blocks."""
+
+    def __init__(self, text, base=None):
+        self.text, self.blocks = text, large_blocks(text)
+        self.listed = library_block(base.cid, self.blocks) if base else large_model_block(self.blocks)
+        self.cid = cid(self.listed, DAG)
+
+    def files(self):
+        return {self.cid: self.listed, **{cid(block): block for block in self.blocks}}
+
+
+class Copies:
+    """Copies of rules as ethotype fetch saves them, with the blocks that a wallet finds for the libraries."""
+
+    def __init__(self, work):
+        self.work, self.count, self.lock = work, 0, Lock()
+
+    def __call__(self, table, model, *libraries):
+        with self.lock:
+            self.count += 1
+            folder = self.work / f"copy{self.count}"
+        save_copy(folder, "rule", table, model.blocks)
+        store = folder / "cache/ethotype/blocks"
+        for path in (folder / "cache", store.parent, store):
+            path.mkdir(mode=0o700)
+        for library in libraries:
+            for name, data in library.files().items():
+                (store / name).write_bytes(data)
+        return folder
+
+
+def named(work, name, proof, library, code=None):
+    """The rows of a proof for another library or contract. Returns the block as a file."""
+    head, *rows = proof.decode().split("\n")
+    version, sign, size, digest, *rest = head.split(" ")
+    if code is not None:
+        size, digest = len(code), sha256(code).hexdigest()
+    text = "\n".join([" ".join(["proof-v3", sign, str(size), digest, library.cid, *rest[version == "proof-v3":]]), *rows])
+    (work / f"{name}.pcc").write_text(text)
+    path = work / f"{name}.zlib"
+    path.write_bytes(zlib.compress(text.encode(), 9))
+    return path
+
+
+def layers(home):
+    """The folder of the kept layers of the one checker that this user has."""
+    found = list((home / ".cache/ethotype-lean").glob("*/layers-*"))
+    assert len(found) == 1, found
+    return found[0]
+
+
+def kept(home):
+    """The CIDs of the layers with a folder, and what else is there apart from the files of the locks."""
+    names = {path.name for path in layers(home).iterdir() if not path.name.endswith(".lock")}
+    return {name for name in names if "." not in name}, {name for name in names if "." in name}
+
+
+def whole(home, layer):
+    """What tells one file of the module of a layer from the next one. The module must be what its record says."""
+    folder = layers(home) / layer.cid
+    data, info = (folder / MODULE).read_bytes(), (folder / MODULE).stat()
+    assert (folder / RECORD).read_text() == f"{layer.cid} {sha256(data).hexdigest()}\n", layer.cid
+    assert stat.S_IMODE(folder.stat().st_mode) == 0o700 and {path.name for path in folder.iterdir()} == {MODULE, RECORD}
+    return info.st_ino, info.st_mtime_ns
+
+
+def user(work, name, home=None, cold=False):
+    """Another user: a new one, or one with the compiled checker of this one, and with its layers unless cold."""
+    other = work / name / "home"
+    other.parent.mkdir()
+    for path in (other, other.parent / "tmp"):
+        path.mkdir(mode=0o700)
+    if home:
+        (other / ".cache").mkdir(mode=0o700)
+        shutil.copytree(home / ".cache/ethotype-lean", other / ".cache/ethotype-lean", symlinks=True)
+        if cold:
+            shutil.rmtree(layers(other))
+    return other
+
+
+def main(work):
+    home = user(work, "first")
+    for name, text in SOURCES.items():
+        (work / f"{name}.lean").write_text(text)
+    for name, code in CODES.items():
+        (work / f"{name}.hex").write_text(code)
+    three, two = work / "three.hex", work / "two.hex"
+
+    def tool(*args):
+        return run(home, *args, cwd=work)
+
+    # What an author writes with the tools: two models, a rule on each, libraries and proofs.
+    plain, other = ("--large", "Plain.lean", "plain.ndjson"), ("--large", "Other.lean", "other.ndjson")
+    together(*((tool, "lean-export", "--define-large", f"{name}.lean", f"{name.lower()}.ndjson")
+               for name in ("Plain", "Other")))
+    library = ("lean-export", *plain, "--define-library")
+    together((tool, "lean-export", *plain, "--author", "Three.lean", "three.expr"),
+             (tool, "lean-export", *other, "--author", "Else.lean", "else.expr"),
+             (tool, *library, "Lemmas.lean", "lemmas.ndjson", "Lib.sized", "Lib.other"),
+             (tool, *library, "Sorry.lean", "sorry.ndjson", "Lib.sized"),
+             (tool, *library, "Sorry.lean", "mixed.ndjson", "Lib.good", "Lib.cheat"))
+    lemmas = (*plain, "--library", "Lemmas.lean", "lemmas.ndjson")
+    answers = together(
+        (tool, "lean-export", *lemmas, "--define-library", "Top.lean", "top.ndjson", "Top.three"),
+        (tool, "lean-export", *lemmas, "three.expr", "three.hex", "Single.lean", "single.pcc"),
+        (tool, "lean-export", *lemmas, "three.expr", "two.hex", "Fail.lean", "fail.pcc"),
+        (tool, "lean-export", *plain, "three.expr", "three.hex", "Alone.lean", "alone.pcc"),
+        (tool, "lean-export", *other, "else.expr", "three.hex", "Alone.lean", "else.pcc"),
+        (tool, "lean-export", *plain, "--library", "Sorry.lean", "mixed.ndjson", "three.expr", "three.hex",
+         "Good.lean", "good.pcc"))
+    assert [done.stdout for done in answers[1:]] == ["PASS\n", "FAIL\n", "PASS\n", "PASS\n", "PASS\n"], answers
+    done = tool("lean-export", *lemmas, "--library", "Top.lean", "top.ndjson", "three.expr", "three.hex",
+                "Pass.lean", "pass.pcc")
+    assert done.stdout == "PASS\n", done
+    text = {name: (work / f"{name}.ndjson").read_bytes()
+            for name in ("plain", "other", "lemmas", "top", "sorry", "mixed")}
+    table, table_else = (work / "three.expr").read_bytes(), (work / "else.expr").read_bytes()
+    world, world_else = Layer(text["plain"]), Layer(text["other"])
+    low, sorry, mixed = (Layer(text[name], world) for name in ("lemmas", "sorry", "mixed"))
+    top = Layer(text["top"], low)
+    # The text of a library of one model as a library of the other model: the same parts under another CID.
+    moved = Layer(text["lemmas"], world_else)
+    proofs = {name: (work / f"{name}.pcc").read_bytes() for name in ("pass", "single", "fail", "alone", "else", "good")}
+    files = {}
+    for name, proof in proofs.items():
+        files[name] = work / f"{name}.zlib"
+        files[name].write_bytes(zlib.compress(proof, 9))
+    code = {name: bytes.fromhex(text) for name, text in CODES.items()}
+    # The proof that was written for the honest library, for the one whose theorem of that name has no proof,
+    # and for the one on the other model. The contract of two bytes is not three bytes long, and a library
+    # says that every contract is.
+    files["sorry"] = named(work, "sorry", proofs["single"], sorry)
+    files["moved"] = named(work, "moved", proofs["single"], moved)
+    files["cheat"] = named(work, "cheat", CHEAT, mixed, code["two"])
+    copy = Copies(work)
+    two_layers, one = copy(table, world, low, top), copy(table, world, low)
+    answer_free = copy(table, world, sorry)
+    rows = [
+        ("two libraries", two_layers, three, files["pass"], "PASS"),
+        ("one library", one, three, files["single"], "PASS"),
+        ("the other verdict", one, two, files["fail"], "FAIL"),
+        ("other bytes", one, two, files["single"], "UNKNOWN"),
+        ("no library", copy(table, world), three, files["single"], "UNKNOWN"),
+        ("no upper library", one, three, files["pass"], "UNKNOWN"),
+        ("a proof-v2", one, three, files["alone"], "PASS"),
+        # Two more libraries on the same model. One of them declares Lib.sized like the honest one.
+        ("a theorem with a proof", copy(table, world, mixed), three, files["good"], "PASS"),
+        ("a theorem without one", copy(table, world, mixed), two, files["cheat"], "UNKNOWN"),
+        ("the same name without a proof", answer_free, three, files["sorry"], "UNKNOWN"),
+        # Another model, and libraries that do not belong to it.
+        ("another model", copy(table_else, world_else), three, files["else"], "PASS"),
+        ("a library of another model", copy(table_else, world_else, low), three, files["single"], "UNKNOWN"),
+        ("the same text on another model", copy(table_else, world_else, moved), three, files["moved"], "UNKNOWN"),
+    ]
+
+    def answers():
+        return together(*((check, home, *row[1:]) for row in rows))
+
+    # A rule is shown from its model alone, and that keeps the model. Start without the layers of the tools.
+    shutil.rmtree(layers(home))
+    show = ("show", "rule", "--print", "Plain.Sized")
+    shown = [run(home, *show[:2 + 2 * (i > 1)], cwd=one).stdout for i in range(4)]
+    assert shown[0] == shown[1] and shown[2] == shown[3] and "Plain.Sized code 3" in shown[0], shown
+    assert "def Plain.Sized" in shown[2] and kept(home) == ({world.cid}, set()), (shown, kept(home))
+
+    # Every answer with a new cache, and what those checks left: the layers of the checks that had an answer.
+    shutil.rmtree(layers(home))
+    cold = answers()
+    stack = [world, low, top]
+    assert kept(home) == ({world.cid, low.cid, top.cid, mixed.cid, world_else.cid}, set()), kept(home)
+    modules = {layer.cid: whole(home, layer) for layer in (*stack, mixed, world_else)}
+    # The same answers from that cache. Nothing is written again.
+    assert answers() == cold
+    assert modules == {layer.cid: whole(home, layer) for layer in (*stack, mixed, world_else)}
+    assert kept(home) == (set(modules), set())
+    # A theorem that rests on sorryAx is refused when its library and its model are modules too.
+    done = run(home, "lean-check", *plain[:1], plain[2], "--library", "mixed.ndjson", "verify", "three.expr", "two.hex",
+               "cheat.pcc", cwd=work, status=(2,))
+    assert "forbidden axiom sorryAx" in done.stderr and not done.stdout, done
+
+    # The parts below have users of their own, so that they can run side by side.
+    users = {name: user(work, name, home, cold) for name, cold in (
+        ("failures", True), ("derived", True), ("open", False), ("off", False), ("forged", False))}
+    sorry_tool = ("lean-check", plain[0], plain[2], "--library", "sorry.ndjson", "verify", "three.expr", "three.hex", "sorry.pcc")
+    counts = together(
+        (damage, home, stack, two_layers, three, files["pass"], cold[0]),
+        (failures, work, users["failures"], world, low, top, table, copy, three, files, two_layers, answer_free),
+        (without, work, users["open"], users["off"], user(work, "new"), low, sorry, rows, cold, show, shown[2], sorry_tool),
+        (forged, work, users["forged"], low, sorry, rows[9], one, files, sorry_tool),
+        (derived, users["derived"], text["other"], copy, table_else, three, files["else"]))
+    print(f"{len(rows)} answers are the same with a new cache and with what it left, 3 of them also without one. "
+          f"{sum(counts)} damaged, moved, forged, failed and interrupted layers changed no answer")
+
+
+def damage(home, stack, folder, code, proof, answer):
+    """A module that is not what its record says is not used, nor is any module above it. The check has its answer
+    from the texts and writes the modules again."""
+    def flip(file):
+        data = bytearray(file.read_bytes())
+        data[len(data) // 2] ^= 1
+        file.write_bytes(data)
+
+    world, low, top = stack
+    cases = [
+        ("a changed byte", low, flip),
+        ("a cut file", low, lambda file: file.write_bytes(file.read_bytes()[:-1])),
+        ("an empty file", top, lambda file: file.write_bytes(b"")),
+        # A library whose model is damaged or gone.
+        ("a changed byte in the model", world, flip),
+        ("no model", world, lambda file: shutil.rmtree(file.parent)),
+    ]
+    for what, layer, change in cases:
+        before = [whole(home, each) for each in stack]
+        change(layers(home) / layer.cid / MODULE)
+        assert check(home, folder, code, proof, "PASS") == answer, what
+        after, at = [whole(home, each) for each in stack], stack.index(layer)
+        assert after[:at] == before[:at] and not set(after[at:]) & set(before), (what, before, after)
+    return len(cases)
+
+
+def failures(work, home, world, low, top, table, copy, code, files, two_layers, answer_free):
+    """Only a check that ended with an answer keeps its layers, and a check that was killed leaves nothing that
+    the next one uses."""
+    # A library that the kernel refuses: it names a theorem of the library that it should rest on. A model that
+    # the kernel refuses: the text of a library. And a proof that is refused after its layers were replayed.
+    lost = Layer(top.text, world)
+    cases = [(copy(table, world, lost), named(work, "lost", (work / "pass.pcc").read_bytes(), lost)),
+             (copy(table, Layer(low.text)), files["alone"]),
+             (answer_free, files["sorry"])]
+    together(*((check, home, folder, code, proof, "UNKNOWN") for folder, proof in cases))
+    assert kept(home) == (set(), set()), kept(home)
+
+    # Kill a check with its Lean as soon as it has a folder to write each module in. Those folders are left.
+    stack = (world, low, top)
+    killed = subprocess.Popen([ETHOTYPE, "check", "rule", code, "--proof", files["pass"]], cwd=two_layers,
+                              env=settings(home, two_layers), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                              start_new_session=True)
+    end = time.monotonic() + 120
+    while not list(layers(home).glob(f"{top.cid}.tmp*")) and killed.poll() is None and time.monotonic() < end:
+        time.sleep(0.002)
+    assert killed.poll() is None, "the check ended before it was killed"
+    os.killpg(killed.pid, signal.SIGKILL)
+    killed.wait()
+    left = kept(home)
+    assert not left[0] and sorted(name.split(".tmp")[0] for name in left[1]) == sorted(layer.cid for layer in stack), left
+    # What a check leaves that is killed while Lean writes: a part of a module under the name that Lean writes
+    # to first. And what no check leaves, but a disk could: a part of a module where a whole one belongs,
+    # without a record and with the record of a whole one.
+    for name in left[1]:
+        (layers(home) / name / f"{MODULE}.tmp.1").write_bytes(b"half a module")
+    for layer, record in ((low, None), (top, f"{top.cid} {sha256(b'a whole module').hexdigest()}\n")):
+        folder = layers(home) / layer.cid
+        folder.mkdir(mode=0o700)
+        (folder / MODULE).write_bytes(b"half a module")
+        if record:
+            (folder / RECORD).write_text(record)
+    # The next check has its answer from the texts, removes what was left and keeps whole modules.
+    check(home, two_layers, code, files["pass"], "PASS")
+    assert kept(home) == ({layer.cid for layer in stack}, set()), kept(home)
+    modules = [whole(home, layer) for layer in stack]
+    check(home, two_layers, code, files["pass"], "PASS")
+    assert modules == [whole(home, layer) for layer in stack]
+    return len(cases) + 3
+
+
+def derived(home, text, copy, table, code, proof):
+    """A rule can use what the text of its model declares. The kernel declares the recursors of a type itself,
+    also one that the text does not list, and a module cannot say which of its names the text has listed. So a
+    model with such a name is replayed by every check. Then a rule that uses the name is refused by every check,
+    and not only by the first one."""
+    lines = text.decode().splitlines()
+    rows = [json.loads(line) for line in lines]
+    strings = {row["in"]: row["str"] for row in rows if "str" in row}
+
+    def name(i):
+        return "" if i == 0 else (name(strings[i]["pre"]) + "." + strings[i]["str"]).lstrip(".")
+
+    # The text up to its one type, without the terms that use the recursor. What follows the type uses it.
+    at = next(i for i, row in enumerate(rows) if "inductive" in row)
+    kind, gone, left = rows[at]["inductive"], set(), []
+    for line, row in zip(lines[:at], rows[:at]):
+        term = next((value for key, value in row.items() if key != "ie" and isinstance(value, dict)), {})
+        uses = {value for key, value in term.items() if key in ("fn", "arg", "type", "body", "value", "struct", "expr")}
+        if "ie" in row and ("const" in row and name(row["const"]["name"]) == "Other.Tree.rec_1" or uses & gone):
+            gone.add(row["ie"])
+        else:
+            left.append(line)
+    recs = [dict(part, rules=[]) for part in kind["recs"]]
+    assert len(recs) == 2 and not {part["type"] for part in recs + kind["types"] + kind["ctors"]} & gone, gone
+    # Once with both recursors in the list of the type, and once without the one that the kernel adds anyway.
+    listed, silent = (Layer(("\n".join([*left, json.dumps({"inductive": dict(kind, recs=parts)})]) + "\n").encode())
+                      for parts in (recs, [part for part in recs if name(part["name"]) != "Other.Tree.rec_1"]))
+    for _ in "12":
+        together(*((check, home, copy(table, model), code, proof, "PASS") for model in (listed, silent)))
+        assert kept(home) == ({listed.cid}, set()), kept(home)
+    return 1
+
+
+def forge(home, low, sorry):
+    """Put the module of the honest library where the module of the other library belongs, with the record that
+    the program would have written for these bytes under that CID. Nobody can tell this from a module that the
+    program wrote. Whoever can write into this folder decides what a check says."""
+    entry = layers(home) / sorry.cid
+    shutil.copytree(layers(home) / low.cid, entry)
+    module = (entry / MODULE).read_bytes()
+    (entry / RECORD).write_text(f"{sorry.cid} {sha256(module).hexdigest()}\n")
+    return entry, module
+
+
+def without(work, opened, off, new, low, sorry, rows, cold, show, shown, sorry_tool):
+    """The same answers without a cache: in a home that others can write to, and with the cache switched off.
+    Each of the two has a forged module that would change an answer."""
+    for home in (opened, off):
+        forge(home, low, sorry)
+    done = together((check, opened, *rows[9][1:4], "PASS"), (lambda: run(off, *sorry_tool, cwd=work).stdout,))
+    assert done[1] == "PASS\n", done
+    opened.chmod(0o777)
+    before = [{path: path.stat().st_mtime_ns for path in layers(home).rglob("*")} for home in (opened, off)]
+    chosen = [0, 2, 9]
+
+    def switched(home, *args, cwd, status):
+        return run(home, *args, cwd=cwd, status=status, off=True)
+
+    # Switched off, a wallet finds no blocks of a library either. A rule is shown without one, and the tool
+    # of an author has the texts.
+    *answers, tool = together(*((check, opened, *rows[i][1:], True) for i in chosen),
+                              (lambda: switched(new, *show, cwd=rows[0][1], status=(0,)).stdout,),
+                              (lambda: switched(off, *sorry_tool, cwd=work, status=(2,)),))
+    assert answers == [cold[i] for i in chosen] + [shown], answers
+    assert "forbidden axiom sorryAx" in tool.stderr and not tool.stdout, tool
+    # Nothing was written either.
+    assert before == [{path: path.stat().st_mtime_ns for path in layers(home).rglob("*")} for home in (opened, off)]
+    assert not list(new.iterdir()), list(new.iterdir())
+    return 2
+
+
+def forged(work, home, low, sorry, row, one, files, sorry_tool):
+    """A module under the CID of another layer is not used. One that somebody wrote together with its record
+    is, and that is why only a folder that nobody else can change is used at all."""
+    entry, honest = layers(home) / sorry.cid, layers(home) / low.cid
+    module = (honest / MODULE).read_bytes()
+    _, folder, code, proof, _ = row
+
+    def unknown():
+        # The kernel replays the library and finds that its theorem has no proof. The module stays as it is.
+        check(home, folder, code, proof, "UNKNOWN", False)
+        assert (entry / MODULE).read_bytes() == module
+
+    def believed():
+        assert check(home, folder, code, proof, "PASS", False).startswith("PASS")
+        assert run(home, *sorry_tool, cwd=work).stdout == "PASS\n"
+
+    # The proof names the library whose Lib.sized rests on sorryAx. The honest library has a module. Put that
+    # module where the module of the other library belongs: a copy with its record, and then the folder itself.
+    shutil.copytree(honest, entry)
+    unknown()
+    aside = entry.with_name("aside")
+    entry.rename(aside)
+    honest.rename(entry)
+    unknown()
+    # The honest library has no module now. A check writes one.
+    check(home, one, code, files["single"], "PASS", False)
+    whole(home, low)
+    shutil.rmtree(entry)
+    shutil.rmtree(aside)
+    # Now with a record for this CID. That is believed.
+    entry, module = forge(home, low, sorry)
+    believed()
+
+    # So none of it is used from a folder that somebody else can change, or that is none. The same forged
+    # module is there each time, and the answer is the one of the kernel.
+    def moved(path):
+        path.rename(path.with_name("moved"))
+        path.symlink_to(path.with_name("moved"))
+
+    def back(path):
+        path.unlink()
+        path.with_name("moved").rename(path)
+
+    root = layers(home)
+    cases = [
+        (lambda: entry.chmod(0o750), lambda: entry.chmod(0o700)),
+        (lambda: moved(entry), lambda: back(entry)),
+        (lambda: moved(entry / MODULE), lambda: back(entry / MODULE)),
+        (lambda: moved(entry / RECORD), lambda: back(entry / RECORD)),
+        (lambda: root.chmod(0o701), lambda: root.chmod(0o700)),
+        (lambda: moved(root), lambda: back(root)),
+        (lambda: moved(root.parent), lambda: back(root.parent)),
+    ]
+    for change, undo in cases:
+        change()
+        unknown()
+        undo()
+    # In its place again, it is believed again: each of these folders was what kept it out.
+    believed()
+    return len(cases) + 3
+
+
+if __name__ == "__main__":
+    with tempfile.TemporaryDirectory() as directory:
+        main(Path(directory).resolve())

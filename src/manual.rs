@@ -217,7 +217,8 @@ For catalog or batch checks, FAIL takes precedence over UNKNOWN, then PASS. etho
     );
     page.paragraph(
         "~/.cache/ethotype-lean",
-        "Compiled installed modules. Proofs and verdicts are checked on each run.",
+        "Compiled installed modules, and each model in several parts and each library that the kernel has \
+         checked. Proofs and verdicts are checked on each run. Delete the folder to get its space back.",
     );
     page.raw(".SH EXAMPLES\n.SS Offline proof");
     page.literal(TUTORIAL.split_once("\n\n").map_or("", |(_, text)| text));

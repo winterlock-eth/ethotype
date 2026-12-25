@@ -96,17 +96,18 @@ private def fixStatement (model : Kernel.Environment) (policy : Expr) (count : N
   for n in [`Not, `Iff, `Eq, `Eq.refl, `Bool, `Bool.true, `Bool.false, `Nat] do
     unless (model.find? n).isSome do throw <| IO.userError s!"The model and its base lack {n}"
 
-/-- The libraries of a proof-v3, from the lowest one upwards, and the checker's own environment. -/
+/-- The libraries of a proof-v3, from the lowest one upwards, the model in several parts that they are loaded on,
+    and the checker's own environment. -/
 private structure Shelf where
   libraries : List Model.Library := []
+  model : Option Model.Stack := none
   ours : Kernel.Environment
 
-/-- The model with the libraries on it, each loaded on a thread of its own. -/
-private def Shelf.load (shelf : Shelf) (model : Kernel.Environment) : IO Kernel.Environment :=
-  shelf.libraries.foldlM (init := model) fun below library => do
-    let (env, _, other) ← Model.loadLibrary shelf.ours below library
-    if let some n := other then throw <| IO.userError s!"invalid definitions: {n} differs from the installed Lean"
-    return env
+/-- The model with the libraries on it. The kernel replays each one on a thread of its own, unless an earlier
+    check kept it as a module, see `Model.Stack.shelve`. -/
+private def Shelf.load (shelf : Shelf) : IO Kernel.Environment := do
+  let some model := shelf.model | throw <| IO.userError "A library needs a model in several parts"
+  return (← shelf.libraries.foldlM (init := model) (Model.Stack.shelve shelf.ours)).env
 
 private def verify (base : Kernel.Environment) (shelf : Shelf) (args : List String) : IO Unit := do
   let action :: predicate :: runtime :: digest :: path :: values := args
@@ -125,7 +126,7 @@ private def verify (base : Kernel.Environment) (shelf : Shelf) (args : List Stri
   let base ← if shelf.libraries.isEmpty then pure model else do
     if action == "prepare" then throw <| IO.userError "A proof-v3 cannot be prepared yet"
     fixStatement model policy inputs.count
-    shelf.load model
+    shelf.load
   if inputs.count == 0 then
     unless action != "prepare" && data.extra.isEmpty && values.isEmpty && (data.sign == "PASS" || data.sign == "FAIL") do
       throw <| IO.userError "unexpected inputs or proof type"
@@ -273,7 +274,8 @@ private def verifyLink (base : Kernel.Environment) (dir : String) (validate : Bo
   if validate then validateLink base file else checkGraph base file
 
 -- Whether an installed model or the rule's own one defines this name.
--- Definitions that a rule brings along are the only ones without a module.
+-- Definitions that a rule brings along are the only ones without a module, or they are in the module that an
+-- earlier check kept of them, which is then one of `models`.
 private def belongs (env : Environment) (name : Name) (models : List Name) : Bool :=
   match env.getModuleIdxFor? name with
   | some i => env.header.moduleNames[i]?.any models.contains
@@ -287,16 +289,16 @@ private def invisible (c : Char) : Bool :=
 
 -- Display only. Expand one application of a definition supplied by the
 -- installed model, without unfolding arbitrary Lean library internals.
-private def expandModel? (env : Environment) (model : Name) (rule : Expr) : Option Expr := do
+private def expandModel? (env : Environment) (models : List Name) (rule : Expr) : Option Expr := do
   let .lam binder type body info := rule | none
   let .const name [] := body.getAppFn | none
-  guard (belongs env name [model])
+  guard (belongs env name models)
   let some (.defnInfo decl) := env.find? name | none
   return Expr.lam binder type (decl.value.beta body.getAppArgs) info
 
 -- Look up a declaration directly. Never parse the supplied name as Lean code.
-private def modelDefinition? (env : Environment) (name : Name) : Option DefinitionVal := do
-  guard (belongs env name [`Bytecode, `ExitModel])
+private def modelDefinition? (env : Environment) (name : Name) (kept : List Name) : Option DefinitionVal := do
+  guard (belongs env name ([`Bytecode, `ExitModel] ++ kept))
   let some (.defnInfo decl) := env.find? name | none
   return decl
 
@@ -337,7 +339,8 @@ where
     | .app f x => plain f && (plain x || f.getAppFn.constName?.any usual.contains && (x matches .lit _ | .bvar _))
     | _ => false
 
-private def inspectPredicate (env : Environment) (model : Name) (path : String)
+-- `kept` are the modules of a model that came as data, if it has any.
+private def inspectPredicate (env : Environment) (model : Name) (kept : List Name) (path : String)
     (requested : Option Name) : IO Unit := do
   let (predicate, _) ← readPredicate env.toKernelEnv path
   let rule := match predicate with
@@ -352,10 +355,10 @@ private def inspectPredicate (env : Environment) (model : Name) (path : String)
     return text ++ "\n\n-- The same with everything that the notation above leaves out\n"
       ++ (← PrettyPrinter.ppExprLegacy env {} {} explicit e).pretty 90
   let mut text ← render rule
-  if let some expanded := expandModel? env model rule then
+  if let some expanded := expandModel? env (model :: kept) rule then
     text := text ++ "\n\n-- Unfolding the model definition\n" ++ (← render expanded)
   if let some name := requested then
-    let some decl := modelDefinition? env name
+    let some decl := modelDefinition? env name kept
       | throw <| IO.userError "expected an installed model definition"
     let type ← render decl.type
     let body ← render decl.value
@@ -377,35 +380,33 @@ def main (args : List String) : IO Unit := do
   unless env.header.moduleNames.toList.dropWhile (· != model) == model :: verifierModules do
     throw <| IO.userError "unexpected modules beside the model"
   let ours := env.toKernelEnv
-  let env ← match definitions with
-    | some { path, large, .. } =>
+  let (env, stack) ← match definitions with
+    | some source =>
       let some predicate := rest[1]? | throw <| IO.userError "missing predicate"
-      match large with
-      | some (limit, budget) =>
+      if source.large.isSome then
         -- The kernel gets the base and the model, and nothing of what this program has imported.
-        let (loaded, declared, base) ← Model.loadOnBase path limit budget
-        if let some n := Model.differs env.toKernelEnv loaded declared then
-          throw <| IO.userError s!"invalid definitions: {n} differs from the installed Lean"
+        let (stack, declared, base) ← Model.Stack.model ours source
         Model.covers declared predicate (some base)
-        pure <| Environment.ofKernelEnv loaded
-      | none =>
-        let (loaded, declared) ← Model.load env.toKernelEnv path
+        pure (Environment.ofKernelEnv stack.env, some stack)
+      else
+        let (loaded, declared) ← Model.load env.toKernelEnv source.path
         Model.covers declared predicate
         -- The checker itself writes the bytes of a contract for such a rule. The model declares that too.
         if (← inputShape (← readTable predicate).1).bytes then
           if let some n := bytesNames.find? (!declared.contains ·) then
             throw <| IO.userError <| s!"The rule takes plain bytes, but its model does not declare {n}. " ++
               "Use ByteArray in a definition of the model file too"
-        pure <| Environment.ofKernelEnv loaded
-    | none => pure env
+        pure (Environment.ofKernelEnv loaded, none)
+    | none => pure (env, none)
   let base := env.toKernelEnv
   -- A library belongs to a proof. A rule is read, checked and shown without one.
-  let shelf : Shelf := { libraries := (definitions.map (·.libraries)).getD [], ours }
+  let shelf : Shelf := { libraries := (definitions.map (·.libraries)).getD [], model := stack, ours }
   if !shelf.libraries.isEmpty && rest.head? == some "inspect" then
     throw <| IO.userError "A rule is shown without a library"
+  let kept := ((stack.bind (·.modules)).getD #[]).toList
   match rest with
-  | ["inspect", path] => inspectPredicate env model path none
-  | ["inspect", path, name] => inspectPredicate env model path (some name.toName)
+  | ["inspect", path] => inspectPredicate env model kept path none
+  | ["inspect", path, name] => inspectPredicate env model kept path (some name.toName)
   | ["link-validate", dir] | ["link-check", dir] =>
     unless model == `Bytecode && definitions.isNone do throw <| IO.userError "link requires Bytecode model"
     verifyLink base dir (rest.head? == some "link-validate")
