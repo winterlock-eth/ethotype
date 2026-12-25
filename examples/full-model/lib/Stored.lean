@@ -167,3 +167,12 @@ theorem halted_return {b : Devm} {i sz : B256} {S : List B256} {M : Mem} {G : Na
     exact ⟨rfl, fun _ => rfl, rfl, rfl⟩
 
 end Storage
+
+namespace Storage
+
+/-- A log entry keeps the world: LOG0 to LOG4 add to the logs of the frame and touch no
+account, no transient storage and no account marked for removal. -/
+theorem kept_addLog (b : Devm) (entry : Log) : Kept b (b.addLog entry) :=
+  ⟨fun _ => rfl, rfl, rfl⟩
+
+end Storage
