@@ -241,8 +241,9 @@ fn lock(folder: &Path, name: &str) -> Result<std::fs::File> {
     open().map_err(|err| Error::file(&path, err))
 }
 
-/// The user's choice, then the catalog in use. Other known catalogs only help without a choice.
-fn indexes(chosen: Option<String>, named: &[String], known: &[String]) -> Result<Vec<String>> {
+/// The indexes that a search asks, in this order. The user's choice, then the catalog in use. Other known catalogs
+/// only help without a choice.
+pub fn indexes(chosen: Option<String>, named: &[String], known: &[String]) -> Result<Vec<String>> {
     let (first, rest, limit) = match &chosen {
         None => (named.to_vec(), known, MAX_INDEXES),
         Some(chosen) => (chosen.split(',').map(String::from).collect(), named, usize::MAX),
@@ -272,9 +273,9 @@ fn lookup(source: &str, key: &str, kubo: Kubo) -> Result<Option<String>> {
     Ok(path.strip_prefix("/ipfs/").filter(|proof| valid(proof, Codec::Raw)).map(String::from))
 }
 
-/// Whether discover has an index to ask. No index comes with the program, so without one it finds nothing.
-pub fn indexed(named: &[String], known: &[String]) -> Result<bool> {
-    Ok(!indexes(sys::setting("INDEXES"), named, known).map_err(ours)?.is_empty())
+/// The indexes that discover asks. No index comes with the program, so without one it finds nothing.
+pub fn sources(named: &[String], known: &[String]) -> Result<Vec<String>> {
+    indexes(sys::setting("INDEXES"), named, known).map_err(ours)
 }
 
 /// Proof CIDs from the indexes, one after the other, until visit returns false. Only the verifier accepts a proof.
@@ -287,7 +288,7 @@ pub fn discover(
     visit: &mut dyn FnMut(String) -> Result<bool>,
 ) -> Result {
     let key = marker(property_cid, runtime_sha256).map_err(ours)?;
-    let sources = indexes(sys::setting("INDEXES"), named, known).map_err(ours)?;
+    let sources = sources(named, known)?;
     if use_kubo() {
         return each(&sources, &|source| lookup(source, &key, &kubo), true, visit);
     }

@@ -90,14 +90,16 @@ theorem certificate : {}Target.property Target.runtime := by
 
 -- Inputs in order: {}
 -- Replace this evaluator and its proof if the rule needs more than computation.
-def evaluate ({args} : Nat) : Bool :=
+{}def evaluate ({args} : Nat) : Bool :=
   @decide (Target.property Target.runtime {args}) (by unfold Target.property; infer_instance)
 
 theorem certificate ({args} : Nat) :
     Target.property Target.runtime {args} ↔ evaluate {args} = true := by
   simp [evaluate]
 ",
-        scalars.join(", ")
+        scalars.join(", "),
+        // Plain bytes are no program, so nothing that reads them is compiled. The checker evaluates in the kernel.
+        if bytes { "noncomputable " } else { "" }
     )
 }
 
@@ -439,8 +441,11 @@ mod tests {
         assert!(
             bytes.ends_with(": ¬ Target.property Target.runtime := by\n  unfold Target.property\n  decide +kernel\n")
         );
+        // With inputs, the proof brings an evaluator. Lean compiles none that reads the bytes.
         let names = ["wallet:owner".to_string()];
-        assert_eq!(starter(&names, true, true), starter(&names, true, false));
+        let (code, bytes) = (starter(&names, true, false), starter(&names, true, true));
+        assert!(code.contains("\ndef evaluate (x0 : Nat) : Bool :=\n"), "{code}");
+        assert_eq!(bytes, code.replace("\ndef evaluate", "\nnoncomputable def evaluate"));
     }
 
     #[test]

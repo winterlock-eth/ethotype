@@ -62,10 +62,15 @@ pub trait World {
         ipfs::discover(prop, digest, &named, &known, visit)
     }
 
-    /// Whether discover has an index to ask. The user, a catalog that was read or the project file names them.
-    fn indexed(&self) -> Result<bool> {
+    /// The indexes that discover asks now. The user, a catalog that was read or the project file names them.
+    fn sources(&self) -> Result<Vec<String>> {
         let (named, known) = library::indexes();
-        ipfs::indexed(&named, &known)
+        ipfs::sources(&named, &known)
+    }
+
+    /// Whether discover has an index to ask.
+    fn indexed(&self) -> Result<bool> {
+        Ok(!self.sources()?.is_empty())
     }
 
     fn subject(&self, target: &Target) -> Result<Snapshot> {
@@ -138,6 +143,7 @@ pub mod fake {
     use super::*;
     use crate::{
         content::{cid, hex, sha256},
+        error::{Error, Kind},
         identity, invalid,
     };
     use std::{
@@ -181,6 +187,10 @@ pub mod fake {
         pub proofs: BTreeMap<(String, String), Vec<String>>,
         /// Whether a proof index is known. offer brings one.
         pub indexed: bool,
+        /// The user's own indexes, like ETHOTYPE_INDEXES. Then the remembered ones are not asked.
+        pub chosen: Option<String>,
+        /// Indexes that cannot be read.
+        pub broken: Vec<String>,
         /// Proofs that only an index lists, by the CID of the index. Nobody finds them before a catalog names it.
         pub indexes: BTreeMap<String, BTreeMap<(String, String), Vec<String>>>,
         /// Contracts by address.
@@ -233,10 +243,9 @@ pub mod fake {
             key
         }
 
-        /// The indexes that a catalog has named, if they are known here.
+        /// The indexes that a search asks, if they are known here.
         fn named(&self) -> impl Iterator<Item = &BTreeMap<(String, String), Vec<String>>> {
-            let (named, remembered) = library::indexes();
-            named.into_iter().chain(remembered).filter_map(|index| self.indexes.get(&index))
+            self.sources().unwrap().into_iter().filter_map(|index| self.indexes.get(&index))
         }
 
         /// Write a file into the folder and return its path as an argument.
@@ -316,12 +325,23 @@ pub mod fake {
             self.call(format!("discover {prop}"));
             let wanted = (prop.to_string(), digest.to_string());
             let listed = self.named().filter_map(|index| index.get(&wanted)).flatten();
+            let mut seen = false;
             for key in self.proofs.get(&wanted).into_iter().flatten().chain(listed) {
+                seen = true;
                 if !visit(key.clone())? {
-                    break;
+                    return Ok(());
                 }
             }
+            // Like the real search: an index that cannot be read is an error only if no other one had a proof.
+            if !seen && self.sources()?.iter().any(|index| self.broken.contains(index)) {
+                return Err(Error::new(Kind::Ipfs, "Could not read proof index. It is gone"));
+            }
             Ok(())
+        }
+
+        fn sources(&self) -> Result<Vec<String>> {
+            let (named, remembered) = library::indexes();
+            ipfs::indexes(self.chosen.clone(), &named, &remembered)
         }
 
         fn indexed(&self) -> Result<bool> {

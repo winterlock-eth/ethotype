@@ -39,6 +39,7 @@ RULES = {
     # On the definitions that come with the program: the same question about Demo.Code and about bytes.
     "Small": "import Bytecode\ndef Small (code : Demo.Code) : Prop := code.size = 4\n",
     "Short": "def Short (code : ByteArray) : Prop := code.size = 4\n",
+    "Under": "def Under (code : ByteArray) (limit : Nat) : Prop := code.size ≤ limit\n",
     "Bared": "import Bare\ndef Bared (code : ByteArray) : Prop := code.size = Bare.none\n",
 }
 PROOFS = {
@@ -64,6 +65,7 @@ four = "Four.lean"
 full = "Full.lean"
 owned = { file = "Owned.lean", inputs = ["wallet:owner", "wallet:expected"] }
 short = "Short.lean"
+under = { file = "Under.lean", inputs = ["wallet:limit"] }
 """
 
 
@@ -91,7 +93,7 @@ def project(work, code):
     folder = work / "project"
     folder.mkdir()
     (folder / "ethotype.toml").write_text(PROJECT)
-    for name in ("Plain", "Four", "Full", "Owned", "Short"):
+    for name in ("Plain", "Four", "Full", "Owned", "Short", "Under"):
         (folder / f"{name}.lean").write_text(MODEL if name == "Plain" else RULES[name])
     run("build", cwd=folder)
     tables = {name: run("fetch", "--predicate", name, cwd=folder).stdout.encode()
@@ -128,7 +130,12 @@ def project(work, code):
     first = (folder / "Short.proof.lean").read_text()
     assert first.endswith(": Target.property Target.runtime := by\n  unfold Target.property\n  decide +kernel\n"), first
     run("prove", "short", code["two"], cwd=folder)
-    together((check, folder, "short", code["four"], folder / "four.short.pcc", "PASS"),
+    # With an input, the first proof brings an evaluator, which reads the bytes and is not compiled.
+    run("prove", "under", code["four"], cwd=folder)
+    assert "\nnoncomputable def evaluate (x0 : Nat) : Bool :=\n" in (folder / "Under.proof.lean").read_text()
+    together((check, folder, "under", code["four"], folder / "four.under.pcc", "PASS", "--input", "limit=4"),
+             (check, folder, "under", code["four"], folder / "four.under.pcc", "FAIL", "--input", "limit=3"),
+             (check, folder, "short", code["four"], folder / "four.short.pcc", "PASS"),
              (check, folder, "short", code["two"], folder / "two.short.pcc", "FAIL"),
              (check, folder, "short", code["two"], folder / "four.short.pcc", "UNKNOWN"))
     return tables["four"], tables["short"], folder / "four.short.pcc"

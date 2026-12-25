@@ -100,7 +100,7 @@ ethotype show account-exit
 ethotype outdated
 ```
 
-Updates require the new property CID you reviewed. Run `ethotype update example.org/account-exit --expect "$reviewed_cid"`. A removed listing leaves the saved choice intact. Commit the file with the wallet. Saving a CID fixes the choice of rule. Availability still depends on IPFS. The file does not say where the proofs are. Ethotype remembers that from the catalog, on the machine that read it. On another machine, run `ethotype list example.org` once or set `ETHOTYPE_INDEXES`.
+Updates require the new property CID you reviewed. Run `ethotype update example.org/account-exit --expect "$reviewed_cid"`. A removed listing leaves the saved choice intact. Commit the file with the wallet. Saving a CID fixes the choice of rule. Availability still depends on IPFS. The file does not say where the proofs are. Ethotype remembers that from the catalog, on the machine that read it. On another machine, a check that finds no proof asks the catalog that the entry names as its `source`, also when `ETHOTYPE_INDEXES` is set or another index cannot be read. For an entry that is only a CID, run `ethotype list example.org` once or set `ETHOTYPE_INDEXES`.
 
 ## Use the same proof across catalogs
 

@@ -262,18 +262,29 @@ impl<'a> Question<'a> {
             })?;
             Ok::<_, Error>(done)
         };
-        let (Some(domain), None, false) = (self.given.source, self.given.proof, published()?) else {
-            return Ok(None);
+        // What this search asks. With the user's own indexes or many catalogs, that is not every remembered index.
+        let asked = self.world.sources();
+        let first = published();
+        let (Some(domain), None) = (self.given.source, self.given.proof) else { return first.map(|_| None) };
+        // An index that cannot be read is no answer yet, if the catalog of this choice names another one.
+        let failed = match (first, &asked) {
+            (Ok(true), _) => return Ok(None),
+            (Ok(false), _) => None,
+            (Err(err), Ok(_)) if err.kind == Kind::Ipfs => Some(err),
+            (Err(err), _) => return Err(err),
         };
+        let asked = asked.unwrap_or_default();
         // The catalog that the choice was saved from says where its proofs are. This machine may never have read
         // it, or it names another index by now. Only its indexes count. The rule stays the saved one.
-        let (named, remembered) = library::indexes();
         self.world.progress(&format!("Reading the catalog of {domain}…"));
-        let Ok(indexes) = catalog::indexes(self.world, domain) else { return Ok(Some(domain)) };
-        if indexes.iter().any(|index| !named.contains(index) && !remembered.contains(index)) {
-            published()?;
+        let read = catalog::indexes(self.world, domain);
+        let news = read.as_ref().is_ok_and(|named| named.iter().any(|index| !asked.contains(index)));
+        match (failed, read) {
+            (_, Ok(_)) if news => published().map(|_| None),
+            (Some(err), _) => Err(err),
+            (None, Ok(_)) => Ok(None),
+            (None, Err(_)) => Ok(Some(domain)),
         }
-        Ok(None)
     }
 
     /// One outcome per snapshot. record receives what is known about the first one.
@@ -1172,6 +1183,68 @@ mod tests {
         let (status, out, _) = run(&world, &["check", &alone, &code]);
         assert!(status == 2 && out.starts_with("UNKNOWN source=runtime No published proof found"), "{out}");
         assert_eq!(world.called("domain"), 0);
+    }
+
+    #[test]
+    fn a_saved_choice_asks_its_source_for_what_the_search_left_out() {
+        // The machine has read the catalog before, so it remembers the index. The user's own indexes come first,
+        // and then a search asks no remembered one.
+        let (mut world, cache) = (Fake::new(), sys::TempDir::new().unwrap());
+        library::start(Some(cache.path().join("library")));
+        let (prop, code) = choice(&world);
+        let [index, own] = [b"index" as &[u8], b"own"].map(|data| cid(data, Codec::Dag));
+        name_index(&mut world, Some(&index));
+        let proof = world.list(&index, &prop, b"\0", &deflate(b"proof", 9));
+        assert_eq!(catalog::indexes(&world, DOMAIN).unwrap(), std::slice::from_ref(&index));
+        library::start(Some(cache.path().join("library")));
+        world.calls.take();
+        world.chosen = Some(own.clone());
+        world.verdicts.borrow_mut().push_back(Pass);
+        let (status, out, _) = run(&world, &["check", "rule", &code]);
+        assert!(status == 0 && out.starts_with(&format!("PASS source=runtime proof={proof} ")), "{out}");
+        let count = |word: &str| {
+            let calls = world.calls.borrow();
+            calls.iter().filter(|call| call.starts_with(word)).count()
+        };
+        assert_eq!((count("discover"), count("domain")), (2, 1));
+        world.calls.take();
+        // If the catalog names only what the search has asked, nothing is asked twice.
+        library::start(Some(cache.path().join("library")));
+        world.chosen = Some(format!("{own},{index}"));
+        let (status, out, _) = run(&world, &["check", "rule", &code]);
+        assert!(status == 2 && out.contains("Lean refused the ones that exist."), "{out}");
+        let calls = world.calls.take();
+        let count = |word: &str| calls.iter().filter(|call| call.starts_with(word)).count();
+        assert_eq!((count("discover"), count("domain")), (1, 1));
+    }
+
+    #[test]
+    fn an_index_that_is_gone_does_not_hide_the_source_of_a_choice() {
+        // Another catalog, read long ago, named an index that nobody has any more.
+        let (mut world, cache) = (Fake::new(), sys::TempDir::new().unwrap());
+        library::start(Some(cache.path().join("library")));
+        let (prop, code) = choice(&world);
+        let [index, gone] = [b"index" as &[u8], b"gone"].map(|data| cid(data, Codec::Dag));
+        let mut old = catalog(&[("old", &key(&other()))]);
+        old.indexes = vec![gone.clone()];
+        world.domains.insert("old.example".into(), world.block(&old.raw(), Codec::Raw));
+        assert_eq!(catalog::indexes(&world, "old.example").unwrap(), std::slice::from_ref(&gone));
+        world.broken = vec![gone];
+        let lost = "IPFS proof discovery failed. Retry or use --proof CID_OR_FILE. Could not read proof index.";
+        // The catalog of the choice cannot be read either, or names nothing new. Then the first error stands.
+        for step in 0..2 {
+            library::start(Some(cache.path().join("library")));
+            let (status, out, _) = run(&world, &["check", "rule", &code]);
+            assert!(status == 2 && out.starts_with(&format!("UNKNOWN {lost}")), "{step} {out}");
+            name_index(&mut world, None);
+        }
+        // It names the index with the proof.
+        name_index(&mut world, Some(&index));
+        let proof = world.list(&index, &prop, b"\0", &deflate(b"proof", 9));
+        library::start(Some(cache.path().join("library")));
+        world.verdicts.borrow_mut().push_back(Pass);
+        let (status, out, _) = run(&world, &["check", "rule", &code]);
+        assert!(status == 0 && out.starts_with(&format!("PASS source=runtime proof={proof} ")), "{out}");
     }
 
     #[test]
