@@ -19,4 +19,4 @@
 
 - [Define and publish a security property](authoring.md)
 - [Publish a catalog under a domain](catalogs.md)
-- [Read the payment approval rule](https://github.com/johba37/proof-carrying-contracts/blob/main/docs/payments.md) or [the right to exit](https://github.com/johba37/proof-carrying-contracts/blob/main/docs/exit.md)
+- [Read the payment approval rule](https://github.com/johba37/proof-carrying-contracts/blob/35af92bce5e5a226d4bce829ecc0ef620926923a/docs/payments.md) or [the right to exit](https://github.com/johba37/proof-carrying-contracts/blob/35af92bce5e5a226d4bce829ecc0ef620926923a/docs/exit.md)

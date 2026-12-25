@@ -1,6 +1,6 @@
 # Check a deployed contract from a property CID and an address
 
-[More examples](examples.md) · [Author a property](authoring.md) · [DNS and ENS catalogs](catalogs.md) · [The exit rule](https://github.com/johba37/proof-carrying-contracts/blob/main/docs/exit.md)
+[More examples](examples.md) · [Author a property](authoring.md) · [DNS and ENS catalogs](catalogs.md) · [The exit rule](https://github.com/johba37/proof-carrying-contracts/blob/35af92bce5e5a226d4bce829ecc0ef620926923a/docs/exit.md)
 
 **Can I switch implementations within 48 hours if the vendor disappears?**
 
@@ -229,4 +229,4 @@ The [private harness](../tests/integration/local.py) starts ordinary Kubo nodes.
 
 The wallet trusts its installed Lean toolchain, [proof checker](../lean/Verify.lean), the rule with its model and the Ethereum RPC endpoint. The checker requires an exact match to the expected property encoding and checks the installed toolchain file and model sources against recorded hashes. The kernel checks the proof against the exact statement the wallet builds from the runtime and policy. No downloaded Lean source runs. Providers can withhold evidence or delay discovery. A block number alone does not establish finality or authenticate chain data.
 
-The [right-to-exit example](https://github.com/johba37/proof-carrying-contracts/blob/main/docs/exit.md#what-counts-as-a-switch-in-this-demo) checks the ability to change a pointer, assumes the user can act as owner, and does not establish how a real wallet routes calls through that pointer.
+The [right-to-exit example](https://github.com/johba37/proof-carrying-contracts/blob/35af92bce5e5a226d4bce829ecc0ef620926923a/docs/exit.md#what-counts-as-a-switch-in-this-demo) checks the ability to change a pointer, assumes the user can act as owner, and does not establish how a real wallet routes calls through that pointer.

@@ -12,8 +12,8 @@ From the repository root, run `./tools/examples --help` for the full list. Try t
 - [Composition](../examples/composition/) checks 100 proxies with the same pair of runtimes.
 - [Shared proofs](../examples/graph/) reuse an intermediate result across two branches of a proof.
 - [Lean Account](../examples/lean-account/) checks the proxy, expected bootloader, verifier and signer.
-- [Right to exit](https://github.com/johba37/proof-carrying-contracts/blob/main/docs/exit.md) compares three controllers against two deadlines.
+- [Right to exit](https://github.com/johba37/proof-carrying-contracts/blob/35af92bce5e5a226d4bce829ecc0ef620926923a/docs/exit.md) compares three controllers against two deadlines.
 
 ## The idea, without the CLI
 
-The [proof-carrying contracts](https://github.com/johba37/proof-carrying-contracts) repository explains the concept with contracts you can check using only Lean. Start with [who can approve a payment](https://github.com/johba37/proof-carrying-contracts/blob/main/docs/payments.md).
+The [proof-carrying contracts](https://github.com/johba37/proof-carrying-contracts) repository explains the concept with contracts you can check using only Lean. Start with [who can approve a payment](https://github.com/johba37/proof-carrying-contracts/blob/35af92bce5e5a226d4bce829ecc0ef620926923a/docs/payments.md).

@@ -54,4 +54,4 @@ This fixture deliberately mentions the whole runtime in its proof. Larger proofs
 
 ## Demo choices
 
-The [integration fixture](../tests/integration/e2e.py) selects three controllers and two deadlines, 0 and 48 hours. Other deadlines go in the author's Lean file. The [local payments demo](https://github.com/johba37/proof-carrying-contracts/blob/main/docs/payments.md) keeps its 512-byte reader, two signing rules and certificates. Neither fixture selects proofs for the IPFS checker.
+The [integration fixture](../tests/integration/e2e.py) selects three controllers and two deadlines, 0 and 48 hours. Other deadlines go in the author's Lean file. The [local payments demo](https://github.com/johba37/proof-carrying-contracts/blob/35af92bce5e5a226d4bce829ecc0ef620926923a/docs/payments.md) keeps its 512-byte reader, two signing rules and certificates. Neither fixture selects proofs for the IPFS checker.

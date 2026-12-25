@@ -48,7 +48,7 @@ Use the short name here. The full name `winterlock.app/right-to-exit` asks the d
 
 Ethotype checks that the expression and model produce the recorded CID, compares the descriptor byte for byte and validates the export. It never runs code from the saved directory or trusts the text preview as evidence.
 
-The copy contains the rule. Checking a specific contract also requires its bytecode and proof data, plus access to any required chain observations. See the [right-to-exit walkthrough](https://github.com/johba37/proof-carrying-contracts/blob/main/docs/exit.md) for what the rule covers and the [offline quickstart](../examples/quickstart/) for an example with supplied proofs.
+The copy contains the rule. Checking a specific contract also requires its bytecode and proof data, plus access to any required chain observations. See the [right-to-exit walkthrough](https://github.com/johba37/proof-carrying-contracts/blob/35af92bce5e5a226d4bce829ecc0ef620926923a/docs/exit.md) for what the rule covers and the [offline quickstart](../examples/quickstart/) for an example with supplied proofs.
 
 ## Export a single file
 

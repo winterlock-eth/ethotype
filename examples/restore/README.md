@@ -49,6 +49,6 @@ ethotype publish proof "$rule" tests/contracts/runtime/Backdoor.hex --lean examp
 
 ## What this establishes
 
-The [model](RequireBoth.lean) checks every byte of the two supported Solidity layouts and follows their branches one basic block at a time. It covers zero-value calls with the canonical selector and three ABI Boolean words, ignoring gas. Any other layout gives `none`. We checked that this model agrees with the [instruction interpreter](https://github.com/johba37/proof-carrying-contracts/blob/main/demo/Demo.lean) on all eight inputs for each fixture.
+The [model](RequireBoth.lean) checks every byte of the two supported Solidity layouts and follows their branches one basic block at a time. It covers zero-value calls with the canonical selector and three ABI Boolean words, ignoring gas. Any other layout gives `none`. We checked that this model agrees with the [instruction interpreter](https://github.com/johba37/proof-carrying-contracts/blob/35af92bce5e5a226d4bce829ecc0ef620926923a/demo/Demo.lean) on all eight inputs for each fixture.
 
 The flags stand for independently authenticated approvals of the same payment. The examples are pure policy contracts. They do not authenticate signatures or move funds. A wallet would still need evidence that the account uses this policy for every withdrawal, that the two flags correspond to the recovered keys, and that other code cannot bypass it.
