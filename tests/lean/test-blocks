@@ -1,0 +1,63 @@
+#!/bin/sh
+# Load the two models that come with the program from their blocks alone: with the loader of the checker,
+# on a Lean that has neither compiled model. Every declaration must be accepted. The time is only printed.
+#
+# The compiled modules declare more names than the blocks, mostly what Lean adds to each structure. A proof
+# that uses one of them needs the compiled module. tests/data/compiled-only.txt lists them, and a change of
+# that list fails here. Run with --update after a change that is meant.
+set -eu
+root=$(CDPATH='' cd -- "$(dirname -- "$0")/../.." && pwd)
+ethotype=${ETHOTYPE:-$root/target/release/ethotype}
+list=$root/tests/data/compiled-only.txt
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+cd "$work"
+# In the order in which the checker reads the blocks of a model.
+python3 -IB - "$root/lean" <<'PY'
+from pathlib import Path
+import sys
+import zlib
+for model, blocks in (("bytecode", ("model",)), ("exit", ("model", "tail"))):
+    parts = [zlib.decompress((Path(sys.argv[1]) / model / f"{block}.zlib").read_bytes()) for block in blocks]
+    Path(f"{model}.ndjson").write_bytes(b"".join(parts))
+PY
+cat > Blocks.lean <<'LEAN'
+import PccModel
+open Lean
+
+def accepted (base : Environment) (label : String) : IO NameSet := do
+  let start ← IO.monoMsNow
+  let (env, declared) ← PCC.Model.load base.toKernelEnv s!"{label}.ndjson"
+  let took := (← IO.monoMsNow) - start
+  for name in declared do
+    unless (env.find? name).isSome do throw <| IO.userError s!"{label}: {name} is missing after loading"
+  let new := declared.toList.filter (!base.contains ·)
+  IO.println s!"{label}: {declared.size} declarations accepted, {new.length} of them new, in {took} ms"
+  return declared
+
+def declaredBy (env : Environment) (modules : List Name) : List Name :=
+  modules.flatMap fun module =>
+    match env.header.moduleNames.idxOf? module with
+    | some i => env.header.moduleData[i]!.constNames.toList
+    | none => []
+
+#eval show IO Unit from do
+  -- What lean/Bytecode.lean imports, and nothing of a model.
+  let base ← importModules #[{module := `Std}, {module := `Lean.Elab.BuiltinTerm}] {}
+  if [`Demo.Code, `Exit.State].any base.contains then throw <| IO.userError "the base has a compiled model"
+  let bytecode ← accepted base "bytecode"
+  let exit ← accepted base "exit"
+  let compiled ← importModules #[{module := `ExitModel}] {}
+  let mut text := ""
+  for (title, modules, blocks) in [("Bytecode declares, its blocks do not:", [`Bytecode], bytecode),
+      ("Bytecode and ExitModel declare, the blocks of ExitModel do not:", [`Bytecode, `ExitModel], exit)] do
+    let missing := (declaredBy compiled modules).filter (!blocks.contains ·) |>.map toString
+    text := text ++ title ++ "\n" ++ String.join (missing.toArray.qsort (· < ·) |>.toList.map (s!"  {·}\n"))
+  IO.FS.writeFile "names" text
+  IO.print text
+LEAN
+"$ethotype" env lean Blocks.lean
+[ "${1:-}" != --update ] || cp names "$list"
+diff "$list" names ||
+    { echo "The list differs from tests/data/compiled-only.txt. If that is meant, run $0 --update" >&2; exit 1; }
+echo "Blocks of the two models: ok"

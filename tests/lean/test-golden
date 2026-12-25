@@ -1,0 +1,207 @@
+#!/usr/bin/env -S python3 -IB
+"""The property CIDs, proof CIDs and verdicts that the examples have today. None of them may change by accident.
+
+  tests/lean/test-golden            compare them with tests/data/golden.json
+  tests/lean/test-golden --update   record them again after a change that is meant, then review the diff
+
+The rules are those of every project in examples/, the table of the quickstart and what catalogs/ lists as
+published. The proofs are the two blocks of the quickstart and what the sources in examples/ and tests/contracts/
+give for the runtimes that the flows use. Four examples have a proof whose runtime takes more than this
+repository and Python itself. Their proofs are left out: safe, strict-exit, lean-account and recovery.
+"""
+from concurrent.futures import ThreadPoolExecutor
+from hashlib import sha256
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import tomllib
+import zlib
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "tests/integration"))
+from composition_flow import A, B, PROXY  # noqa: E402
+from e2e import controller_proof  # noqa: E402
+from formats import cid, save_copy  # noqa: E402
+
+ETHOTYPE = os.path.abspath(os.environ.get("ETHOTYPE") or ROOT / "target/release/ethotype")
+EXAMPLES, FIXTURES, DATA = ROOT / "examples", ROOT / "tests/contracts/runtime", ROOT / "tests/data/golden.json"
+# Runtimes that are no fixture. The first one hides the instruction in the argument of a PUSH.
+CODES = {"Push": "60f400", "Proxy": PROXY, "A": A, "B": B}
+EXITS = ("ImmediateExit", "DelayedExit", "VendorVeto")
+# A proof: its project and rule, its source, its runtime and, for a link, the contract and rule of each premise.
+PROOFS = {
+    "restore/PhoneFirst": ("restore", "restore-both-keys", "PhoneFirst.lean", "PhoneFirst", ()),
+    "restore/Backdoor": ("restore", "restore-both-keys", "Backdoor.lean", "Backdoor", ()),
+    "own-model/Push": ("own-model", "own-code-only", "Proof.lean", "Push", ()),
+    "own-model/Simple": ("own-model", "own-code-only", "Proof.lean", "Simple", ()),
+    "owner-check/ImmediateExit": ("owner-check", "owner-check", "Proof.lean", "ImmediateExit", ()),
+    **{f"wallet-rules/{name}": ("wallet-rules", "right-to-exit", None, name, ()) for name in EXITS},
+    "composition/Proxy": ("composition", "delegates", "Proxy.lean", "Proxy", ()),
+    "composition/A": ("composition", "guarded", "A.lean", "A", ()),
+    "composition/B": ("composition", "guarded", "B.lean", "B", ()),
+    "composition/Link": ("composition", "owner-only", "Link.lean", "Proxy",
+                         ((0, "composition/delegates"), (1, "composition/guarded"))),
+    "graph/SafeA": ("graph", "outsider-safe", "Safe.lean", "A", ((0, "composition/guarded"),)),
+    "graph/PaidA": ("graph", "owner-paid", "Paid.lean", "A", ((0, "composition/guarded"),)),
+    "graph/SafeB": ("graph", "outsider-safe", "Safe.lean", "B", ((0, "composition/guarded"),)),
+    "graph/Link": ("graph", "candidates", "Link.lean", "Proxy",
+                   ((1, "graph/outsider-safe"), (1, "graph/owner-paid"), (2, "graph/outsider-safe"))),
+}
+# What the checker answers for values that a wallet reads: the contracts, the proofs in the order in which it
+# checks them, each with its contracts and the earlier proofs that it uses, and the rows of values.
+REPLAYS = {
+    "owner-check": (("ImmediateExit",), (("owner-check/ImmediateExit", "0", "-"),), ("12 12", "12 13")),
+    "composition": (("Proxy", "A"), (("composition/Proxy", "0", "-"), ("composition/A", "1", "-"),
+                                     ("composition/Link", "0,1", "0,1")), ("7 7", "7 8")),
+    "graph": (("Proxy", "A", "B"),
+              (("composition/A", "1", "-"), ("graph/SafeA", "1", "0"), ("graph/PaidA", "1", "0"),
+               ("composition/B", "2", "-"), ("graph/SafeB", "2", "3"), ("graph/Link", "0,1,2", "1,2,4")),
+              ("7 7", "7 8")),
+}
+
+
+class Corpus:
+    def __init__(self, work):
+        self.work = work
+        # Nothing of this run shows up in ethotype list later.
+        self.env = dict(os.environ, XDG_CACHE_HOME=str(work / "cache"))
+        self.tables, self.blocks = {}, {}
+
+    def run(self, *args, cwd, status=(0,)):
+        done = subprocess.run([ETHOTYPE, *args], cwd=cwd, env=self.env, capture_output=True, timeout=600)
+        assert done.returncode in status, (args, done.returncode, done.stdout[-500:], done.stderr[-1500:])
+        return done
+
+    def runtime(self, name):
+        return (self.work if name in CODES else FIXTURES) / f"{name}.hex"
+
+    def table(self, name):
+        return self.work / (name.replace("/", "-") + ".expr")
+
+    def build(self, project):
+        """The rules of one example, by project and name."""
+        folder = self.work / project
+        folder.mkdir()
+        for path in (EXAMPLES / project).iterdir():
+            if path.suffix in (".lean", ".toml"):
+                shutil.copy(path, folder)
+        self.run("build", cwd=folder)
+        found = json.loads(self.run("list", "--json", cwd=folder).stdout)
+        for name in found:
+            self.tables[f"{project}/{name}"] = self.run("fetch", "--predicate", name, cwd=folder).stdout
+        return {f"{project}/{name}": key for name, key in found.items()}
+
+    def prove(self, label):
+        """Compile one proof. Returns what is recorded about it."""
+        project, rule, source, code, premises = PROOFS[label]
+        folder, runtime, table = self.work / project, self.runtime(code), self.tables[f"{project}/{rule}"]
+        source = EXAMPLES / project / source if source else controller_proof(self.work / "exit", code)
+        out = self.work / (label.replace("/", "-") + ".pcc")
+        if premises:
+            # publish proof would fetch the premises by their CIDs. The tool below takes their tables, and
+            # gives the proof as text. The program packs it like this.
+            used = [arg for index, name in premises for arg in (str(index), self.table(name))]
+            self.run("lean-export", "--link", self.table(f"{project}/{rule}"), runtime, source, out, *used,
+                     cwd=self.work)
+            self.blocks[label] = zlib.compress(out.read_bytes(), 6)
+        else:
+            self.run("prove", rule, runtime, "--lean", source, "--out", out, cwd=folder)
+            self.blocks[label] = out.read_bytes()
+        record = {"rule": f"{project}/{rule}", "proof": cid(self.blocks[label])}
+        # A wallet has the answer of a proof on its own only if the rule reads nothing else.
+        if not premises and table.startswith(b"predicate-v1\n"):
+            record["verdict"] = self.check(folder, rule, runtime, out)
+        return label, record
+
+    def check(self, folder, rule, runtime, proof):
+        done = self.run("check", rule, runtime, "--proof", proof, cwd=folder, status=(0, 1, 2))
+        verdict = done.stdout.decode().split(" ")[0]
+        assert ("PASS", "FAIL", "UNKNOWN").index(verdict) == done.returncode, done
+        return verdict
+
+    def replay(self, name):
+        """One answer for each row of values, from the checker alone."""
+        codes, claims, rows = REPLAYS[name]
+        folder = self.work / f"replay-{name}"
+        folder.mkdir()
+        for i, code in enumerate(codes):
+            data = self.runtime(code).read_text().strip()
+            (folder / f"c{i}.hex").write_text(data)
+            (folder / f"c{i}.digest").write_text(sha256(bytes.fromhex(data)).hexdigest())
+        for i, (label, _, _) in enumerate(claims):
+            project, rule = PROOFS[label][:2]
+            (folder / f"n{i}.expr").write_bytes(self.tables[f"{project}/{rule}"])
+            (folder / f"n{i}.pcc").write_bytes(zlib.decompress(self.blocks[label]))
+        if len(claims) > 1:
+            (folder / "graph").write_text("".join(f"{positions} {used}\n" for _, positions, used in claims))
+            (folder / "values").write_text("".join(f"{row}\n" for row in rows))
+            answers = self.run("lean-check", "link-check", folder, cwd=folder).stdout.decode().split()
+            return name, dict(zip(rows, answers, strict=True))
+        answers = {}
+        for row in rows:
+            done = self.run("lean-check", "verify", "n0.expr", "c0.hex", "n0.pcc", *row.split(), cwd=folder,
+                            status=(0, 1, 2))
+            answers[row] = done.stdout.decode().strip() or "UNKNOWN"
+        return name, answers
+
+    def quickstart(self):
+        """The published rule and the two proof blocks that are checked in, read like a wallet reads them."""
+        copy = self.work / "right-to-exit"
+        save_copy(copy, "right-to-exit", (EXAMPLES / "quickstart/RightToExit.expr").read_bytes())
+        key = self.run("id", "right-to-exit", cwd=copy).stdout.decode().strip()
+        proofs = {}
+        for path in sorted((EXAMPLES / "quickstart").glob("*.zlib")):
+            verdict = self.check(copy, "right-to-exit", FIXTURES / f"{path.stem}.hex", path)
+            proofs[f"quickstart/{path.name}"] = {
+                "rule": "quickstart/RightToExit.expr", "proof": cid(path.read_bytes()), "verdict": verdict}
+        return key, proofs
+
+    def all(self):
+        for name, code in CODES.items():
+            (self.work / f"{name}.hex").write_text(code)
+        (self.work / "exit").mkdir()
+        for name in EXITS:
+            shutil.copy(FIXTURES / f"{name}.hex", self.work / "exit")
+        catalogs = {}
+        for path in sorted((ROOT / "catalogs").glob("*.toml")):
+            rules = tomllib.loads(path.read_text())["properties"]
+            catalogs[path.stem] = {name: rule["cid"] for name, rule in rules.items()}
+        key, proofs = self.quickstart()
+        rules = {"quickstart/RightToExit.expr": key}
+        # One Lean process can take 3 GB, and tools/test runs other suites beside this one.
+        with ThreadPoolExecutor(2) as pool:
+            for found in pool.map(self.build, sorted(path.parent.name for path in EXAMPLES.glob("*/ethotype.toml"))):
+                rules.update(found)
+            # Several proofs read the same table at the same time. Write each one once, before any of them.
+            for name, table in self.tables.items():
+                self.table(name).write_bytes(table)
+            proofs.update(pool.map(self.prove, PROOFS))
+            replays = dict(pool.map(self.replay, REPLAYS))
+        return {"catalogs": catalogs, "rules": rules, "proofs": proofs, "replays": replays}
+
+
+def main():
+    with tempfile.TemporaryDirectory(prefix="ethotype-golden-") as directory:
+        found = Corpus(Path(directory).resolve()).all()
+    text = json.dumps(found, indent=2, sort_keys=True) + "\n"
+    if sys.argv[1:] == ["--update"]:
+        DATA.write_text(text)
+        return print(f"Wrote {DATA.relative_to(ROOT)}")
+    if text != DATA.read_text():
+        recorded = json.loads(DATA.read_text())
+        for kind in sorted(found.keys() | recorded.keys()):
+            now, then = found.get(kind, {}), recorded.get(kind, {})
+            for name in sorted(now.keys() | then.keys()):
+                if now.get(name) != then.get(name):
+                    print(f"{kind} {name}\n  recorded {then.get(name)}\n  now      {now.get(name)}", file=sys.stderr)
+        sys.exit(f"Differs from {DATA.relative_to(ROOT)}. If that is meant, run tests/lean/test-golden --update")
+    rules, proofs = len(found["rules"]) + sum(map(len, found["catalogs"].values())), len(found["proofs"])
+    print(f"Golden corpus: {rules} rules, {proofs} proofs and {len(found['replays'])} replays as recorded")
+
+
+if __name__ == "__main__":
+    main()
